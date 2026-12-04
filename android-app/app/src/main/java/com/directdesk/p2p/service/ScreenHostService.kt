@@ -204,7 +204,7 @@ class ScreenHostService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_directdesk)
+            .setSmallIcon(R.drawable.ic_stat_directdesk)
             .setContentTitle(I18n.t(lang, "androidNotifTitle"))
             .setContentText(text)
             .setOngoing(true)

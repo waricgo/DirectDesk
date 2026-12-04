@@ -64,6 +64,7 @@ function createWindow() {
     minHeight: 620,
     backgroundColor: '#0b101b',
     title: 'DirectDesk — P2P Удалённый доступ',
+    icon: path.join(app.getAppPath(), 'build/icon.ico'),
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),

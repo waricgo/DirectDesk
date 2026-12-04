@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 4 corner arrows entering toward the center inside adaptive safe zone (24..84) -->
+    <!-- Top-Left -> Center -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:pathData="M28,28 L41,41" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M46,46 L34,44 L44,34 Z" />
+    <!-- Top-Right -> Center -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:pathData="M80,28 L67,41" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M62,46 L64,34 L74,44 Z" />
+    <!-- Bottom-Right -> Center -->
+    <path
+        android:strokeColor="#3B82F6"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:pathData="M80,80 L67,67" />
+    <path
+        android:fillColor="#3B82F6"
+        android:pathData="M62,62 L74,64 L64,74 Z" />
+    <!-- Bottom-Left -> Center -->
+    <path
+        android:strokeColor="#3B82F6"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:pathData="M28,80 L41,67" />
+    <path
+        android:fillColor="#3B82F6"
+        android:pathData="M46,62 L44,74 L34,64 Z" />
+    <!-- Central P2P core -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M54,47 A7,7 0 1,0 54,61 A7,7 0 1,0 54,47 Z" />
+    <path
+        android:fillColor="#D1FAE5"
+        android:pathData="M54,50.8 A3.2,3.2 0 1,0 54,57.2 A3.2,3.2 0 1,0 54,50.8 Z" />
+</vector>

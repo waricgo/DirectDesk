@@ -625,7 +625,20 @@ export function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
-          <div className="brand-badge">D</div>
+          <div className="brand-badge" style={{ background: 'linear-gradient(135deg, #0b1222, #18274a)', border: '1px solid rgba(96,165,250,0.35)' }}>
+            <svg width="24" height="24" viewBox="0 0 108 108" fill="none" aria-hidden="true">
+              <path d="M22 22 L39 39" stroke="#38BDF8" strokeWidth="8" strokeLinecap="round" />
+              <polygon points="45,45 31,43 43,31" fill="#38BDF8" />
+              <path d="M86 22 L69 39" stroke="#38BDF8" strokeWidth="8" strokeLinecap="round" />
+              <polygon points="63,45 65,31 77,43" fill="#38BDF8" />
+              <path d="M86 86 L69 69" stroke="#3B82F6" strokeWidth="8" strokeLinecap="round" />
+              <polygon points="63,63 77,65 65,77" fill="#3B82F6" />
+              <path d="M22 86 L39 69" stroke="#3B82F6" strokeWidth="8" strokeLinecap="round" />
+              <polygon points="45,63 43,77 31,65" fill="#3B82F6" />
+              <circle cx="54" cy="54" r="9" fill="#10B981" />
+              <circle cx="54" cy="54" r="4.2" fill="#D1FAE5" />
+            </svg>
+          </div>
           <span>DirectDesk P2P</span>
           <span className="pill ok">{tr('badgeServerless')}</span>
         </div>

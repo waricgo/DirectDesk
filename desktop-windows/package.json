@@ -1,6 +1,6 @@
 {
   "name": "directdesk-windows",
-  "version": "1.0.2-alpha",
+  "version": "1.0.3-alpha",
   "description": "DirectDesk serverless P2P remote desktop & Android TV support app",
   "main": "dist-electron/desktop-windows/src/main/main.js",
   "scripts": {
@@ -37,6 +37,8 @@
     "files": [
       "dist/**",
       "dist-electron/**",
+      "build/icon.ico",
+      "build/icon.png",
       "package.json"
     ],
     "asarUnpack": [
@@ -46,6 +48,7 @@
       "target": [
         "portable"
       ],
+      "icon": "build/icon.ico",
       "signAndEditExecutable": false
     },
     "portable": {
