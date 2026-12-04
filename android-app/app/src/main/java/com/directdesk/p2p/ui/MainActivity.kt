@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
@@ -29,6 +30,7 @@ import androidx.core.content.ContextCompat
 import com.directdesk.p2p.R
 import com.directdesk.p2p.crypto.ConfigStore
 import com.directdesk.p2p.crypto.E2eeCrypto
+import com.directdesk.p2p.i18n.I18n
 import com.directdesk.p2p.service.RemoteAssistService
 import com.directdesk.p2p.service.ScreenHostService
 import com.directdesk.p2p.webrtc.IncomingAuthPrompt
@@ -36,11 +38,14 @@ import com.directdesk.p2p.webrtc.IncomingAuthPrompt
 class MainActivity : AppCompatActivity() {
 
     private lateinit var configStore: ConfigStore
+    private lateinit var lang: String
     private lateinit var codeText: TextView
     private lateinit var statusText: TextView
     private lateinit var accessText: TextView
     private lateinit var passwordText: TextView
     private lateinit var trustedText: TextView
+
+    private fun tr(key: String, vararg args: Pair<String, String>): String = I18n.t(lang, key, *args)
 
     private val projectionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
@@ -52,13 +57,17 @@ class MainActivity : AppCompatActivity() {
                 ContextCompat.startForegroundService(this, svc)
                 refreshUi()
             } else {
-                Toast.makeText(this, "Трансляция экрана не разрешена", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, tr("androidToastProjectionDenied"), Toast.LENGTH_SHORT).show()
             }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        I18n.ensureLoaded(this)
         configStore = ConfigStore(this)
+        lang = I18n.resolveLanguage(configStore.language)
+        window.decorView.layoutDirection =
+            if (I18n.isRtl(lang)) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -80,13 +89,13 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(root)
 
         val title = TextView(this).apply {
-            text = "DirectDesk P2P — Удалённая помощь"
+            text = tr("androidTitle")
             textSize = 24f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#F1F5F9"))
         }
         val subtitle = TextView(this).apply {
-            text = "Прямое подключение без серверов • Отпечаток ключа: $fingerprint"
+            text = tr("androidSubtitle", "fp" to fingerprint)
             textSize = 14f
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(0, dp(4), 0, dp(18))
@@ -94,14 +103,13 @@ class MainActivity : AppCompatActivity() {
         root.addView(title)
         root.addView(subtitle)
 
-        // Card with 9-digit Code
         val codeCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundResource(R.drawable.focusable_card_bg)
             setPadding(dp(20), dp(18), dp(20), dp(18))
         }
         codeCard.addView(TextView(this).apply {
-            text = "ВАШ 9-ЗНАЧНЫЙ КОД ДЛЯ ПОДКЛЮЧЕНИЯ"
+            text = tr("androidCodeHeader")
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
         })
@@ -138,31 +146,33 @@ class MainActivity : AppCompatActivity() {
         codeCard.addView(trustedText)
         root.addView(codeCard, cardParams())
 
-        // Focusable Buttons (work with both Touchscreen and Android TV Remote D-Pad!)
-        val btnStart = makeTvButton("▶ Включить приём подключений (экран + код)") {
+        val btnStart = makeTvButton(tr("androidBtnStart")) {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             projectionLauncher.launch(mpm.createScreenCaptureIntent())
         }
-        val btnStop = makeTvButton("■ Остановить приём / Завершить сеанс") {
+        val btnStop = makeTvButton(tr("androidBtnStop")) {
             val stop = Intent(this, ScreenHostService::class.java).apply {
                 action = ScreenHostService.ACTION_STOP
             }
             startService(stop)
             refreshUi()
         }
-        val btnAccessibility = makeTvButton("1. Включить управление в «Спецвозможностях»") {
+        val btnAccessibility = makeTvButton(tr("androidBtnAccessibility")) {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
-        val btnPassword = makeTvButton("2. Задать постоянный пароль (для входа без пульта)") {
+        val btnPassword = makeTvButton(tr("androidBtnPassword")) {
             showPasswordDialog()
         }
-        val btnCopy = makeTvButton("Копировать 9-значный код") {
+        val btnCopy = makeTvButton(tr("androidBtnCopy")) {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("DirectDesk ID", configStore.deviceId))
-            Toast.makeText(this, "Код скопирован", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, tr("toastCodeCopied"), Toast.LENGTH_SHORT).show()
         }
-        val btnViewer = makeTvButton("🖥 Подключиться с этого устройства к ПК / ТВ") {
+        val btnViewer = makeTvButton(tr("androidBtnViewer")) {
             startActivity(Intent(this, ViewerActivity::class.java))
+        }
+        val btnLanguage = makeTvButton(tr("androidBtnLanguage", "lang" to I18n.nativeName(lang))) {
+            showLanguageDialog()
         }
 
         root.addView(btnStart, btnParams())
@@ -171,12 +181,13 @@ class MainActivity : AppCompatActivity() {
         root.addView(btnPassword, btnParams())
         root.addView(btnCopy, btnParams())
         root.addView(btnViewer, btnParams())
+        root.addView(btnLanguage, btnParams())
 
         setContentView(scroll)
         btnStart.requestFocus()
 
         ScreenHostService.statusCallback = { s ->
-            statusText.text = "Статус: $s"
+            statusText.text = tr("androidStatusPrefix", "status" to s)
         }
         ScreenHostService.promptCallback = { prompt ->
             showIncomingPromptDialog(prompt)
@@ -199,58 +210,76 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshUi() {
-        statusText.text = if (ScreenHostService.isRunning) {
-            "Статус: ${ScreenHostService.currentStatus}"
+        val st = if (ScreenHostService.isRunning && ScreenHostService.currentStatus.isNotEmpty()) {
+            ScreenHostService.currentStatus
         } else {
-            "Статус: Нажмите «Включить приём подключений»"
+            tr("androidStatusIdle")
         }
+        statusText.text = tr("androidStatusPrefix", "status" to st)
+
         val accOn = RemoteAssistService.isEnabled()
-        accessText.text = if (accOn) {
-            "Управление (Спецвозможности): ВКЛЮЧЕНО"
-        } else {
-            "Управление (Спецвозможности): ВЫКЛЮЧЕНО — включите по кнопке ниже"
-        }
+        accessText.text = if (accOn) tr("androidAccessOn") else tr("androidAccessOff")
         accessText.setTextColor(Color.parseColor(if (accOn) "#34D399" else "#FBBF24"))
 
         val hasPw = configStore.getPasswordRecord() != null
-        passwordText.text = "Постоянный пароль: ${if (hasPw) "Установлен" else "Не задан"}"
+        passwordText.text =
+            "${tr("permanentPasswordLabel")} ${if (hasPw) tr("passwordSet") else tr("passwordNotSet")}"
         val trustedCount = configStore.getTrustedPeers().size
-        trustedText.text = "Доверенных устройств: $trustedCount"
+        trustedText.text = tr("trustedDevicesCount", "count" to trustedCount.toString())
+    }
+
+    private fun showLanguageDialog() {
+        val langs = I18n.supportedLanguages()
+        val labels = langs.map { it.nativeName }.toTypedArray()
+        val checked = langs.indexOfFirst { it.code == lang }.coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle(tr("androidChooseLanguage"))
+            .setSingleChoiceItems(labels, checked) { dlg, which ->
+                val chosen = langs[which].code
+                configStore.language = chosen
+                dlg.dismiss()
+                recreate()
+            }
+            .setNegativeButton(tr("btnCancel"), null)
+            .show()
     }
 
     private fun showPasswordDialog() {
         val input = EditText(this).apply {
-            hint = "Введите пароль (пусто — отключить)"
+            hint = tr("passwordPlaceholder")
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
         AlertDialog.Builder(this)
-            .setTitle("Постоянный пароль доступа")
-            .setMessage("Хранится только в виде криптографического хеша PBKDF2 (600 000 итераций).")
+            .setTitle(tr("androidPasswordDialogTitle"))
+            .setMessage(tr("androidPasswordDialogMsg"))
             .setView(input)
-            .setPositiveButton("Сохранить") { _, _ ->
+            .setPositiveButton(tr("btnSave")) { _, _ ->
                 configStore.setPassword(input.text.toString())
                 refreshUi()
-                Toast.makeText(this, "Настройка пароля обновлена", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, tr("androidToastPasswordUpdated"), Toast.LENGTH_SHORT).show()
             }
-            .setNegativeButton("Отмена", null)
+            .setNegativeButton(tr("btnCancel"), null)
             .show()
     }
 
     private fun showIncomingPromptDialog(prompt: IncomingAuthPrompt) {
         val dlg = AlertDialog.Builder(this)
-            .setTitle("Запрос удалённой помощи")
+            .setTitle(tr("incomingTitle"))
             .setMessage(
-                "Устройство: ${prompt.deviceName} (${E2eeCrypto.formatDeviceId(prompt.deviceId)})\n" +
-                    "Код проверки: ${prompt.pairingCode}\n" +
-                    "Ключ: ${prompt.fingerprint}",
+                tr(
+                    "incomingBody",
+                    "name" to prompt.deviceName,
+                    "id" to E2eeCrypto.formatDeviceId(prompt.deviceId),
+                ) + "\n${tr("securityCodeLabel")}: ${prompt.pairingCode}\n" +
+                    tr("keyLabel", "fp" to prompt.fingerprint),
             )
             .setCancelable(false)
-            .setPositiveButton("Разрешить 1 раз") { _, _ -> prompt.onDecision("allow") }
-            .setNeutralButton("Разрешить и запомнить") { _, _ ->
+            .setPositiveButton(tr("btnAllowOnce")) { _, _ -> prompt.onDecision("allow") }
+            .setNeutralButton(tr("btnAllowTrust")) { _, _ ->
                 prompt.onDecision("allow_trust")
                 refreshUi()
             }
-            .setNegativeButton("Отклонить") { _, _ -> prompt.onDecision("deny") }
+            .setNegativeButton(tr("btnDeny")) { _, _ -> prompt.onDecision("deny") }
             .create()
         dlg.show()
         dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.requestFocus()

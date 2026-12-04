@@ -18,6 +18,7 @@ export interface TrustedPeer {
 export interface AppConfig {
   deviceId: string;
   deviceName: string;
+  language?: string;
   identity: {
     pubKeySpkiB64: string;
     privKeyPkcs8B64: string;

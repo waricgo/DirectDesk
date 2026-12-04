@@ -18,6 +18,7 @@ import androidx.appcompat.app.AppCompatActivity
 import com.directdesk.p2p.R
 import com.directdesk.p2p.crypto.ConfigStore
 import com.directdesk.p2p.crypto.E2eeCrypto
+import com.directdesk.p2p.i18n.I18n
 import com.directdesk.p2p.webrtc.SessionListener
 import com.directdesk.p2p.webrtc.WebRtcSessionManager
 import org.json.JSONArray
@@ -30,6 +31,7 @@ import org.webrtc.VideoTrack
 class ViewerActivity : AppCompatActivity() {
 
     private lateinit var configStore: ConfigStore
+    private lateinit var lang: String
     private lateinit var eglBase: EglBase
     private var session: WebRtcSessionManager? = null
 
@@ -42,10 +44,16 @@ class ViewerActivity : AppCompatActivity() {
     private var downY = 0.0
     private var downTime = 0L
 
+    private fun tr(key: String, vararg args: Pair<String, String>): String = I18n.t(lang, key, *args)
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        I18n.ensureLoaded(this)
         configStore = ConfigStore(this)
+        lang = I18n.resolveLanguage(configStore.language)
+        window.decorView.layoutDirection =
+            if (I18n.isRtl(lang)) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
         eglBase = EglBase.create()
 
         val root = FrameLayout(this).apply {
@@ -57,19 +65,19 @@ class ViewerActivity : AppCompatActivity() {
             setPadding(dp(24), dp(32), dp(24), dp(24))
         }
         val title = TextView(this).apply {
-            text = "Подключиться к удалённому экрану"
+            text = tr("androidViewerTitle")
             textSize = 22f
             setTextColor(Color.WHITE)
             setPadding(0, 0, 0, dp(16))
         }
         val codeInput = EditText(this).apply {
-            hint = "9-значный код (например 482 910 334)"
+            hint = tr("androidViewerCodeHint")
             inputType = InputType.TYPE_CLASS_PHONE
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
         }
         val passInput = EditText(this).apply {
-            hint = "Постоянный пароль (если задан)"
+            hint = tr("androidViewerPassHint")
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
@@ -81,20 +89,20 @@ class ViewerActivity : AppCompatActivity() {
             setPadding(0, dp(8), 0, dp(12))
         }
         val btnConnect = Button(this).apply {
-            text = "Подключиться"
+            text = tr("btnConnectP2P")
             setTextColor(Color.WHITE)
             setBackgroundResource(R.drawable.focusable_btn_bg)
             setOnClickListener {
                 val clean = E2eeCrypto.normalizeDeviceId(codeInput.text.toString())
                 if (!E2eeCrypto.isValidDeviceId(clean)) {
-                    Toast.makeText(this@ViewerActivity, "Введите 9 цифр кода", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@ViewerActivity, tr("toastInvalidCode"), Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
                 startViewerSession(clean, passInput.text.toString())
             }
         }
         val btnBack = Button(this).apply {
-            text = "Назад"
+            text = tr("navBack")
             setTextColor(Color.WHITE)
             setBackgroundResource(R.drawable.focusable_btn_bg)
             setOnClickListener { finish() }
@@ -178,11 +186,11 @@ class ViewerActivity : AppCompatActivity() {
         }
 
         val btnDisconnect = Button(this).apply {
-            text = "Отключиться"
+            text = tr("btnDisconnect")
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#CCEF4444"))
             setOnClickListener {
-                session?.close("Завершено пользователем")
+                session?.close(tr("btnDisconnect"))
                 finish()
             }
         }
@@ -217,7 +225,11 @@ class ViewerActivity : AppCompatActivity() {
                     runOnUiThread {
                         connectForm.visibility = View.GONE
                         viewerLayout.visibility = View.VISIBLE
-                        Toast.makeText(this@ViewerActivity, "Подключено: $peerName", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            this@ViewerActivity,
+                            tr("androidViewerConnected", "name" to peerName),
+                            Toast.LENGTH_SHORT,
+                        ).show()
                     }
                 }
 

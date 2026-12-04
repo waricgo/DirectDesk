@@ -14,14 +14,24 @@ import {
   isValidDeviceId,
   normalizeDeviceId,
 } from '../../shared/crypto';
+import {
+  isRtlLanguage,
+  resolveLanguage,
+  SUPPORTED_LANGUAGES,
+  t,
+  TranslationKey,
+} from '../../shared/i18n';
 import { IncomingAuthPrompt, PeerSessionController } from '../webrtc/peerSession';
 
 export function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
+  const [lang, setLang] = useState<string>(() => resolveLanguage(null));
   const [fingerprint, setFingerprint] = useState('');
-  const [hostStatus, setHostStatus] = useState('Инициализация...');
+  const [hostStatus, setHostStatus] = useState('');
   const [hostConnectedPeer, setHostConnectedPeer] = useState<string | null>(null);
   const [authPrompt, setAuthPrompt] = useState<IncomingAuthPrompt | null>(null);
+
+  const tr = (key: TranslationKey, vars?: Record<string, string | number>) => t(lang, key, vars);
 
   // Client connect state
   const [targetCode, setTargetCode] = useState('');
@@ -59,6 +69,11 @@ export function App() {
   };
 
   useEffect(() => {
+    document.documentElement.lang = lang;
+    document.documentElement.dir = isRtlLanguage(lang) ? 'rtl' : 'ltr';
+  }, [lang]);
+
+  useEffect(() => {
     void (async () => {
       let loaded = await window.directDeskApi.loadConfig();
       if (!loaded.identity) {
@@ -66,6 +81,7 @@ export function App() {
         loaded = await window.directDeskApi.saveConfig({ identity });
       }
       setConfig(loaded);
+      setLang(resolveLanguage(loaded.language));
       setFingerprint(await computeKeyFingerprint(loaded.identity!.pubKeySpkiB64));
       setTurnUrl(loaded.turnConfig?.urls ?? '');
       setTurnUser(loaded.turnConfig?.username ?? '');
@@ -76,12 +92,12 @@ export function App() {
 
   useEffect(() => {
     const off = window.directDeskApi.onEmergencyStop(() => {
-      hostSessionRef.current?.close('Экстренное завершение (Ctrl+Alt+Shift+Esc)');
+      hostSessionRef.current?.close('Ctrl+Alt+Shift+Esc');
       setHostConnectedPeer(null);
-      showToast('Удалённый сеанс экстренно остановлен');
+      showToast(t(lang, 'toastEmergencyStop'));
     });
     return off;
-  }, []);
+  }, [lang]);
 
   // Keep Host listener active when config is loaded
   useEffect(() => {
@@ -110,17 +126,16 @@ export function App() {
             setConfig(updated);
           },
           onAuthenticated: (info) => {
-            setHostConnectedPeer(info.deviceName || 'Удалённое устройство');
+            setHostConnectedPeer(info.deviceName || 'Peer');
           },
           onFileProgress: (f) => {
             if (f.savedPath) {
-              showToast(`Получен файл: ${f.savedPath}`);
+              showToast(t(lang, 'fileSaved', { path: f.savedPath }));
             }
           },
           onClosed: () => {
             setHostConnectedPeer(null);
             setAuthPrompt(null);
-            // Re-arm host listener after previous session ends
             setTimeout(() => {
               if (hostSessionRef.current === ctrl) {
                 startListener();
@@ -140,20 +155,28 @@ export function App() {
     };
   }, [config?.deviceId, config?.passwordRecord, config?.trustedPeers.length, config?.turnConfig?.urls]);
 
+  const handleLanguageChange = async (nextLang: string) => {
+    setLang(nextLang);
+    if (config) {
+      const updated = await window.directDeskApi.saveConfig({ language: nextLang });
+      setConfig(updated);
+    }
+  };
+
   const handleConnect = async (overrideCode?: string) => {
     if (!config || !config.identity) return;
     const code = normalizeDeviceId(overrideCode ?? targetCode);
     if (!isValidDeviceId(code)) {
-      showToast('Введите корректный 9-значный код устройства');
+      showToast(tr('toastInvalidCode'));
       return;
     }
     if (code === config.deviceId) {
-      showToast('Нельзя подключиться к самому себе');
+      showToast(tr('toastSelfConnect'));
       return;
     }
 
     clientSessionRef.current?.close();
-    setClientState('Поиск устройства...');
+    setClientState(tr('stateSearching'));
     setViewerInfo(null);
 
     const ctrl = new PeerSessionController(
@@ -190,14 +213,14 @@ export function App() {
         },
         onClipboardReceived: async (text) => {
           await window.directDeskApi.writeClipboard(text);
-          showToast('Буфер обмена синхронизирован');
+          showToast(tr('toastClipboardSynced'));
         },
         onFileProgress: (f) => {
           const pct = Math.round(f.progress * 100);
           setFileStatus(
             f.savedPath
-              ? `Сохранено: ${f.savedPath}`
-              : `${f.direction === 'send' ? 'Отправка' : 'Приём'} ${f.name}: ${pct}%`,
+              ? tr('fileSaved', { path: f.savedPath })
+              : `${f.direction === 'send' ? tr('fileSending') : tr('fileReceiving')} ${f.name}: ${pct}%`,
           );
           if (pct >= 100) setTimeout(() => setFileStatus(null), 5000);
         },
@@ -217,14 +240,14 @@ export function App() {
     if (!newPassword.trim()) {
       const updated = await window.directDeskApi.saveConfig({ passwordRecord: null });
       setConfig(updated);
-      showToast('Постоянный пароль отключён');
+      showToast(tr('toastPasswordDisabled'));
       return;
     }
     const record = await createPasswordRecord(newPassword.trim());
     const updated = await window.directDeskApi.saveConfig({ passwordRecord: record });
     setConfig(updated);
     setNewPassword('');
-    showToast('Постоянный пароль сохранён (PBKDF2 600k)');
+    showToast(tr('toastPasswordSaved'));
   };
 
   const handleSaveNetworkSettings = async () => {
@@ -241,7 +264,7 @@ export function App() {
     });
     setConfig(updated);
     setShowSettings(false);
-    showToast('Сетевые настройки обновлены');
+    showToast(tr('toastNetworkUpdated'));
   };
 
   const computeNormPos = (e: React.MouseEvent<HTMLVideoElement>) => {
@@ -383,7 +406,7 @@ export function App() {
     const text = await window.directDeskApi.readClipboard();
     if (text) {
       clientSessionRef.current?.sendControl({ type: 'clipboard_sync', text });
-      showToast('Буфер обмена отправлен на удалённое устройство');
+      showToast(tr('toastClipboardSent'));
     }
   };
 
@@ -392,11 +415,11 @@ export function App() {
       <div className="viewer-shell" ref={viewerStageRef}>
         <div className="viewer-toolbar">
           <div className="row">
-            <span className="pill ok">P2P Зашифровано</span>
+            <span className="pill ok">{tr('pillEncrypted')}</span>
             <strong>{viewerInfo?.deviceName || formatDeviceId(targetCode)}</strong>
             {viewerInfo && (
               <span className="muted">
-                {stats.fps} FPS • {stats.rttMs} мс • {stats.bitrateKbps} кбит/с
+                {stats.fps} FPS • {stats.rttMs} ms • {stats.bitrateKbps} kbps
               </span>
             )}
             {fileStatus && <span className="pill warn">{fileStatus}</span>}
@@ -421,13 +444,13 @@ export function App() {
               </select>
             )}
             <button className="btn sm" onClick={() => setMutedAudio((m) => !m)}>
-              {mutedAudio ? 'Звук выкл' : 'Звук вкл'}
+              {mutedAudio ? tr('btnSoundOff') : tr('btnSoundOn')}
             </button>
             <button className="btn sm" onClick={handleSyncClipboard}>
-              Вставить буфер
+              {tr('btnSendClipboard')}
             </button>
             <button className="btn sm" onClick={handleSendFile}>
-              Отправить файл
+              {tr('btnSendFile')}
             </button>
             <button
               className="btn sm"
@@ -439,13 +462,13 @@ export function App() {
                 }
               }}
             >
-              Полный экран
+              {tr('btnFullscreen')}
             </button>
             <button
               className="btn sm danger"
-              onClick={() => clientSessionRef.current?.close('Завершено пользователем')}
+              onClick={() => clientSessionRef.current?.close(tr('btnDisconnect'))}
             >
-              Отключиться
+              {tr('btnDisconnect')}
             </button>
           </div>
         </div>
@@ -454,9 +477,7 @@ export function App() {
           {!viewerInfo && (
             <div style={{ textAlign: 'center', padding: 32 }}>
               <h3>{clientState}</h3>
-              <p className="muted">
-                Прямое соединение без серверов (Nostr ECDH + WebRTC DTLS)
-              </p>
+              <p className="muted">{tr('connectingSubtext')}</p>
             </div>
           )}
           <video
@@ -480,18 +501,18 @@ export function App() {
         {isAndroidRemote && (
           <div className="android-bar">
             <button className="btn sm" onClick={() => sendAndroidNav('BACK')}>
-              ◀ Назад
+              {tr('navBack')}
             </button>
             <button className="btn sm" onClick={() => sendAndroidNav('HOME')}>
-              ⌂ Домой
+              {tr('navHome')}
             </button>
             <button className="btn sm" onClick={() => sendAndroidNav('RECENTS')}>
-              ▢ Недавние
+              {tr('navRecents')}
             </button>
             <button className="btn sm" onClick={() => sendAndroidNav('NOTIFICATIONS')}>
-              🔔 Шторка
+              {tr('navNotifications')}
             </button>
-            <span className="muted">| Пульт ТВ:</span>
+            <span className="muted">{tr('tvRemoteLabel')}</span>
             <button className="btn sm" onClick={() => sendAndroidNav('DPAD_LEFT')}>
               ←
             </button>
@@ -517,7 +538,7 @@ export function App() {
               <input
                 className="input"
                 style={{ width: 220, padding: '6px 10px' }}
-                placeholder="Ввод текста на Android/TV..."
+                placeholder={tr('androidTextPlaceholder')}
                 value={androidText}
                 onChange={(e) => setAndroidText(e.target.value)}
                 onKeyDown={(e) => {
@@ -541,7 +562,7 @@ export function App() {
                   setAndroidText('');
                 }}
               >
-                Отправить
+                {tr('btnSend')}
               </button>
             </div>
           </div>
@@ -556,12 +577,25 @@ export function App() {
         <div className="brand">
           <div className="brand-badge">D</div>
           <span>DirectDesk P2P</span>
-          <span className="pill ok">Без серверов • E2EE</span>
+          <span className="pill ok">{tr('badgeServerless')}</span>
         </div>
         <div className="row">
           {toast && <span className="pill warn">{toast}</span>}
+          <select
+            className="select"
+            style={{ width: 'auto', padding: '6px 10px', fontSize: 13 }}
+            value={lang}
+            aria-label="Language"
+            onChange={(e) => void handleLanguageChange(e.target.value)}
+          >
+            {SUPPORTED_LANGUAGES.map((l) => (
+              <option key={l.code} value={l.code}>
+                🌐 {l.nativeName}
+              </option>
+            ))}
+          </select>
           <button className="btn sm" onClick={() => setShowSettings(true)}>
-            ⚙ Сеть и TURN
+            {tr('btnNetworkSettings')}
           </button>
         </div>
       </header>
@@ -569,14 +603,14 @@ export function App() {
       {hostConnectedPeer && (
         <div className="host-active-banner">
           <div>
-            <strong>Идёт удалённый сеанс: {hostConnectedPeer}</strong>{' '}
-            <span className="muted">(экстренная остановка: Ctrl+Alt+Shift+Esc)</span>
+            <strong>{tr('hostActiveSession', { peer: hostConnectedPeer })}</strong>{' '}
+            <span className="muted">{tr('emergencyStopHint')}</span>
           </div>
           <button
             className="btn danger sm"
-            onClick={() => hostSessionRef.current?.close('Завершено владельцем ПК')}
+            onClick={() => hostSessionRef.current?.close(tr('btnEndSession'))}
           >
-            Завершить сеанс
+            {tr('btnEndSession')}
           </button>
         </div>
       )}
@@ -584,52 +618,52 @@ export function App() {
       <main className="main-grid">
         <section className="card">
           <div className="row" style={{ justifyContent: 'space-between' }}>
-            <h2>Это устройство (Windows)</h2>
-            <span className="pill">{hostStatus}</span>
+            <h2>{tr('thisDeviceWindows')}</h2>
+            <span className="pill">{hostStatus || tr('stateInit')}</span>
           </div>
 
           <div className="device-code-box">
             <div>
-              <div className="muted">Ваш 9-значный код для входа</div>
+              <div className="muted">{tr('yourCodeHint')}</div>
               <div className="device-code">
                 {config ? formatDeviceId(config.deviceId) : '...'}
               </div>
-              <div className="muted">Отпечаток ключа: {fingerprint || '...'}</div>
+              <div className="muted">{tr('keyFingerprint', { fp: fingerprint || '...' })}</div>
             </div>
             <button
               className="btn"
               onClick={async () => {
                 if (!config) return;
                 await window.directDeskApi.writeClipboard(config.deviceId);
-                showToast('Код скопирован');
+                showToast(tr('toastCodeCopied'));
               }}
             >
-              Копировать
+              {tr('btnCopy')}
             </button>
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div className="muted">
-              Постоянный пароль (PBKDF2-SHA256):{' '}
-              <strong>{config?.passwordRecord ? 'Установлен' : 'Не задан (вход по кнопке)'}</strong>
+              {tr('permanentPasswordLabel')}{' '}
+              <strong>{config?.passwordRecord ? tr('passwordSet') : tr('passwordNotSet')}</strong>
             </div>
             <div className="row">
               <input
                 type="password"
                 className="input"
-                placeholder="Новый постоянный пароль (пусто — отключить)"
+                placeholder={tr('passwordPlaceholder')}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
               />
               <button className="btn" onClick={handleSavePassword}>
-                Сохранить
+                {tr('btnSave')}
               </button>
             </div>
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div className="muted">
-              Доверенные устройства ({config?.trustedPeers.length ?? 0})
+              {tr('trustedDevicesCount', { count: config?.trustedPeers.length ?? 0 })}
             </div>
             {config?.trustedPeers.map((peer) => (
               <div key={peer.pubKeySpkiB64} className="list-item">
@@ -637,7 +671,7 @@ export function App() {
                   <div>
                     <strong>{peer.deviceName}</strong> ({formatDeviceId(peer.deviceId)})
                   </div>
-                  <div className="muted">Ключ: {peer.fingerprint}</div>
+                  <div className="muted">{tr('keyLabel', { fp: peer.fingerprint })}</div>
                 </div>
                 <button
                   className="btn sm danger"
@@ -650,7 +684,7 @@ export function App() {
                     setConfig(updated);
                   }}
                 >
-                  Удалить
+                  {tr('btnDelete')}
                 </button>
               </div>
             ))}
@@ -658,10 +692,10 @@ export function App() {
         </section>
 
         <section className="card">
-          <h2>Подключиться к устройству (ПК / Android / Android TV)</h2>
+          <h2>{tr('connectTitle')}</h2>
           <input
             className="input code-input"
-            placeholder="000 000 000"
+            placeholder={tr('codeInputPlaceholder')}
             value={targetCode}
             onChange={(e) => setTargetCode(e.target.value)}
           />
@@ -669,25 +703,25 @@ export function App() {
             <input
               type="password"
               className="input"
-              placeholder="Постоянный пароль (если настроен)"
+              placeholder={tr('targetPasswordPlaceholder')}
               value={targetPassword}
               onChange={(e) => setTargetPassword(e.target.value)}
             />
             <input
               className="input"
-              placeholder="Имя контакта (напр. ТВ в гостиной)"
+              placeholder={tr('contactLabelPlaceholder')}
               value={contactLabel}
               onChange={(e) => setContactLabel(e.target.value)}
             />
           </div>
           <button className="btn primary" onClick={() => void handleConnect()}>
-            Подключиться по P2P
+            {tr('btnConnectP2P')}
           </button>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 6 }}>
-            <div className="muted">Недавние устройства</div>
+            <div className="muted">{tr('recentDevices')}</div>
             {(!config || config.contacts.length === 0) && (
-              <div className="muted">Список пока пуст — сохранённые устройства появятся здесь</div>
+              <div className="muted">{tr('recentEmpty')}</div>
             )}
             {config?.contacts.map((c) => (
               <div key={c.deviceId} className="list-item">
@@ -705,7 +739,7 @@ export function App() {
                     void handleConnect(c.deviceId);
                   }}
                 >
-                  Войти
+                  {tr('btnEnter')}
                 </button>
               </div>
             ))}
@@ -716,17 +750,19 @@ export function App() {
       {authPrompt && (
         <div className="modal-backdrop">
           <div className="modal">
-            <h2 style={{ margin: 0 }}>Входящий запрос подключения</h2>
+            <h2 style={{ margin: 0 }}>{tr('incomingTitle')}</h2>
             <div>
-              Устройство <strong>{authPrompt.deviceName}</strong> (ID:{' '}
-              {formatDeviceId(authPrompt.deviceId)}) хочет подключиться к вашему экрану.
+              {tr('incomingBody', {
+                name: authPrompt.deviceName,
+                id: formatDeviceId(authPrompt.deviceId),
+              })}
             </div>
             <div className="list-item">
               <div>
-                <div className="muted">Код проверки безопасности</div>
+                <div className="muted">{tr('securityCodeLabel')}</div>
                 <strong style={{ fontSize: 22, letterSpacing: 3 }}>{authPrompt.pairingCode}</strong>
               </div>
-              <div className="muted">Отпечаток: {authPrompt.fingerprint}</div>
+              <div className="muted">{tr('keyLabel', { fp: authPrompt.fingerprint })}</div>
             </div>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button
@@ -736,7 +772,7 @@ export function App() {
                   setAuthPrompt(null);
                 }}
               >
-                Отклонить
+                {tr('btnDeny')}
               </button>
               <button
                 className="btn"
@@ -745,7 +781,7 @@ export function App() {
                   setAuthPrompt(null);
                 }}
               >
-                Разрешить 1 раз
+                {tr('btnAllowOnce')}
               </button>
               <button
                 className="btn success"
@@ -754,7 +790,7 @@ export function App() {
                   setAuthPrompt(null);
                 }}
               >
-                Разрешить и запомнить
+                {tr('btnAllowTrust')}
               </button>
             </div>
           </div>
@@ -764,19 +800,15 @@ export function App() {
       {showSettings && (
         <div className="modal-backdrop">
           <div className="modal">
-            <h2 style={{ margin: 0 }}>Сетевые настройки (Nostr + TURN)</h2>
-            <div className="muted">
-              Публичные релеи (используются только 1–2 сек для поиска по коду):
-            </div>
+            <h2 style={{ margin: 0 }}>{tr('networkModalTitle')}</h2>
+            <div className="muted">{tr('relaysHint')}</div>
             <textarea
               className="input"
               rows={4}
               value={relaysText}
               onChange={(e) => setRelaysText(e.target.value)}
             />
-            <div className="muted">
-              Опциональный TURN-сервер для жёсткого мобильного 4G/5G NAT:
-            </div>
+            <div className="muted">{tr('turnHint')}</div>
             <input
               className="input"
               placeholder="turn:turn.cloudflare.com:3478?transport=udp"
@@ -799,10 +831,10 @@ export function App() {
             </div>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button className="btn" onClick={() => setShowSettings(false)}>
-                Отмена
+                {tr('btnCancel')}
               </button>
               <button className="btn primary" onClick={handleSaveNetworkSettings}>
-                Сохранить
+                {tr('btnSave')}
               </button>
             </div>
           </div>

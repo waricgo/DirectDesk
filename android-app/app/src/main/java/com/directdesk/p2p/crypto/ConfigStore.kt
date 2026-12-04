@@ -30,6 +30,10 @@ class ConfigStore(context: Context) {
         get() = prefs.getString("device_name", null) ?: "${Build.MANUFACTURER} ${Build.MODEL}"
         set(value) = prefs.edit().putString("device_name", value).apply()
 
+    var language: String?
+        get() = prefs.getString("app_language", null)
+        set(value) = prefs.edit().putString("app_language", value).apply()
+
     fun getOrCreateIdentity(): StoredIdentity {
         val pub = prefs.getString("id_pub", null)
         val priv = prefs.getString("id_priv", null)

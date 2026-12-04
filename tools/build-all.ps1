@@ -47,6 +47,8 @@ $env:PATH = "$JdkDir\bin;$GradleDir\bin;$SdkDir\platform-tools;$env:PATH"
 
 Write-Host "=== [3/4] Testing & Building Android / Android TV Application (.apk) ===" -ForegroundColor Cyan
 $AndroidDir = Join-Path $RootDir "android-app"
+New-Item -ItemType Directory -Force -Path "$AndroidDir\app\src\main\assets" | Out-Null
+Copy-Item -Force (Join-Path $RootDir "protocol\locales.json") "$AndroidDir\app\src\main\assets\locales.json"
 Push-Location $AndroidDir
 try {
   & "$GradleDir\bin\gradle.bat" --no-daemon testDebugUnitTest assembleRelease

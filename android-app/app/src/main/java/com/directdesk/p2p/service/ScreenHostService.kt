@@ -17,6 +17,7 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.directdesk.p2p.R
 import com.directdesk.p2p.crypto.ConfigStore
+import com.directdesk.p2p.i18n.I18n
 import com.directdesk.p2p.ui.MainActivity
 import com.directdesk.p2p.webrtc.IncomingAuthPrompt
 import com.directdesk.p2p.webrtc.SessionListener
@@ -31,10 +32,16 @@ class ScreenHostService : Service() {
     private var lastProjectionIntent: Intent? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private fun currentLang(): String {
+        I18n.ensureLoaded(this)
+        return I18n.resolveLanguage(ConfigStore(this).language)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        I18n.ensureLoaded(this)
         createNotificationChannel()
     }
 
@@ -55,7 +62,8 @@ class ScreenHostService : Service() {
 
         if (resultCode == Activity.RESULT_OK && projData != null) {
             lastProjectionIntent = projData
-            val notif = buildNotification("Готов к приёму P2P-подключений")
+            val lang = currentLang()
+            val notif = buildNotification(I18n.t(lang, "androidNotifReady"))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIF_ID,
@@ -105,17 +113,19 @@ class ScreenHostService : Service() {
                 }
 
                 override fun onAuthenticated(platform: String, peerName: String) {
-                    val msg = "Идёт сеанс помощи: $peerName"
+                    val lang = currentLang()
+                    val msg = I18n.t(lang, "hostActiveSession", "peer" to peerName)
                     currentStatus = msg
                     updateNotification(msg)
                     mainHandler.post { statusCallback?.invoke(msg) }
                 }
 
                 override fun onFileReceived(file: File) {
+                    val lang = currentLang()
                     mainHandler.post {
                         Toast.makeText(
                             this@ScreenHostService,
-                            "Получен файл: ${file.name}",
+                            I18n.t(lang, "androidToastFileReceived", "name" to file.name),
                             Toast.LENGTH_LONG,
                         ).show()
                     }
@@ -125,9 +135,8 @@ class ScreenHostService : Service() {
                     mainHandler.post {
                         pendingPrompt = null
                         if (isRunning && lastProjectionIntent != null) {
-                            currentStatus = "Переподключение ожидания..."
+                            currentStatus = I18n.t(currentLang(), "androidNotifReady")
                             statusCallback?.invoke(currentStatus)
-                            // Re-arm host automatically after previous session closes
                             mainHandler.postDelayed({
                                 val p = lastProjectionIntent
                                 if (isRunning && p != null) {
@@ -144,14 +153,15 @@ class ScreenHostService : Service() {
     }
 
     private fun stopHostAndSelf() {
+        val lang = currentLang()
         isRunning = false
         pendingPrompt = null
         lastProjectionIntent = null
-        sessionManager?.close("Завершено владельцем устройства")
+        sessionManager?.close(I18n.t(lang, "btnEndSession"))
         sessionManager = null
         eglBase?.release()
         eglBase = null
-        currentStatus = "Остановлено"
+        currentStatus = I18n.t(lang, "androidStatusIdle")
         mainHandler.post { statusCallback?.invoke(currentStatus) }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -168,7 +178,7 @@ class ScreenHostService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val ch = NotificationChannel(
             CHANNEL_ID,
-            "DirectDesk P2P Сеанс",
+            "DirectDesk P2P",
             NotificationManager.IMPORTANCE_LOW,
         )
         nm.createNotificationChannel(ch)
@@ -180,6 +190,7 @@ class ScreenHostService : Service() {
     }
 
     private fun buildNotification(text: String): Notification {
+        val lang = currentLang()
         val openIntent = PendingIntent.getActivity(
             this,
             1,
@@ -194,11 +205,15 @@ class ScreenHostService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_directdesk)
-            .setContentTitle("DirectDesk — Удалённая помощь")
+            .setContentTitle(I18n.t(lang, "androidNotifTitle"))
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(openIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Завершить", stopIntent)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                I18n.t(lang, "androidNotifStop"),
+                stopIntent,
+            )
             .build()
     }
 
@@ -212,7 +227,7 @@ class ScreenHostService : Service() {
         @Volatile
         var isRunning = false
         @Volatile
-        var currentStatus = "Ожидание не запущено"
+        var currentStatus = ""
         @Volatile
         var pendingPrompt: IncomingAuthPrompt? = null
 
