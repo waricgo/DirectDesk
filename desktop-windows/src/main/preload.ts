@@ -36,6 +36,7 @@ export interface AppConfig {
     username: string;
     credential: string;
   } | null;
+  updateUrl?: string;
 }
 
 contextBridge.exposeInMainWorld('directDeskApi', {
@@ -58,5 +59,13 @@ contextBridge.exposeInMainWorld('directDeskApi', {
     const listener = () => cb();
     ipcRenderer.on('session:emergency-stop', listener);
     return () => ipcRenderer.removeListener('session:emergency-stop', listener);
+  },
+  getAppVersion: (): Promise<string> => ipcRenderer.invoke('update:version'),
+  checkForUpdates: (customUrl?: string) => ipcRenderer.invoke('update:check', customUrl),
+  installUpdate: (info: Record<string, unknown>) => ipcRenderer.invoke('update:install', info),
+  onUpdateProgress: (cb: (pct: number) => void) => {
+    const listener = (_e: unknown, pct: number) => cb(pct);
+    ipcRenderer.on('update:progress', listener);
+    return () => ipcRenderer.removeListener('update:progress', listener);
   },
 });

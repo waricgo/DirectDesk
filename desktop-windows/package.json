@@ -1,6 +1,6 @@
 {
   "name": "directdesk-windows",
-  "version": "1.0.0",
+  "version": "1.0.2-alpha",
   "description": "DirectDesk serverless P2P remote desktop & Android TV support app",
   "main": "dist-electron/desktop-windows/src/main/main.js",
   "scripts": {

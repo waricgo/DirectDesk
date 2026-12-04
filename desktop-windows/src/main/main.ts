@@ -17,6 +17,8 @@ import {
   registerDisplayMediaHandler,
   setSelectedDisplayId,
 } from './screenCapture';
+import { checkForUpdates, downloadAndInstallUpdate } from './updater';
+import { UpdateCandidate } from '../shared/semver';
 
 let mainWindow: BrowserWindow | null = null;
 
@@ -174,6 +176,19 @@ app.whenReady().then(() => {
     }
     fs.writeFileSync(dest, Buffer.from(bytes));
     return dest;
+  });
+
+  ipcMain.handle('update:version', () => app.getVersion());
+  ipcMain.handle('update:check', (_e, customUrl?: string) => {
+    const cfg = readConfigFile();
+    const effectiveUrl = customUrl ?? (typeof cfg.updateUrl === 'string' ? cfg.updateUrl : undefined);
+    return checkForUpdates(effectiveUrl);
+  });
+  ipcMain.handle('update:install', async (_e, info: UpdateCandidate) => {
+    await downloadAndInstallUpdate(info, (pct) => {
+      mainWindow?.webContents.send('update:progress', pct);
+    });
+    return true;
   });
 });
 

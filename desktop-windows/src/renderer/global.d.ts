@@ -1,5 +1,6 @@
 import type { AppConfig } from '../main/preload';
 import type { ScreenInfo } from '../../protocol/messages';
+import type { UpdateCandidate } from '../shared/semver';
 
 export interface DirectDeskApi {
   loadConfig: () => Promise<AppConfig>;
@@ -13,6 +14,10 @@ export interface DirectDeskApi {
   pickFileToSend: () => Promise<{ name: string; size: number; data: Uint8Array } | null>;
   saveReceivedFile: (name: string, bytes: Uint8Array) => Promise<string>;
   onEmergencyStop: (cb: () => void) => () => void;
+  getAppVersion: () => Promise<string>;
+  checkForUpdates: (customUrl?: string) => Promise<UpdateCandidate>;
+  installUpdate: (info: UpdateCandidate) => Promise<boolean>;
+  onUpdateProgress: (cb: (pct: number) => void) => () => void;
 }
 
 declare global {

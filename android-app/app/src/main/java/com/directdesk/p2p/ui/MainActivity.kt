@@ -27,13 +27,18 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.directdesk.p2p.BuildConfig
 import com.directdesk.p2p.R
 import com.directdesk.p2p.crypto.ConfigStore
 import com.directdesk.p2p.crypto.E2eeCrypto
 import com.directdesk.p2p.i18n.I18n
 import com.directdesk.p2p.service.RemoteAssistService
 import com.directdesk.p2p.service.ScreenHostService
+import com.directdesk.p2p.update.AppUpdater
+import com.directdesk.p2p.update.UpdateInfo
 import com.directdesk.p2p.webrtc.IncomingAuthPrompt
+import java.io.File
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
@@ -44,6 +49,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var accessText: TextView
     private lateinit var passwordText: TextView
     private lateinit var trustedText: TextView
+    private val updateExecutor = Executors.newSingleThreadExecutor()
+    private var pendingUpdateApk: File? = null
 
     private fun tr(key: String, vararg args: Pair<String, String>): String = I18n.t(lang, key, *args)
 
@@ -174,6 +181,9 @@ class MainActivity : AppCompatActivity() {
         val btnLanguage = makeTvButton(tr("androidBtnLanguage", "lang" to I18n.nativeName(lang))) {
             showLanguageDialog()
         }
+        val btnCheckUpdate = makeTvButton(tr("updateBtnCheck")) {
+            checkUpdatesAsync(manual = true)
+        }
 
         root.addView(btnStart, btnParams())
         root.addView(btnStop, btnParams())
@@ -182,9 +192,11 @@ class MainActivity : AppCompatActivity() {
         root.addView(btnCopy, btnParams())
         root.addView(btnViewer, btnParams())
         root.addView(btnLanguage, btnParams())
+        root.addView(btnCheckUpdate, btnParams())
 
         setContentView(scroll)
         btnStart.requestFocus()
+        checkUpdatesAsync(manual = false)
 
         ScreenHostService.statusCallback = { s ->
             statusText.text = tr("androidStatusPrefix", "status" to s)
@@ -201,12 +213,117 @@ class MainActivity : AppCompatActivity() {
             ScreenHostService.pendingPrompt = null
             showIncomingPromptDialog(it)
         }
+        pendingUpdateApk?.let { apk ->
+            if (packageManager.canRequestPackageInstalls()) {
+                pendingUpdateApk = null
+                AppUpdater.launchApkInstaller(this, apk)
+            }
+        }
     }
 
     override fun onDestroy() {
         ScreenHostService.statusCallback = null
         ScreenHostService.promptCallback = null
+        updateExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun checkUpdatesAsync(manual: Boolean) {
+        if (manual) {
+            Toast.makeText(this, tr("updateChecking"), Toast.LENGTH_SHORT).show()
+        }
+        updateExecutor.execute {
+            try {
+                val info = AppUpdater.checkForUpdate(BuildConfig.VERSION_NAME, configStore.updateUrl)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (info.available) {
+                        showUpdateAvailableDialog(info)
+                    } else if (manual) {
+                        Toast.makeText(
+                            this,
+                            tr("updateUpToDate", "version" to BuildConfig.VERSION_NAME),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            } catch (e: Exception) {
+                if (manual) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(
+                                this,
+                                tr("updateError", "err" to (e.message ?: "error")),
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showUpdateAvailableDialog(info: UpdateInfo) {
+        val msg = buildString {
+            append(tr("updateAvailableBody"))
+            if (info.notes.isNotBlank()) {
+                append("\n\n")
+                append(info.notes)
+            }
+        }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(tr("updateAvailableTitle", "version" to info.latestVersion))
+            .setMessage(msg)
+            .setPositiveButton(tr("updateBtnOk")) { _, _ -> startDownloadAndInstall(info) }
+            .setNegativeButton(tr("updateBtnLater"), null)
+            .create()
+        dlg.show()
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.requestFocus()
+    }
+
+    private fun startDownloadAndInstall(info: UpdateInfo) {
+        val progressView = TextView(this).apply {
+            text = tr("updateDownloading", "pct" to "0")
+            textSize = 16f
+            setPadding(dp(24), dp(18), dp(24), dp(18))
+        }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(tr("updateAvailableTitle", "version" to info.latestVersion))
+            .setView(progressView)
+            .setCancelable(false)
+            .create()
+        dlg.show()
+
+        updateExecutor.execute {
+            try {
+                val apkFile = AppUpdater.downloadApk(this, info) { pct ->
+                    runOnUiThread {
+                        progressView.text = if (pct >= 100) {
+                            tr("updateInstalling")
+                        } else {
+                            tr("updateDownloading", "pct" to pct.toString())
+                        }
+                    }
+                }
+                runOnUiThread {
+                    dlg.dismiss()
+                    val started = AppUpdater.launchApkInstaller(this, apkFile)
+                    if (!started) {
+                        pendingUpdateApk = apkFile
+                        Toast.makeText(this, tr("updateNeedInstallPerm"), Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    dlg.dismiss()
+                    Toast.makeText(
+                        this,
+                        tr("updateError", "err" to (e.message ?: "download error")),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
     }
 
     private fun refreshUi() {

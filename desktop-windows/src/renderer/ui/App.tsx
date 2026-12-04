@@ -21,6 +21,7 @@ import {
   t,
   TranslationKey,
 } from '../../shared/i18n';
+import type { UpdateCandidate } from '../../shared/semver';
 import { IncomingAuthPrompt, PeerSessionController } from '../webrtc/peerSession';
 
 export function App() {
@@ -56,6 +57,9 @@ export function App() {
   const [turnUser, setTurnUser] = useState('');
   const [turnPass, setTurnPass] = useState('');
   const [relaysText, setRelaysText] = useState(DEFAULT_RELAYS.join('\n'));
+  const [updateUrl, setUpdateUrl] = useState('');
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateCandidate | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<number | null>(null);
 
   const hostSessionRef = useRef<PeerSessionController | null>(null);
   const clientSessionRef = useRef<PeerSessionController | null>(null);
@@ -87,7 +91,26 @@ export function App() {
       setTurnUser(loaded.turnConfig?.username ?? '');
       setTurnPass(loaded.turnConfig?.credential ?? '');
       setRelaysText((loaded.relays?.length ? loaded.relays : [...DEFAULT_RELAYS]).join('\n'));
+      setUpdateUrl(loaded.updateUrl ?? '');
     })();
+  }, []);
+
+  useEffect(() => {
+    const offProgress = window.directDeskApi.onUpdateProgress((pct) => {
+      setUpdateProgress(pct);
+    });
+    const timer = setTimeout(() => {
+      void window.directDeskApi
+        .checkForUpdates()
+        .then((res) => {
+          if (res.available) setAvailableUpdate(res);
+        })
+        .catch(() => {});
+    }, 3000);
+    return () => {
+      clearTimeout(timer);
+      offProgress();
+    };
   }, []);
 
   useEffect(() => {
@@ -261,10 +284,37 @@ export function App() {
     const updated = await window.directDeskApi.saveConfig({
       relays: relays.length ? relays : [...DEFAULT_RELAYS],
       turnConfig,
+      updateUrl: updateUrl.trim() || undefined,
     });
     setConfig(updated);
     setShowSettings(false);
     showToast(tr('toastNetworkUpdated'));
+  };
+
+  const handleManualUpdateCheck = async () => {
+    showToast(tr('updateChecking'));
+    try {
+      const res = await window.directDeskApi.checkForUpdates(updateUrl.trim() || undefined);
+      if (res.available) {
+        setShowSettings(false);
+        setAvailableUpdate(res);
+      } else {
+        showToast(tr('updateUpToDate', { version: res.currentVersion }));
+      }
+    } catch (e) {
+      showToast(tr('updateError', { err: e instanceof Error ? e.message : String(e) }));
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!availableUpdate) return;
+    setUpdateProgress(0);
+    try {
+      await window.directDeskApi.installUpdate(availableUpdate);
+    } catch (e) {
+      setUpdateProgress(null);
+      showToast(tr('updateError', { err: e instanceof Error ? e.message : String(e) }));
+    }
   };
 
   const computeNormPos = (e: React.MouseEvent<HTMLVideoElement>) => {
@@ -829,12 +879,73 @@ export function App() {
                 onChange={(e) => setTurnPass(e.target.value)}
               />
             </div>
-            <div className="row" style={{ justifyContent: 'flex-end' }}>
-              <button className="btn" onClick={() => setShowSettings(false)}>
-                {tr('btnCancel')}
+            <div className="muted">{tr('updateManifestHint')}</div>
+            <input
+              className="input"
+              placeholder="https://api.github.com/repos/waricgo/DirectDesk/releases"
+              value={updateUrl}
+              onChange={(e) => setUpdateUrl(e.target.value)}
+            />
+            <div className="row" style={{ justifyContent: 'space-between' }}>
+              <button className="btn" onClick={() => void handleManualUpdateCheck()}>
+                {tr('updateBtnCheck')}
               </button>
-              <button className="btn primary" onClick={handleSaveNetworkSettings}>
-                {tr('btnSave')}
+              <div className="row">
+                <button className="btn" onClick={() => setShowSettings(false)}>
+                  {tr('btnCancel')}
+                </button>
+                <button className="btn primary" onClick={handleSaveNetworkSettings}>
+                  {tr('btnSave')}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {availableUpdate && (
+        <div className="modal-backdrop">
+          <div className="modal">
+            <h2 style={{ margin: 0 }}>
+              {tr('updateAvailableTitle', { version: availableUpdate.latestVersion })}
+            </h2>
+            <div>{tr('updateAvailableBody')}</div>
+            {availableUpdate.notes && (
+              <div className="list-item" style={{ whiteSpace: 'pre-wrap', fontSize: 13 }}>
+                {availableUpdate.notes}
+              </div>
+            )}
+            {updateProgress !== null && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div className="muted">
+                  {updateProgress >= 100
+                    ? tr('updateInstalling')
+                    : tr('updateDownloading', { pct: updateProgress })}
+                </div>
+                <div style={{ height: 8, background: '#1e293b', borderRadius: 4, overflow: 'hidden' }}>
+                  <div
+                    style={{
+                      width: `${updateProgress}%`,
+                      height: '100%',
+                      background: '#3b82f6',
+                      transition: 'width 0.15s',
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              {updateProgress === null && (
+                <button className="btn" onClick={() => setAvailableUpdate(null)}>
+                  {tr('updateBtnLater')}
+                </button>
+              )}
+              <button
+                className="btn primary"
+                disabled={updateProgress !== null}
+                onClick={() => void handleInstallUpdate()}
+              >
+                {tr('updateBtnOk')}
               </button>
             </div>
           </div>

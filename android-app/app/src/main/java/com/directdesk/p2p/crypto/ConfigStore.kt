@@ -34,6 +34,10 @@ class ConfigStore(context: Context) {
         get() = prefs.getString("app_language", null)
         set(value) = prefs.edit().putString("app_language", value).apply()
 
+    var updateUrl: String?
+        get() = prefs.getString("update_url", null)
+        set(value) = prefs.edit().putString("update_url", value?.trim()).apply()
+
     fun getOrCreateIdentity(): StoredIdentity {
         val pub = prefs.getString("id_pub", null)
         val priv = prefs.getString("id_priv", null)

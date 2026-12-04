@@ -1,25 +1,105 @@
 {
   "languages": [
-    { "code": "ru", "nativeName": "Русский", "rtl": false },
-    { "code": "en", "nativeName": "English", "rtl": false },
-    { "code": "uk", "nativeName": "Українська", "rtl": false },
-    { "code": "id", "nativeName": "Bahasa Indonesia", "rtl": false },
-    { "code": "kk", "nativeName": "Қазақша", "rtl": false },
-    { "code": "es", "nativeName": "Español", "rtl": false },
-    { "code": "fr", "nativeName": "Français", "rtl": false },
-    { "code": "de", "nativeName": "Deutsch", "rtl": false },
-    { "code": "it", "nativeName": "Italiano", "rtl": false },
-    { "code": "pt", "nativeName": "Português", "rtl": false },
-    { "code": "pl", "nativeName": "Polski", "rtl": false },
-    { "code": "tr", "nativeName": "Türkçe", "rtl": false },
-    { "code": "ar", "nativeName": "العربية", "rtl": true },
-    { "code": "zh", "nativeName": "中文 (简体)", "rtl": false },
-    { "code": "ja", "nativeName": "日本語", "rtl": false },
-    { "code": "ko", "nativeName": "한국어", "rtl": false },
-    { "code": "hi", "nativeName": "हिन्दी", "rtl": false },
-    { "code": "vi", "nativeName": "Tiếng Việt", "rtl": false },
-    { "code": "nl", "nativeName": "Nederlands", "rtl": false },
-    { "code": "cs", "nativeName": "Čeština", "rtl": false }
+    {
+      "code": "ru",
+      "nativeName": "Русский",
+      "rtl": false
+    },
+    {
+      "code": "en",
+      "nativeName": "English",
+      "rtl": false
+    },
+    {
+      "code": "uk",
+      "nativeName": "Українська",
+      "rtl": false
+    },
+    {
+      "code": "id",
+      "nativeName": "Bahasa Indonesia",
+      "rtl": false
+    },
+    {
+      "code": "kk",
+      "nativeName": "Қазақша",
+      "rtl": false
+    },
+    {
+      "code": "es",
+      "nativeName": "Español",
+      "rtl": false
+    },
+    {
+      "code": "fr",
+      "nativeName": "Français",
+      "rtl": false
+    },
+    {
+      "code": "de",
+      "nativeName": "Deutsch",
+      "rtl": false
+    },
+    {
+      "code": "it",
+      "nativeName": "Italiano",
+      "rtl": false
+    },
+    {
+      "code": "pt",
+      "nativeName": "Português",
+      "rtl": false
+    },
+    {
+      "code": "pl",
+      "nativeName": "Polski",
+      "rtl": false
+    },
+    {
+      "code": "tr",
+      "nativeName": "Türkçe",
+      "rtl": false
+    },
+    {
+      "code": "ar",
+      "nativeName": "العربية",
+      "rtl": true
+    },
+    {
+      "code": "zh",
+      "nativeName": "中文 (简体)",
+      "rtl": false
+    },
+    {
+      "code": "ja",
+      "nativeName": "日本語",
+      "rtl": false
+    },
+    {
+      "code": "ko",
+      "nativeName": "한국어",
+      "rtl": false
+    },
+    {
+      "code": "hi",
+      "nativeName": "हिन्दी",
+      "rtl": false
+    },
+    {
+      "code": "vi",
+      "nativeName": "Tiếng Việt",
+      "rtl": false
+    },
+    {
+      "code": "nl",
+      "nativeName": "Nederlands",
+      "rtl": false
+    },
+    {
+      "code": "cs",
+      "nativeName": "Čeština",
+      "rtl": false
+    }
   ],
   "strings": {
     "ru": {
@@ -113,7 +193,19 @@
       "androidNotifReady": "Готов к приёму P2P-подключений",
       "androidNotifStop": "Завершить",
       "androidToastFileReceived": "Получен файл: {name}",
-      "androidChooseLanguage": "Выберите язык"
+      "androidChooseLanguage": "Выберите язык",
+      "updateAvailableTitle": "Доступно обновление ({version})",
+      "updateAvailableBody": "Нажмите OK, чтобы скачать и установить новую версию DirectDesk.",
+      "updateBtnOk": "OK — Обновить",
+      "updateBtnLater": "Позже",
+      "updateDownloading": "Загрузка обновления: {pct}%",
+      "updateInstalling": "Проверка и установка обновления...",
+      "updateBtnCheck": "🔄 Проверить обновления",
+      "updateChecking": "Проверка обновлений...",
+      "updateUpToDate": "Установлена актуальная версия ({version})",
+      "updateError": "Не удалось проверить обновление: {err}",
+      "updateNeedInstallPerm": "Разрешите установку обновлений из DirectDesk в настройках Android",
+      "updateManifestHint": "Опциональный URL манифеста обновлений (по умолчанию GitHub Releases):"
     },
     "en": {
       "badgeServerless": "Serverless • E2EE",
@@ -206,7 +298,19 @@
       "androidNotifReady": "Ready for incoming P2P connections",
       "androidNotifStop": "Disconnect",
       "androidToastFileReceived": "File received: {name}",
-      "androidChooseLanguage": "Select language"
+      "androidChooseLanguage": "Select language",
+      "updateAvailableTitle": "Update available ({version})",
+      "updateAvailableBody": "Click OK to download and install the new DirectDesk version.",
+      "updateBtnOk": "OK — Update",
+      "updateBtnLater": "Later",
+      "updateDownloading": "Downloading update: {pct}%",
+      "updateInstalling": "Verifying & installing update...",
+      "updateBtnCheck": "🔄 Check for updates",
+      "updateChecking": "Checking for updates...",
+      "updateUpToDate": "Up to date ({version})",
+      "updateError": "Update check failed: {err}",
+      "updateNeedInstallPerm": "Allow installing updates from DirectDesk in Android settings",
+      "updateManifestHint": "Optional custom update manifest URL (defaults to GitHub Releases):"
     },
     "uk": {
       "badgeServerless": "Без серверів • E2EE",
@@ -299,7 +403,19 @@
       "androidNotifReady": "Готовий до прийому P2P-підключень",
       "androidNotifStop": "Завершити",
       "androidToastFileReceived": "Отримано файл: {name}",
-      "androidChooseLanguage": "Виберіть мову"
+      "androidChooseLanguage": "Виберіть мову",
+      "updateAvailableTitle": "Доступне оновлення ({version})",
+      "updateAvailableBody": "Натисніть OK, щоб завантажити та встановити нову версію DirectDesk.",
+      "updateBtnOk": "OK — Оновити",
+      "updateBtnLater": "Пізніше",
+      "updateDownloading": "Завантаження оновлення: {pct}%",
+      "updateInstalling": "Перевірка та встановлення оновлення...",
+      "updateBtnCheck": "🔄 Перевірити оновлення",
+      "updateChecking": "Перевірка оновлень...",
+      "updateUpToDate": "Встановлено актуальну версію ({version})",
+      "updateError": "Не вдалося перевірити оновлення: {err}",
+      "updateNeedInstallPerm": "Дозвольте встановлення оновлень із DirectDesk у налаштуваннях Android",
+      "updateManifestHint": "Опціональний URL маніфесту оновлень (за замовчуванням GitHub Releases):"
     },
     "id": {
       "badgeServerless": "Tanpa server • E2EE",
@@ -392,7 +508,19 @@
       "androidNotifReady": "Siap menerima koneksi P2P",
       "androidNotifStop": "Akhiri",
       "androidToastFileReceived": "Berkas diterima: {name}",
-      "androidChooseLanguage": "Pilih bahasa"
+      "androidChooseLanguage": "Pilih bahasa",
+      "updateAvailableTitle": "Pembaruan tersedia ({version})",
+      "updateAvailableBody": "Klik OK untuk mengunduh dan memasang versi baru DirectDesk.",
+      "updateBtnOk": "OK — Perbarui",
+      "updateBtnLater": "Nanti",
+      "updateDownloading": "Mengunduh pembaruan: {pct}%",
+      "updateInstalling": "Memverifikasi & memasang pembaruan...",
+      "updateBtnCheck": "🔄 Periksa pembaruan",
+      "updateChecking": "Memeriksa pembaruan...",
+      "updateUpToDate": "Versi terbaru terpasang ({version})",
+      "updateError": "Gagal memeriksa pembaruan: {err}",
+      "updateNeedInstallPerm": "Izinkan pemasangan pembaruan dari DirectDesk di pengaturan Android",
+      "updateManifestHint": "URL manifes pembaruan opsional (default GitHub Releases):"
     },
     "kk": {
       "badgeServerless": "Серверсіз • E2EE",
@@ -485,7 +613,19 @@
       "androidNotifReady": "P2P қосылымдарды қабылдауға дайын",
       "androidNotifStop": "Аяқтау",
       "androidToastFileReceived": "Файл алынды: {name}",
-      "androidChooseLanguage": "Тілді таңдаңыз"
+      "androidChooseLanguage": "Тілді таңдаңыз",
+      "updateAvailableTitle": "Жаңарту қолжетімді ({version})",
+      "updateAvailableBody": "DirectDesk жаңа нұсқасын жүктеу және орнату үшін OK басыңыз.",
+      "updateBtnOk": "OK — Жаңарту",
+      "updateBtnLater": "Кейінірек",
+      "updateDownloading": "Жаңартуды жүктеу: {pct}%",
+      "updateInstalling": "Жаңартуды тексеру және орнату...",
+      "updateBtnCheck": "🔄 Жаңартуларды тексеру",
+      "updateChecking": "Жаңартулар тексерілуде...",
+      "updateUpToDate": "Соңғы нұсқа орнатылған ({version})",
+      "updateError": "Жаңартуды тексеру сәтсіз аяқталды: {err}",
+      "updateNeedInstallPerm": "Android баптауларында DirectDesk арқылы орнатуға рұқсат беріңіз",
+      "updateManifestHint": "Қосымша жаңарту манифестінің URL мекенжайы (әдепкі GitHub Releases):"
     },
     "es": {
       "badgeServerless": "Sin servidores • E2EE",
@@ -578,7 +718,19 @@
       "androidNotifReady": "Listo para conexiones P2P entrantes",
       "androidNotifStop": "Finalizar",
       "androidToastFileReceived": "Archivo recibido: {name}",
-      "androidChooseLanguage": "Elegir idioma"
+      "androidChooseLanguage": "Elegir idioma",
+      "updateAvailableTitle": "Actualización disponible ({version})",
+      "updateAvailableBody": "Pulsa OK para descargar e instalar la nueva versión de DirectDesk.",
+      "updateBtnOk": "OK — Actualizar",
+      "updateBtnLater": "Más tarde",
+      "updateDownloading": "Descargando actualización: {pct}%",
+      "updateInstalling": "Verificando e instalando...",
+      "updateBtnCheck": "🔄 Buscar actualizaciones",
+      "updateChecking": "Buscando actualizaciones...",
+      "updateUpToDate": "Versión actualizada ({version})",
+      "updateError": "Error al comprobar actualizaciones: {err}",
+      "updateNeedInstallPerm": "Permite instalar actualizaciones desde DirectDesk en ajustes de Android",
+      "updateManifestHint": "URL opcional de manifiesto de actualización (por defecto GitHub Releases):"
     },
     "fr": {
       "badgeServerless": "Sans serveur • E2EE",
@@ -671,7 +823,19 @@
       "androidNotifReady": "Prêt pour les connexions P2P",
       "androidNotifStop": "Terminer",
       "androidToastFileReceived": "Fichier reçu : {name}",
-      "androidChooseLanguage": "Choisir la langue"
+      "androidChooseLanguage": "Choisir la langue",
+      "updateAvailableTitle": "Mise à jour disponible ({version})",
+      "updateAvailableBody": "Cliquez sur OK pour télécharger et installer la nouvelle version de DirectDesk.",
+      "updateBtnOk": "OK — Mettre à jour",
+      "updateBtnLater": "Plus tard",
+      "updateDownloading": "Téléchargement : {pct}%",
+      "updateInstalling": "Vérification et installation...",
+      "updateBtnCheck": "🔄 Vérifier les mises à jour",
+      "updateChecking": "Recherche de mises à jour...",
+      "updateUpToDate": "Vous avez la dernière version ({version})",
+      "updateError": "Échec de vérification : {err}",
+      "updateNeedInstallPerm": "Autorisez l'installation depuis DirectDesk dans les paramètres Android",
+      "updateManifestHint": "URL de manifeste personnalisée (par défaut GitHub Releases) :"
     },
     "de": {
       "badgeServerless": "Serverlos • E2EE",
@@ -764,7 +928,19 @@
       "androidNotifReady": "Bereit für eingehende P2P-Verbindungen",
       "androidNotifStop": "Beenden",
       "androidToastFileReceived": "Datei empfangen: {name}",
-      "androidChooseLanguage": "Sprache wählen"
+      "androidChooseLanguage": "Sprache wählen",
+      "updateAvailableTitle": "Update verfügbar ({version})",
+      "updateAvailableBody": "Klicken Sie auf OK, um die neue DirectDesk-Version herunterzuladen und zu installieren.",
+      "updateBtnOk": "OK — Aktualisieren",
+      "updateBtnLater": "Später",
+      "updateDownloading": "Update wird geladen: {pct}%",
+      "updateInstalling": "Wird geprüft und installiert...",
+      "updateBtnCheck": "🔄 Nach Updates suchen",
+      "updateChecking": "Suche nach Updates...",
+      "updateUpToDate": "Aktuelle Version installiert ({version})",
+      "updateError": "Update-Prüfung fehlgeschlagen: {err}",
+      "updateNeedInstallPerm": "Erlauben Sie App-Installationen für DirectDesk in den Android-Einstellungen",
+      "updateManifestHint": "Optionale Update-Manifest-URL (Standard: GitHub Releases):"
     },
     "it": {
       "badgeServerless": "Senza server • E2EE",
@@ -857,7 +1033,19 @@
       "androidNotifReady": "Pronto per connessioni P2P",
       "androidNotifStop": "Termina",
       "androidToastFileReceived": "File ricevuto: {name}",
-      "androidChooseLanguage": "Scegli lingua"
+      "androidChooseLanguage": "Scegli lingua",
+      "updateAvailableTitle": "Aggiornamento disponibile ({version})",
+      "updateAvailableBody": "Premi OK per scaricare e installare la nuova versione di DirectDesk.",
+      "updateBtnOk": "OK — Aggiorna",
+      "updateBtnLater": "Più tardi",
+      "updateDownloading": "Download aggiornamento: {pct}%",
+      "updateInstalling": "Verifica e installazione...",
+      "updateBtnCheck": "🔄 Controlla aggiornamenti",
+      "updateChecking": "Controllo aggiornamenti...",
+      "updateUpToDate": "Versione aggiornata ({version})",
+      "updateError": "Controllo aggiornamenti fallito: {err}",
+      "updateNeedInstallPerm": "Consenti l'installazione da DirectDesk nelle impostazioni Android",
+      "updateManifestHint": "URL manifesto aggiornamenti opzionale (predefinito GitHub Releases):"
     },
     "pt": {
       "badgeServerless": "Sem servidor • E2EE",
@@ -950,7 +1138,19 @@
       "androidNotifReady": "Pronto para conexões P2P",
       "androidNotifStop": "Encerrar",
       "androidToastFileReceived": "Arquivo recebido: {name}",
-      "androidChooseLanguage": "Escolher idioma"
+      "androidChooseLanguage": "Escolher idioma",
+      "updateAvailableTitle": "Atualização disponível ({version})",
+      "updateAvailableBody": "Clique em OK para baixar e instalar a nova versão do DirectDesk.",
+      "updateBtnOk": "OK — Atualizar",
+      "updateBtnLater": "Depois",
+      "updateDownloading": "Baixando atualização: {pct}%",
+      "updateInstalling": "Verificando e instalando...",
+      "updateBtnCheck": "🔄 Verificar atualizações",
+      "updateChecking": "Verificando atualizações...",
+      "updateUpToDate": "Versão atualizada ({version})",
+      "updateError": "Falha ao verificar atualização: {err}",
+      "updateNeedInstallPerm": "Permita instalar atualizações do DirectDesk nas configurações do Android",
+      "updateManifestHint": "URL opcional do manifesto de atualização (padrão GitHub Releases):"
     },
     "pl": {
       "badgeServerless": "Bez serwerów • E2EE",
@@ -1043,7 +1243,19 @@
       "androidNotifReady": "Gotowy na połączenia P2P",
       "androidNotifStop": "Zakończ",
       "androidToastFileReceived": "Odebrano plik: {name}",
-      "androidChooseLanguage": "Wybierz język"
+      "androidChooseLanguage": "Wybierz język",
+      "updateAvailableTitle": "Dostępna aktualizacja ({version})",
+      "updateAvailableBody": "Kliknij OK, aby pobrać i zainstalować nową wersję DirectDesk.",
+      "updateBtnOk": "OK — Aktualizuj",
+      "updateBtnLater": "Później",
+      "updateDownloading": "Pobieranie aktualizacji: {pct}%",
+      "updateInstalling": "Weryfikacja i instalacja...",
+      "updateBtnCheck": "🔄 Sprawdź aktualizacje",
+      "updateChecking": "Sprawdzanie aktualizacji...",
+      "updateUpToDate": "Masz najnowszą wersję ({version})",
+      "updateError": "Błąd sprawdzania aktualizacji: {err}",
+      "updateNeedInstallPerm": "Zezwól na instalowanie aplikacji z DirectDesk w ustawieniach Androida",
+      "updateManifestHint": "Opcjonalny URL manifestu aktualizacji (domyślnie GitHub Releases):"
     },
     "tr": {
       "badgeServerless": "Sunucusuz • E2EE",
@@ -1136,7 +1348,19 @@
       "androidNotifReady": "Gelen P2P bağlantıları için hazır",
       "androidNotifStop": "Bitir",
       "androidToastFileReceived": "Dosya alındı: {name}",
-      "androidChooseLanguage": "Dil seçin"
+      "androidChooseLanguage": "Dil seçin",
+      "updateAvailableTitle": "Güncelleme mevcut ({version})",
+      "updateAvailableBody": "Yeni DirectDesk sürümünü indirip kurmak için Tamam düğmesine basın.",
+      "updateBtnOk": "Tamam — Güncelle",
+      "updateBtnLater": "Sonra",
+      "updateDownloading": "Güncelleme indiriliyor: {pct}%",
+      "updateInstalling": "Doğrulanıyor ve kuruluyor...",
+      "updateBtnCheck": "🔄 Güncellemeleri denetle",
+      "updateChecking": "Güncellemeler denetleniyor...",
+      "updateUpToDate": "En güncel sürüm yüklü ({version})",
+      "updateError": "Güncelleme kontrolü başarısız: {err}",
+      "updateNeedInstallPerm": "Android ayarlarında DirectDesk üzerinden kuruluma izin verin",
+      "updateManifestHint": "İsteğe bağlı güncelleme manifest URL (varsayılan GitHub Releases):"
     },
     "ar": {
       "badgeServerless": "بدون خوادم • E2EE",
@@ -1229,7 +1453,19 @@
       "androidNotifReady": "جاهز لاستقبال اتصالات P2P",
       "androidNotifStop": "إنهاء",
       "androidToastFileReceived": "تم استلام الملف: {name}",
-      "androidChooseLanguage": "اختر اللغة"
+      "androidChooseLanguage": "اختر اللغة",
+      "updateAvailableTitle": "يتوفر تحديث جديد ({version})",
+      "updateAvailableBody": "اضغط موافق لتنزيل وتثبيت الإصدار الجديد من DirectDesk.",
+      "updateBtnOk": "موافق — تحديث",
+      "updateBtnLater": "لاحقاً",
+      "updateDownloading": "جارٍ تنزيل التحديث: {pct}%",
+      "updateInstalling": "جارٍ التحقق والتثبيت...",
+      "updateBtnCheck": "🔄 التحقق من التحديثات",
+      "updateChecking": "جارٍ التحقق من التحديثات...",
+      "updateUpToDate": "لديك أحدث إصدار ({version})",
+      "updateError": "تعذر التحقق من التحديث: {err}",
+      "updateNeedInstallPerm": "يرجى السماح بالتثبيت من DirectDesk في إعدادات Android",
+      "updateManifestHint": "رابط بيان التحديث الاختياري (الافتراضي GitHub Releases):"
     },
     "zh": {
       "badgeServerless": "无服务器 • 端到端加密",
@@ -1322,7 +1558,19 @@
       "androidNotifReady": "已准备好接收 P2P 连接",
       "androidNotifStop": "结束",
       "androidToastFileReceived": "已收到文件：{name}",
-      "androidChooseLanguage": "选择语言"
+      "androidChooseLanguage": "选择语言",
+      "updateAvailableTitle": "发现新版本 ({version})",
+      "updateAvailableBody": "点击确定以下载并安装最新版 DirectDesk。",
+      "updateBtnOk": "确定 — 更新",
+      "updateBtnLater": "稍后",
+      "updateDownloading": "正在下载更新：{pct}%",
+      "updateInstalling": "正在校验并安装更新...",
+      "updateBtnCheck": "🔄 检查更新",
+      "updateChecking": "正在检查更新...",
+      "updateUpToDate": "已是最新版本 ({version})",
+      "updateError": "检查更新失败：{err}",
+      "updateNeedInstallPerm": "请在 Android 设置中允许 DirectDesk 安装更新",
+      "updateManifestHint": "可选自定义更新清单 URL（默认 GitHub Releases）："
     },
     "ja": {
       "badgeServerless": "サーバーレス • E2EE",
@@ -1415,7 +1663,19 @@
       "androidNotifReady": "P2P接続の待機中",
       "androidNotifStop": "終了",
       "androidToastFileReceived": "ファイルを受信しました: {name}",
-      "androidChooseLanguage": "言語を選択"
+      "androidChooseLanguage": "言語を選択",
+      "updateAvailableTitle": "アップデートがあります ({version})",
+      "updateAvailableBody": "OK を押すと新しい DirectDesk をダウンロードしてインストールします。",
+      "updateBtnOk": "OK — 更新",
+      "updateBtnLater": "後で",
+      "updateDownloading": "ダウンロード中: {pct}%",
+      "updateInstalling": "検証してインストール中...",
+      "updateBtnCheck": "🔄 アップデートを確認",
+      "updateChecking": "アップデートを確認中...",
+      "updateUpToDate": "最新バージョンです ({version})",
+      "updateError": "確認に失敗しました: {err}",
+      "updateNeedInstallPerm": "Android設定で DirectDesk からのインストールを許可してください",
+      "updateManifestHint": "カスタム更新マニフェストURL（既定は GitHub Releases）:"
     },
     "ko": {
       "badgeServerless": "서버리스 • E2EE",
@@ -1508,7 +1768,19 @@
       "androidNotifReady": "P2P 연결 수신 준비 완료",
       "androidNotifStop": "종료",
       "androidToastFileReceived": "파일 수신됨: {name}",
-      "androidChooseLanguage": "언어 선택"
+      "androidChooseLanguage": "언어 선택",
+      "updateAvailableTitle": "업데이트 가능 ({version})",
+      "updateAvailableBody": "확인을 누르면 새 버전의 DirectDesk를 다운로드하고 설치합니다.",
+      "updateBtnOk": "확인 — 업데이트",
+      "updateBtnLater": "나중에",
+      "updateDownloading": "업데이트 다운로드 중: {pct}%",
+      "updateInstalling": "검증 및 설치 중...",
+      "updateBtnCheck": "🔄 업데이트 확인",
+      "updateChecking": "업데이트 확인 중...",
+      "updateUpToDate": "최신 버전입니다 ({version})",
+      "updateError": "업데이트 확인 실패: {err}",
+      "updateNeedInstallPerm": "Android 설정에서 DirectDesk의 앱 설치 권한을 허용하세요",
+      "updateManifestHint": "사용자 지정 업데이트 매니페스트 URL (기본값: GitHub Releases):"
     },
     "hi": {
       "badgeServerless": "सर्वरलेस • E2EE",
@@ -1601,7 +1873,19 @@
       "androidNotifReady": "P2P कनेक्शन के लिए तैयार",
       "androidNotifStop": "समाप्त",
       "androidToastFileReceived": "फ़ाइल प्राप्त हुई: {name}",
-      "androidChooseLanguage": "भाषा चुनें"
+      "androidChooseLanguage": "भाषा चुनें",
+      "updateAvailableTitle": "अपडेट उपलब्ध है ({version})",
+      "updateAvailableBody": "नया DirectDesk संस्करण डाउनलोड और इंस्टॉल करने के लिए OK दबाएं।",
+      "updateBtnOk": "OK — अपडेट करें",
+      "updateBtnLater": "बाद में",
+      "updateDownloading": "अपडेट डाउनलोड हो रहा है: {pct}%",
+      "updateInstalling": "सत्यापन और इंस्टॉल हो रहा है...",
+      "updateBtnCheck": "🔄 अपडेट जांचें",
+      "updateChecking": "अपडेट जांचा जा रहा है...",
+      "updateUpToDate": "नवीनतम संस्करण इंस्टॉल है ({version})",
+      "updateError": "अपडेट जांच विफल: {err}",
+      "updateNeedInstallPerm": "Android सेटिंग्स में DirectDesk से इंस्टॉल करने की अनुमति दें",
+      "updateManifestHint": "वैकल्पिक अपडेट मैनिफ़ेस्ट URL (डिफ़ॉल्ट GitHub Releases):"
     },
     "vi": {
       "badgeServerless": "Không máy chủ • E2EE",
@@ -1694,7 +1978,19 @@
       "androidNotifReady": "Sẵn sàng nhận kết nối P2P",
       "androidNotifStop": "Kết thúc",
       "androidToastFileReceived": "Đã nhận tệp: {name}",
-      "androidChooseLanguage": "Chọn ngôn ngữ"
+      "androidChooseLanguage": "Chọn ngôn ngữ",
+      "updateAvailableTitle": "Có bản cập nhật mới ({version})",
+      "updateAvailableBody": "Nhấn OK để tải xuống và cài đặt phiên bản DirectDesk mới.",
+      "updateBtnOk": "OK — Cập nhật",
+      "updateBtnLater": "Để sau",
+      "updateDownloading": "Đang tải cập nhật: {pct}%",
+      "updateInstalling": "Đang xác minh và cài đặt...",
+      "updateBtnCheck": "🔄 Kiểm tra cập nhật",
+      "updateChecking": "Đang kiểm tra cập nhật...",
+      "updateUpToDate": "Bạn đang dùng bản mới nhất ({version})",
+      "updateError": "Không thể kiểm tra cập nhật: {err}",
+      "updateNeedInstallPerm": "Hãy cấp quyền cài đặt ứng dụng cho DirectDesk trong cài đặt Android",
+      "updateManifestHint": "URL tệp kê khai cập nhật tùy chọn (mặc định GitHub Releases):"
     },
     "nl": {
       "badgeServerless": "Serverloos • E2EE",
@@ -1787,7 +2083,19 @@
       "androidNotifReady": "Klaar voor inkomende P2P-verbindingen",
       "androidNotifStop": "Stoppen",
       "androidToastFileReceived": "Bestand ontvangen: {name}",
-      "androidChooseLanguage": "Kies taal"
+      "androidChooseLanguage": "Kies taal",
+      "updateAvailableTitle": "Update beschikbaar ({version})",
+      "updateAvailableBody": "Klik op OK om de nieuwe versie van DirectDesk te downloaden en installeren.",
+      "updateBtnOk": "OK — Bijwerken",
+      "updateBtnLater": "Later",
+      "updateDownloading": "Update downloaden: {pct}%",
+      "updateInstalling": "Controleren en installeren...",
+      "updateBtnCheck": "🔄 Controleren op updates",
+      "updateChecking": "Controleren op updates...",
+      "updateUpToDate": "U gebruikt de nieuwste versie ({version})",
+      "updateError": "Updatecontrole mislukt: {err}",
+      "updateNeedInstallPerm": "Sta installeren vanuit DirectDesk toe in de Android-instellingen",
+      "updateManifestHint": "Optionele aangepaste update-manifest-URL (standaard GitHub Releases):"
     },
     "cs": {
       "badgeServerless": "Bez serverů • E2EE",
@@ -1880,7 +2188,19 @@
       "androidNotifReady": "Připraveno k příjmu P2P připojení",
       "androidNotifStop": "Ukončit",
       "androidToastFileReceived": "Soubor přijat: {name}",
-      "androidChooseLanguage": "Vyberte jazyk"
+      "androidChooseLanguage": "Vyberte jazyk",
+      "updateAvailableTitle": "Je dostupná aktualizace ({version})",
+      "updateAvailableBody": "Klikněte na OK pro stažení a instalaci nové verze DirectDesk.",
+      "updateBtnOk": "OK — Aktualizovat",
+      "updateBtnLater": "Později",
+      "updateDownloading": "Stahování aktualizace: {pct}%",
+      "updateInstalling": "Ověřování a instalace...",
+      "updateBtnCheck": "🔄 Zkontrolovat aktualizace",
+      "updateChecking": "Kontrola aktualizací...",
+      "updateUpToDate": "Máte nejnovější verzi ({version})",
+      "updateError": "Kontrola aktualizací selhala: {err}",
+      "updateNeedInstallPerm": "Povolte instalaci z DirectDesk v nastavení Androidu",
+      "updateManifestHint": "Volitelná URL manifestu aktualizací (výchozí GitHub Releases):"
     }
   }
 }
