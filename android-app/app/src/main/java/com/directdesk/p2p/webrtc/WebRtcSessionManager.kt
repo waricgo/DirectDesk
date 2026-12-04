@@ -1,0 +1,772 @@
+package com.directdesk.p2p.webrtc
+
+import android.app.UiModeManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
+import android.media.AudioManager
+import android.media.projection.MediaProjection
+import android.os.Handler
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.WindowManager
+import com.directdesk.p2p.crypto.AuthRateLimiter
+import com.directdesk.p2p.crypto.ConfigStore
+import com.directdesk.p2p.crypto.E2eeCrypto
+import com.directdesk.p2p.crypto.TrustedPeer
+import com.directdesk.p2p.service.RemoteAssistService
+import com.directdesk.p2p.signaling.NostrSignalingClient
+import org.json.JSONArray
+import org.json.JSONObject
+import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoDecoderFactory
+import org.webrtc.DefaultVideoEncoderFactory
+import org.webrtc.EglBase
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpReceiver
+import org.webrtc.RtpTransceiver
+import org.webrtc.ScreenCapturerAndroid
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoCapturer
+import org.webrtc.VideoSource
+import org.webrtc.VideoTrack
+import org.webrtc.audio.JavaAudioDeviceModule
+import java.io.File
+import java.nio.ByteBuffer
+import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+
+data class IncomingAuthPrompt(
+    val deviceId: String,
+    val deviceName: String,
+    val pubKeySpkiB64: String,
+    val fingerprint: String,
+    val pairingCode: String,
+    val onDecision: (decision: String) -> Unit, // "allow" | "allow_trust" | "deny"
+)
+
+interface SessionListener {
+    fun onStateChanged(state: String)
+    fun onAuthPrompt(prompt: IncomingAuthPrompt) {}
+    fun onAuthenticated(platform: String, peerName: String) {}
+    fun onAuthFailed(reason: String) {}
+    fun onRemoteVideoTrack(track: VideoTrack) {}
+    fun onFileReceived(file: File) {}
+    fun onClosed(reason: String?) {}
+}
+
+class WebRtcSessionManager(
+    private val context: Context,
+    private val role: String, // "host" | "client"
+    private val configStore: ConfigStore,
+    private val eglBase: EglBase,
+    private val listener: SessionListener,
+    private val mediaProjectionIntent: Intent? = null,
+) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val executor = Executors.newSingleThreadExecutor()
+    private val random = SecureRandom()
+    private val identity = configStore.getOrCreateIdentity()
+
+    private var factory: PeerConnectionFactory? = null
+    private var peerConnection: PeerConnection? = null
+    private var signaling: NostrSignalingClient? = null
+    private var controlChannel: DataChannel? = null
+    private var fileChannel: DataChannel? = null
+
+    private var screenCapturer: VideoCapturer? = null
+    private var surfaceTextureHelper: SurfaceTextureHelper? = null
+    private var videoSource: VideoSource? = null
+    private var localVideoTrack: VideoTrack? = null
+
+    private var remotePeerSessionId: String? = null
+    private val pendingIce = mutableListOf<IceCandidate>()
+    private val activeIncomingFiles = ConcurrentHashMap<String, IncomingFileTransfer>()
+
+    // Auth state
+    private var hostChallengeNonceB64: String? = null
+    private var hostPeerHello: JSONObject? = null
+    @Volatile
+    private var hostAuthenticated = false
+    private var clientPassword: String = ""
+    private var clientAuthMode: String = "prompt"
+    @Volatile
+    private var closed = false
+
+    companion object {
+        @Volatile
+        private var factoryInitialized = false
+        private val rateLimiter = AuthRateLimiter(5, 5 * 60 * 1000L)
+
+        fun ensureFactoryInit(context: Context) {
+            if (!factoryInitialized) {
+                PeerConnectionFactory.initialize(
+                    PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                        .setEnableInternalTracer(false)
+                        .createInitializationOptions(),
+                )
+                factoryInitialized = true
+            }
+        }
+    }
+
+    private fun isAndroidTv(): Boolean {
+        val uiMode = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        return uiMode?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+    }
+
+    private fun platformName(): String = if (isAndroidTv()) "android_tv" else "android"
+
+    private fun buildFactory(): PeerConnectionFactory {
+        ensureFactoryInit(context)
+        val audioModule = JavaAudioDeviceModule.builder(context)
+            .setUseHardwareAcousticEchoCanceler(true)
+            .setUseHardwareNoiseSuppressor(true)
+            .createAudioDeviceModule()
+        val encoderFactory = DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true)
+        val decoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
+        return PeerConnectionFactory.builder()
+            .setAudioDeviceModule(audioModule)
+            .setVideoEncoderFactory(encoderFactory)
+            .setVideoDecoderFactory(decoderFactory)
+            .createPeerConnectionFactory()
+    }
+
+    private fun buildIceServers(): List<PeerConnection.IceServer> {
+        val list = mutableListOf(
+            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
+            PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
+            PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
+        )
+        configStore.getTurnConfig()?.let { (url, user, pass) ->
+            list.add(
+                PeerConnection.IceServer.builder(url)
+                    .setUsername(user)
+                    .setPassword(pass)
+                    .createIceServer(),
+            )
+        }
+        return list
+    }
+
+    fun startHost() {
+        listener.onStateChanged("Ожидание подключения (Nostr P2P)...")
+        signaling = NostrSignalingClient(
+            role = "host",
+            targetRoomDeviceId = configStore.deviceId,
+            relays = configStore.getRelays(),
+            onRelayStatus = { open, total ->
+                if (remotePeerSessionId == null && !closed) {
+                    listener.onStateChanged("Готов к приёму (релеи: $open/$total)")
+                }
+            },
+            onPeerReady = { peerId ->
+                executor.execute {
+                    remotePeerSessionId = peerId
+                    listener.onStateChanged("Входящий P2P-запрос...")
+                    ensurePeerConnection()
+                }
+            },
+            onPayload = { peerId, payload ->
+                executor.execute { handleSignalingPayload(peerId, payload) }
+            },
+        )
+        signaling?.start()
+    }
+
+    fun startClient(targetDeviceId: String, password: String) {
+        clientPassword = password
+        clientAuthMode = if (password.trim().isNotEmpty()) "password" else "prompt"
+        listener.onStateChanged("Поиск устройства по коду...")
+        signaling = NostrSignalingClient(
+            role = "client",
+            targetRoomDeviceId = targetDeviceId,
+            relays = configStore.getRelays(),
+            onRelayStatus = { _, _ -> },
+            onPeerReady = { peerId ->
+                executor.execute {
+                    remotePeerSessionId = peerId
+                    listener.onStateChanged("Устройство найдено, настройка P2P...")
+                    ensurePeerConnection()
+                    setupClientChannelsAndOffer()
+                }
+            },
+            onPayload = { peerId, payload ->
+                executor.execute { handleSignalingPayload(peerId, payload) }
+            },
+        )
+        signaling?.start()
+    }
+
+    private fun ensurePeerConnection(): PeerConnection {
+        peerConnection?.let { return it }
+        val f = factory ?: buildFactory().also { factory = it }
+        val rtcConfig = PeerConnection.RTCConfiguration(buildIceServers()).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            iceCandidatePoolSize = 4
+        }
+
+        val pc = f.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
+            override fun onIceCandidate(candidate: IceCandidate) {
+                val peerId = remotePeerSessionId ?: return
+                val msg = JSONObject().apply {
+                    put("type", "ice")
+                    put("candidate", candidate.sdp)
+                    put("sdpMid", candidate.sdpMid)
+                    put("sdpMLineIndex", candidate.sdpMLineIndex)
+                }
+                signaling?.sendEncrypted(peerId, msg)
+            }
+
+            override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
+                if (closed) return
+                when (newState) {
+                    PeerConnection.PeerConnectionState.CONNECTED -> {
+                        listener.onStateChanged("Прямое P2P-соединение активно")
+                        signaling?.close()
+                    }
+                    PeerConnection.PeerConnectionState.FAILED,
+                    PeerConnection.PeerConnectionState.DISCONNECTED -> {
+                        close("Соединение потеряно")
+                    }
+                    else -> {}
+                }
+            }
+
+            override fun onDataChannel(dc: DataChannel) {
+                attachDataChannel(dc)
+            }
+
+            override fun onTrack(transceiver: RtpTransceiver) {
+                val track = transceiver.receiver.track()
+                if (track is VideoTrack) {
+                    listener.onRemoteVideoTrack(track)
+                }
+            }
+
+            override fun onSignalingChange(s: PeerConnection.SignalingState) {}
+            override fun onIceConnectionChange(s: PeerConnection.IceConnectionState) {}
+            override fun onIceConnectionReceivingChange(b: Boolean) {}
+            override fun onIceGatheringChange(s: PeerConnection.IceGatheringState) {}
+            override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) {}
+            override fun onAddStream(stream: MediaStream) {}
+            override fun onRemoveStream(stream: MediaStream) {}
+            override fun onRenegotiationNeeded() {}
+            override fun onAddTrack(receiver: RtpReceiver, streams: Array<out MediaStream>) {}
+        }) ?: error("Failed to create PeerConnection")
+
+        if (role == "client") {
+            pc.addTransceiver(
+                MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
+                RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY),
+            )
+            pc.addTransceiver(
+                MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
+                RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY),
+            )
+        }
+
+        peerConnection = pc
+        return pc
+    }
+
+    private fun setupClientChannelsAndOffer() {
+        val pc = peerConnection ?: return
+        val ctrl = pc.createDataChannel("control", DataChannel.Init().apply { ordered = true })
+        val file = pc.createDataChannel("file", DataChannel.Init().apply { ordered = true })
+        attachDataChannel(ctrl)
+        attachDataChannel(file)
+
+        pc.createOffer(object : SimpleSdpObserver() {
+            override fun onCreateSuccess(sdp: SessionDescription) {
+                pc.setLocalDescription(SimpleSdpObserver(), sdp)
+                val peerId = remotePeerSessionId ?: return
+                signaling?.sendEncrypted(
+                    peerId,
+                    JSONObject().apply {
+                        put("type", "offer")
+                        put("sdp", sdp.description)
+                    },
+                )
+            }
+        }, MediaConstraints())
+    }
+
+    private fun attachDataChannel(dc: DataChannel) {
+        if (dc.label() == "control") {
+            controlChannel = dc
+            dc.registerObserver(object : DataChannel.Observer {
+                override fun onBufferedAmountChange(prev: Long) {}
+                override fun onStateChange() {
+                    if (dc.state() == DataChannel.State.OPEN && role == "client") {
+                        sendControl(
+                            JSONObject().apply {
+                                put("type", "auth_hello")
+                                put("deviceId", configStore.deviceId)
+                                put("deviceName", configStore.deviceName)
+                                put("pubKeySpkiB64", identity.pubKeySpkiB64)
+                                put("authMode", clientAuthMode)
+                            },
+                        )
+                    }
+                }
+
+                override fun onMessage(buffer: DataChannel.Buffer) {
+                    if (buffer.binary) return
+                    val bytes = ByteArray(buffer.data.remaining())
+                    buffer.data.get(bytes)
+                    val pkt = try {
+                        JSONObject(String(bytes, Charsets.UTF_8))
+                    } catch (_: Exception) {
+                        return
+                    }
+                    executor.execute {
+                        if (role == "client") handleClientControl(pkt) else handleHostControl(pkt)
+                    }
+                }
+            })
+        } else if (dc.label() == "file") {
+            fileChannel = dc
+            dc.registerObserver(object : DataChannel.Observer {
+                override fun onBufferedAmountChange(prev: Long) {}
+                override fun onStateChange() {}
+                override fun onMessage(buffer: DataChannel.Buffer) {
+                    if (!buffer.binary) return
+                    val frame = FileFrameCodec.decode(buffer.data)
+                    val active = activeIncomingFiles[frame.transferId] ?: return
+                    active.addChunk(frame)
+                    if (frame.eof) {
+                        activeIncomingFiles.remove(frame.transferId)
+                        try {
+                            val saved = active.finalizeFile()
+                            listener.onFileReceived(saved)
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    private fun handleSignalingPayload(peerId: String, payload: JSONObject) {
+        remotePeerSessionId = peerId
+        val pc = ensurePeerConnection()
+        when (payload.optString("type")) {
+            "offer" -> if (role == "host") {
+                val sdp = SessionDescription(SessionDescription.Type.OFFER, payload.getString("sdp"))
+                pc.setRemoteDescription(object : SimpleSdpObserver() {
+                    override fun onSetSuccess() {
+                        drainPendingIce(pc)
+                        pc.createAnswer(object : SimpleSdpObserver() {
+                            override fun onCreateSuccess(ans: SessionDescription) {
+                                pc.setLocalDescription(SimpleSdpObserver(), ans)
+                                signaling?.sendEncrypted(
+                                    peerId,
+                                    JSONObject().apply {
+                                        put("type", "answer")
+                                        put("sdp", ans.description)
+                                    },
+                                )
+                            }
+                        }, MediaConstraints())
+                    }
+                }, sdp)
+            }
+            "answer" -> if (role == "client") {
+                val sdp = SessionDescription(SessionDescription.Type.ANSWER, payload.getString("sdp"))
+                pc.setRemoteDescription(object : SimpleSdpObserver() {
+                    override fun onSetSuccess() {
+                        drainPendingIce(pc)
+                    }
+                }, sdp)
+            }
+            "ice" -> {
+                val cand = IceCandidate(
+                    payload.optString("sdpMid", ""),
+                    payload.optInt("sdpMLineIndex", 0),
+                    payload.getString("candidate"),
+                )
+                if (pc.remoteDescription != null) {
+                    pc.addIceCandidate(cand)
+                } else {
+                    pendingIce.add(cand)
+                }
+            }
+            "bye" -> close(payload.optString("reason", "Сеанс завершён"))
+        }
+    }
+
+    private fun drainPendingIce(pc: PeerConnection) {
+        for (c in pendingIce) pc.addIceCandidate(c)
+        pendingIce.clear()
+    }
+
+    fun sendControl(pkt: JSONObject) {
+        val dc = controlChannel ?: return
+        if (dc.state() != DataChannel.State.OPEN) return
+        val bytes = pkt.toString().toByteArray(Charsets.UTF_8)
+        dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+    }
+
+    private fun handleClientControl(pkt: JSONObject) {
+        when (pkt.optString("type")) {
+            "auth_challenge" -> {
+                val nonceB64 = pkt.getString("nonceB64")
+                val nonceBytes = E2eeCrypto.b64Decode(nonceB64)
+                val sigB64 = E2eeCrypto.signWithIdentity(identity.privKeyPkcs8B64, nonceBytes)
+                var hmacB64: String? = null
+                if (clientPassword.isNotEmpty() && pkt.has("saltB64") && pkt.has("iterations")) {
+                    val salt = E2eeCrypto.b64Decode(pkt.getString("saltB64"))
+                    val iters = pkt.getInt("iterations")
+                    val verifier = E2eeCrypto.derivePasswordVerifier(clientPassword, salt, iters)
+                    hmacB64 = E2eeCrypto.computeChallengeHmac(verifier, nonceBytes)
+                }
+                sendControl(
+                    JSONObject().apply {
+                        put("type", "auth_response")
+                        if (hmacB64 != null) put("hmacB64", hmacB64)
+                        put("signatureB64", sigB64)
+                    },
+                )
+            }
+            "auth_result" -> {
+                if (pkt.optBoolean("ok")) {
+                    listener.onAuthenticated(
+                        pkt.optString("platform", "windows"),
+                        pkt.optString("deviceName", "Удалённое устройство"),
+                    )
+                } else {
+                    val reason = pkt.optString("reason", "Доступ отклонён")
+                    listener.onAuthFailed(reason)
+                    close(reason)
+                }
+            }
+            "renegotiate_offer" -> {
+                val pc = peerConnection ?: return
+                val sdp = SessionDescription(SessionDescription.Type.OFFER, pkt.getString("sdp"))
+                pc.setRemoteDescription(object : SimpleSdpObserver() {
+                    override fun onSetSuccess() {
+                        pc.createAnswer(object : SimpleSdpObserver() {
+                            override fun onCreateSuccess(ans: SessionDescription) {
+                                pc.setLocalDescription(SimpleSdpObserver(), ans)
+                                sendControl(
+                                    JSONObject().apply {
+                                        put("type", "renegotiate_answer")
+                                        put("sdp", ans.description)
+                                    },
+                                )
+                            }
+                        }, MediaConstraints())
+                    }
+                }, sdp)
+            }
+            "clipboard_sync" -> writeClipboard(pkt.optString("text", ""))
+            "session_bye" -> close(pkt.optString("reason", "Сеанс завершён"))
+        }
+    }
+
+    private fun handleHostControl(pkt: JSONObject) {
+        when (pkt.optString("type")) {
+            "auth_hello" -> {
+                val pubKey = pkt.getString("pubKeySpkiB64")
+                val (blocked, remSec) = rateLimiter.isBlocked(pubKey)
+                if (blocked) {
+                    sendControl(
+                        JSONObject().apply {
+                            put("type", "auth_result")
+                            put("ok", false)
+                            put("platform", platformName())
+                            put("reason", "Блокировка перебора. Подождите $remSec сек.")
+                        },
+                    )
+                    return
+                }
+                hostPeerHello = pkt
+                val nonce = ByteArray(32).also { random.nextBytes(it) }
+                hostChallengeNonceB64 = E2eeCrypto.b64Encode(nonce)
+                val pw = configStore.getPasswordRecord()
+                sendControl(
+                    JSONObject().apply {
+                        put("type", "auth_challenge")
+                        put("nonceB64", hostChallengeNonceB64)
+                        put("requirePassword", pw != null)
+                        if (pw != null) {
+                            put("saltB64", pw.saltB64)
+                            put("iterations", pw.iterations)
+                        }
+                    },
+                )
+            }
+            "auth_response" -> {
+                val hello = hostPeerHello ?: return
+                val nonceB64 = hostChallengeNonceB64 ?: return
+                val pubKey = hello.getString("pubKeySpkiB64")
+                val sigOk = E2eeCrypto.verifyIdentitySignature(
+                    pubKey,
+                    E2eeCrypto.b64Decode(nonceB64),
+                    pkt.getString("signatureB64"),
+                )
+                if (!sigOk) {
+                    sendControl(
+                        JSONObject().apply {
+                            put("type", "auth_result")
+                            put("ok", false)
+                            put("platform", platformName())
+                            put("reason", "Недействительная подпись ключа устройства")
+                        },
+                    )
+                    return
+                }
+
+                val isTrusted = configStore.getTrustedPeers().any { it.pubKeySpkiB64 == pubKey }
+                val pwRecord = configStore.getPasswordRecord()
+                val hmac = pkt.optString("hmacB64", "")
+                val passwordOk = pwRecord != null && hmac.isNotEmpty() &&
+                    E2eeCrypto.verifyChallengeResponse(pwRecord, nonceB64, hmac)
+                val authMode = hello.optString("authMode", "prompt")
+
+                if (isTrusted && (pwRecord == null || passwordOk || authMode == "prompt")) {
+                    completeHostAuth(hello)
+                } else if (pwRecord != null && passwordOk) {
+                    completeHostAuth(hello)
+                } else if (pwRecord != null && authMode == "password") {
+                    val (blocked, left) = rateLimiter.recordFailure(pubKey)
+                    sendControl(
+                        JSONObject().apply {
+                            put("type", "auth_result")
+                            put("ok", false)
+                            put("platform", platformName())
+                            put(
+                                "reason",
+                                if (blocked) "Слишком много ошибок. Блокировка на 5 мин."
+                                else "Неверный пароль (осталось попыток: $left)",
+                            )
+                        },
+                    )
+                } else {
+                    val fp = E2eeCrypto.computeKeyFingerprint(pubKey)
+                    val pairing = E2eeCrypto.computePairingCode(identity.pubKeySpkiB64, pubKey)
+                    listener.onAuthPrompt(
+                        IncomingAuthPrompt(
+                            deviceId = hello.optString("deviceId"),
+                            deviceName = hello.optString("deviceName", "ПК"),
+                            pubKeySpkiB64 = pubKey,
+                            fingerprint = fp,
+                            pairingCode = pairing,
+                            onDecision = { decision ->
+                                executor.execute {
+                                    if (decision == "deny") {
+                                        sendControl(
+                                            JSONObject().apply {
+                                                put("type", "auth_result")
+                                                put("ok", false)
+                                                put("platform", platformName())
+                                                put("reason", "Владелец отклонил запрос")
+                                            },
+                                        )
+                                        close("Отклонено")
+                                    } else {
+                                        if (decision == "allow_trust") {
+                                            configStore.addTrustedPeer(
+                                                TrustedPeer(
+                                                    pubKeySpkiB64 = pubKey,
+                                                    fingerprint = fp,
+                                                    deviceName = hello.optString("deviceName", "ПК"),
+                                                    deviceId = hello.optString("deviceId", ""),
+                                                    addedAt = System.currentTimeMillis(),
+                                                ),
+                                            )
+                                        }
+                                        completeHostAuth(hello)
+                                    }
+                                }
+                            },
+                        ),
+                    )
+                }
+            }
+            "renegotiate_answer" -> {
+                val pc = peerConnection ?: return
+                val sdp = SessionDescription(SessionDescription.Type.ANSWER, pkt.getString("sdp"))
+                pc.setRemoteDescription(SimpleSdpObserver(), sdp)
+            }
+            "touch_gesture" -> {
+                if (!hostAuthenticated) return
+                val assist = RemoteAssistService.instance ?: return
+                val action = pkt.optString("action")
+                val pts = pkt.optJSONArray("points") ?: JSONArray()
+                val dur = pkt.optLong("durationMs", 80L)
+                if ((action == "tap" || action == "long_press") && pts.length() >= 1) {
+                    val p0 = pts.getJSONObject(0)
+                    assist.performTap(p0.getDouble("xNorm"), p0.getDouble("yNorm"), dur)
+                } else if (action == "swipe" && pts.length() >= 2) {
+                    val p0 = pts.getJSONObject(0)
+                    val p1 = pts.getJSONObject(1)
+                    assist.performSwipe(
+                        p0.getDouble("xNorm"),
+                        p0.getDouble("yNorm"),
+                        p1.getDouble("xNorm"),
+                        p1.getDouble("yNorm"),
+                        dur,
+                    )
+                }
+            }
+            "android_nav" -> {
+                if (!hostAuthenticated) return
+                val action = pkt.optString("action")
+                when (action) {
+                    "VOL_UP" -> adjustVolume(AudioManager.ADJUST_RAISE)
+                    "VOL_DOWN" -> adjustVolume(AudioManager.ADJUST_LOWER)
+                    else -> RemoteAssistService.instance?.performNavAction(action)
+                }
+            }
+            "text_input" -> {
+                if (!hostAuthenticated) return
+                RemoteAssistService.instance?.insertText(pkt.optString("text", ""))
+            }
+            "clipboard_sync" -> {
+                if (!hostAuthenticated) return
+                writeClipboard(pkt.optString("text", ""))
+            }
+            "file_offer" -> {
+                if (!hostAuthenticated) return
+                val tid = pkt.getString("transferId")
+                activeIncomingFiles[tid] = IncomingFileTransfer(
+                    transferId = tid,
+                    fileName = pkt.getString("name"),
+                    expectedSize = pkt.getLong("size"),
+                    expectedSha256 = pkt.getString("sha256"),
+                    context = context,
+                )
+                sendControl(
+                    JSONObject().apply {
+                        put("type", "file_accept")
+                        put("transferId", tid)
+                        put("accepted", true)
+                    },
+                )
+            }
+            "session_bye" -> close(pkt.optString("reason", "Сеанс завершён"))
+        }
+    }
+
+    private fun completeHostAuth(hello: JSONObject) {
+        rateLimiter.recordSuccess(hello.getString("pubKeySpkiB64"))
+        hostAuthenticated = true
+        startScreenCaptureAndRenegotiate()
+
+        sendControl(
+            JSONObject().apply {
+                put("type", "auth_result")
+                put("ok", true)
+                put("platform", platformName())
+                put("deviceName", configStore.deviceName)
+            },
+        )
+        listener.onAuthenticated(platformName(), hello.optString("deviceName", "ПК"))
+    }
+
+    private fun startScreenCaptureAndRenegotiate() {
+        val pc = peerConnection ?: return
+        val f = factory ?: return
+        val intent = mediaProjectionIntent ?: return
+
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(dm)
+        val scale = if (dm.widthPixels > 1920 || dm.heightPixels > 1920) 0.75 else 1.0
+        val capW = ((dm.widthPixels * scale).toInt() / 2) * 2
+        val capH = ((dm.heightPixels * scale).toInt() / 2) * 2
+
+        val capturer = ScreenCapturerAndroid(intent, object : MediaProjection.Callback() {
+            override fun onStop() {
+                close("Захват экрана остановлен")
+            }
+        })
+        screenCapturer = capturer
+        val sth = SurfaceTextureHelper.create("DirectDeskCapture", eglBase.eglBaseContext)
+        surfaceTextureHelper = sth
+        val vs = f.createVideoSource(capturer.isScreencast)
+        videoSource = vs
+        capturer.initialize(sth, context, vs.capturerObserver)
+        capturer.startCapture(capW.coerceAtLeast(640), capH.coerceAtLeast(360), 30)
+
+        val vt = f.createVideoTrack("DD_SCREEN", vs)
+        vt.setEnabled(true)
+        localVideoTrack = vt
+        pc.addTrack(vt, listOf("DD_STREAM"))
+
+        pc.createOffer(object : SimpleSdpObserver() {
+            override fun onCreateSuccess(sdp: SessionDescription) {
+                pc.setLocalDescription(SimpleSdpObserver(), sdp)
+                sendControl(
+                    JSONObject().apply {
+                        put("type", "renegotiate_offer")
+                        put("sdp", sdp.description)
+                    },
+                )
+            }
+        }, MediaConstraints())
+    }
+
+    private fun adjustVolume(direction: Int) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+    }
+
+    private fun writeClipboard(text: String) {
+        mainHandler.post {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@post
+            cm.setPrimaryClip(ClipData.newPlainText("DirectDesk", text))
+        }
+    }
+
+    fun close(reason: String? = null) {
+        if (closed) return
+        closed = true
+        executor.execute {
+            try {
+                sendControl(
+                    JSONObject().apply {
+                        put("type", "session_bye")
+                        if (reason != null) put("reason", reason)
+                    },
+                )
+            } catch (_: Exception) {
+            }
+            try {
+                screenCapturer?.stopCapture()
+                screenCapturer?.dispose()
+            } catch (_: Exception) {
+            }
+            localVideoTrack?.dispose()
+            videoSource?.dispose()
+            surfaceTextureHelper?.dispose()
+            controlChannel?.close()
+            fileChannel?.close()
+            peerConnection?.close()
+            peerConnection = null
+            signaling?.close()
+            signaling = null
+            listener.onClosed(reason)
+        }
+    }
+}
+
+open class SimpleSdpObserver : SdpObserver {
+    override fun onCreateSuccess(sdp: SessionDescription) {}
+    override fun onSetSuccess() {}
+    override fun onCreateFailure(error: String) {}
+    override fun onSetFailure(error: String) {}
+}

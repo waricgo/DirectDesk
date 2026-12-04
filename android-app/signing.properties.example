@@ -1,0 +1,6 @@
+# Скопируйте этот файл в signing.properties (не добавляется в Git)
+# и укажите параметры вашего локального keystore для релизной подписи APK.
+storeFile=directdesk-release.jks
+storePassword=CHANGE_ME
+keyAlias=directdesk
+keyPassword=CHANGE_ME

@@ -1,0 +1,33 @@
+# Signing keys, secrets & local overrides (NEVER commit)
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+signing.properties
+local.properties
+.env
+.env.*
+
+# Compiled artifacts & local toolchain
+dist/
+*.exe
+*.apk
+*.aab
+.toolchain/
+
+# Node.js / Electron
+node_modules/
+desktop-windows/dist/
+desktop-windows/dist-electron/
+desktop-windows/release/
+npm-debug.log*
+
+# Android / Gradle / IDE
+.gradle/
+**/build/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db

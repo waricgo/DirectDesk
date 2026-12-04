@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DirectDesk</string>
+    <string name="accessibility_service_label">DirectDesk — Удалённое управление</string>
+    <string name="accessibility_service_desc">Позволяет доверенному устройству нажимать на экран, листать страницы, вводить текст и нажимать кнопки Домой и Назад во время сеанса помощи DirectDesk.</string>
+</resources>
