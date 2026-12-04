@@ -211,7 +211,19 @@ export class PeerSessionController {
     };
 
     if (this.role === 'client') {
-      pc.addTransceiver('video', { direction: 'recvonly' });
+      const videoTx = pc.addTransceiver('video', { direction: 'recvonly' });
+      try {
+        const caps = RTCRtpReceiver.getCapabilities?.('video');
+        if (caps?.codecs?.length) {
+          const h264 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/h264');
+          const rest = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== 'video/h264');
+          if (h264.length > 0) {
+            videoTx.setCodecPreferences([...h264, ...rest]);
+          }
+        }
+      } catch {
+        // ignore if browser does not support setCodecPreferences
+      }
       pc.addTransceiver('audio', { direction: 'recvonly' });
 
       const remoteStream = new MediaStream();

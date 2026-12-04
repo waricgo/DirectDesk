@@ -30,6 +30,7 @@ import org.webrtc.MediaStream
 import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpParameters
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.ScreenCapturerAndroid
@@ -40,6 +41,7 @@ import org.webrtc.VideoCapturer
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
+import org.webrtc.createUniversalVideoEncoderFactory
 import java.io.File
 import java.nio.ByteBuffer
 import java.security.SecureRandom
@@ -133,7 +135,7 @@ class WebRtcSessionManager(
             .setUseHardwareAcousticEchoCanceler(true)
             .setUseHardwareNoiseSuppressor(true)
             .createAudioDeviceModule()
-        val encoderFactory = DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true)
+        val encoderFactory = createUniversalVideoEncoderFactory(eglBase.eglBaseContext)
         val decoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
         return PeerConnectionFactory.builder()
             .setAudioDeviceModule(audioModule)
@@ -685,9 +687,11 @@ class WebRtcSessionManager(
         val dm = DisplayMetrics()
         @Suppress("DEPRECATION")
         wm.defaultDisplay.getRealMetrics(dm)
-        val scale = if (dm.widthPixels > 1920 || dm.heightPixels > 1920) 0.75 else 1.0
-        val capW = ((dm.widthPixels * scale).toInt() / 2) * 2
-        val capH = ((dm.heightPixels * scale).toInt() / 2) * 2
+        val maxEdge = maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(1)
+        val scale = if (maxEdge > 1280) 1280.0 / maxEdge else 1.0
+        // Align to 16px multiples (required by Amlogic / Rockchip hardware H.264 encoders)
+        val capW = (((dm.widthPixels * scale).toInt() / 16) * 16).coerceAtLeast(640)
+        val capH = (((dm.heightPixels * scale).toInt() / 16) * 16).coerceAtLeast(360)
 
         val capturer = ScreenCapturerAndroid(intent, object : MediaProjection.Callback() {
             override fun onStop() {
@@ -700,24 +704,59 @@ class WebRtcSessionManager(
         val vs = f.createVideoSource(capturer.isScreencast)
         videoSource = vs
         capturer.initialize(sth, context, vs.capturerObserver)
-        capturer.startCapture(capW.coerceAtLeast(640), capH.coerceAtLeast(360), 30)
+        vs.adaptOutputFormat(capW, capH, 60)
+        capturer.startCapture(capW, capH, 60)
 
         val vt = f.createVideoTrack("DD_SCREEN", vs)
         vt.setEnabled(true)
         localVideoTrack = vt
-        pc.addTrack(vt, listOf("DD_STREAM"))
+        val sender = pc.addTrack(vt, listOf("DD_STREAM"))
+        try {
+            val params = sender.parameters
+            params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
+            for (enc in params.encodings) {
+                enc.minBitrateBps = 1_500_000
+                enc.maxBitrateBps = 6_000_000
+                enc.maxFramerate = 60
+            }
+            sender.parameters = params
+        } catch (_: Exception) {
+        }
 
         pc.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(sdp: SessionDescription) {
-                pc.setLocalDescription(SimpleSdpObserver(), sdp)
+                val tuned = SessionDescription(sdp.type, preferH264InSdp(sdp.description))
+                pc.setLocalDescription(SimpleSdpObserver(), tuned)
                 sendControl(
                     JSONObject().apply {
                         put("type", "renegotiate_offer")
-                        put("sdp", sdp.description)
+                        put("sdp", tuned.description)
                     },
                 )
             }
         }, MediaConstraints())
+    }
+
+    private fun preferH264InSdp(sdp: String): String {
+        val lines = sdp.split("\r\n").toMutableList()
+        val mVideoIdx = lines.indexOfFirst { it.startsWith("m=video ") }
+        if (mVideoIdx < 0) return sdp
+
+        val h264Pts = mutableListOf<String>()
+        val ptRegex = Regex("^a=rtpmap:(\\d+) H264/", RegexOption.IGNORE_CASE)
+        for (line in lines) {
+            val m = ptRegex.find(line)
+            if (m != null) h264Pts.add(m.groupValues[1])
+        }
+        if (h264Pts.isEmpty()) return sdp
+
+        val parts = lines[mVideoIdx].split(" ")
+        if (parts.size <= 3) return sdp
+        val header = parts.take(3)
+        val payloads = parts.drop(3)
+        val reordered = h264Pts.filter { it in payloads } + payloads.filter { it !in h264Pts }
+        lines[mVideoIdx] = (header + reordered).joinToString(" ")
+        return lines.joinToString("\r\n")
     }
 
     private fun adjustVolume(direction: Int) {
