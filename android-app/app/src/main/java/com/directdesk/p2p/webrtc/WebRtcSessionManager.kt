@@ -32,6 +32,7 @@ import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpParameters
 import org.webrtc.RtpReceiver
+import org.webrtc.RtpSender
 import org.webrtc.RtpTransceiver
 import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SdpObserver
@@ -90,6 +91,9 @@ class WebRtcSessionManager(
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
     private var videoSource: VideoSource? = null
     private var localVideoTrack: VideoTrack? = null
+    private var localVideoSender: RtpSender? = null
+    private var nativeScreenW: Int = 1280
+    private var nativeScreenH: Int = 720
 
     private var remotePeerSessionId: String? = null
     private val pendingIce = mutableListOf<IceCandidate>()
@@ -640,6 +644,12 @@ class WebRtcSessionManager(
                 if (!hostAuthenticated) return
                 writeClipboard(pkt.optString("text", ""))
             }
+            "set_stream_config" -> {
+                if (!hostAuthenticated) return
+                val preset = pkt.optString("preset", "auto")
+                val maxFps = pkt.optInt("maxFps", 60).coerceIn(15, 60)
+                applyStreamConfig(preset, maxFps)
+            }
             "file_offer" -> {
                 if (!hostAuthenticated) return
                 val tid = pkt.getString("transferId")
@@ -678,6 +688,45 @@ class WebRtcSessionManager(
         listener.onAuthenticated(platformName(), hello.optString("deviceName", "ПК"))
     }
 
+    private fun computeCaptureConfig(preset: String): Triple<Int, Int, Int> {
+        val longEdge = maxOf(nativeScreenW, nativeScreenH).coerceAtLeast(1)
+        val shortEdge = minOf(nativeScreenW, nativeScreenH).coerceAtLeast(1)
+        val (scale, bitrateBps) = when (preset) {
+            "720p" -> minOf(1.0, 1280.0 / longEdge, 720.0 / shortEdge) to 4_000_000
+            "1080p" -> minOf(1.0, 1920.0 / longEdge, 1080.0 / shortEdge) to 8_000_000
+            "1440p" -> minOf(1.0, 2560.0 / longEdge, 1440.0 / shortEdge) to 10_000_000
+            "original" -> 1.0 to 12_000_000
+            else -> (if (longEdge > 1280) 1280.0 / longEdge else 1.0) to 6_000_000
+        }
+        // Align to 16px multiples (required by Amlogic / Rockchip hardware H.264 encoders)
+        val capW = (((nativeScreenW * scale).toInt() / 16) * 16).coerceAtLeast(320)
+        val capH = (((nativeScreenH * scale).toInt() / 16) * 16).coerceAtLeast(320)
+        return Triple(capW, capH, bitrateBps)
+    }
+
+    private fun applyStreamConfig(preset: String, maxFps: Int) {
+        try {
+            val (capW, capH, bitrateBps) = computeCaptureConfig(preset)
+            videoSource?.adaptOutputFormat(capW, capH, maxFps)
+            screenCapturer?.changeCaptureFormat(capW, capH, maxFps)
+            val sender = localVideoSender ?: return
+            val params = sender.parameters
+            params.degradationPreference = if (preset == "original") {
+                RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+            } else {
+                RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
+            }
+            val minBitrate = (bitrateBps / 4).coerceAtLeast(1_000_000)
+            for (enc in params.encodings) {
+                enc.minBitrateBps = minBitrate
+                enc.maxBitrateBps = bitrateBps
+                enc.maxFramerate = maxFps
+            }
+            sender.parameters = params
+        } catch (_: Exception) {
+        }
+    }
+
     private fun startScreenCaptureAndRenegotiate() {
         val pc = peerConnection ?: return
         val f = factory ?: return
@@ -687,11 +736,9 @@ class WebRtcSessionManager(
         val dm = DisplayMetrics()
         @Suppress("DEPRECATION")
         wm.defaultDisplay.getRealMetrics(dm)
-        val maxEdge = maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(1)
-        val scale = if (maxEdge > 1280) 1280.0 / maxEdge else 1.0
-        // Align to 16px multiples (required by Amlogic / Rockchip hardware H.264 encoders)
-        val capW = (((dm.widthPixels * scale).toInt() / 16) * 16).coerceAtLeast(640)
-        val capH = (((dm.heightPixels * scale).toInt() / 16) * 16).coerceAtLeast(360)
+        nativeScreenW = dm.widthPixels.coerceAtLeast(320)
+        nativeScreenH = dm.heightPixels.coerceAtLeast(320)
+        val (capW, capH, bitrateBps) = computeCaptureConfig("auto")
 
         val capturer = ScreenCapturerAndroid(intent, object : MediaProjection.Callback() {
             override fun onStop() {
@@ -711,12 +758,13 @@ class WebRtcSessionManager(
         vt.setEnabled(true)
         localVideoTrack = vt
         val sender = pc.addTrack(vt, listOf("DD_STREAM"))
+        localVideoSender = sender
         try {
             val params = sender.parameters
             params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
             for (enc in params.encodings) {
                 enc.minBitrateBps = 1_500_000
-                enc.maxBitrateBps = 6_000_000
+                enc.maxBitrateBps = bitrateBps
                 enc.maxFramerate = 60
             }
             sender.parameters = params
@@ -789,6 +837,7 @@ class WebRtcSessionManager(
                 screenCapturer?.dispose()
             } catch (_: Exception) {
             }
+            localVideoSender = null
             localVideoTrack?.dispose()
             videoSource?.dispose()
             surfaceTextureHelper?.dispose()

@@ -18,6 +18,9 @@ export interface DirectDeskApi {
   checkForUpdates: (customUrl?: string) => Promise<UpdateCandidate>;
   installUpdate: (info: UpdateCandidate) => Promise<boolean>;
   onUpdateProgress: (cb: (pct: number) => void) => () => void;
+  getDisplayCount: () => Promise<number>;
+  toggleSpanMonitors: () => Promise<{ spanned: boolean; displayCount: number }>;
+  onDisplaysChanged: (cb: (count: number) => void) => () => void;
 }
 
 declare global {

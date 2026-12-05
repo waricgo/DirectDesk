@@ -4,6 +4,7 @@ import {
   DEFAULT_RELAYS,
   PlatformKind,
   ScreenInfo,
+  StreamResolutionPreset,
 } from '../../../../protocol/messages';
 import type { AppConfig, SavedContact } from '../../main/preload';
 import {
@@ -22,7 +23,58 @@ import {
   TranslationKey,
 } from '../../shared/i18n';
 import type { UpdateCandidate } from '../../shared/semver';
+import {
+  clamp,
+  computeEdgePanVelocity,
+  computeProportionalScroll,
+  computeSegmentScrollLeft,
+  computeViewportGeometry,
+  detectUltrawideSegments,
+  MAX_ZOOM,
+  MIN_ZOOM,
+  SmartFollowStyle,
+  ViewportMode,
+} from '../../shared/viewport';
 import { IncomingAuthPrompt, PeerSessionController } from '../webrtc/peerSession';
+
+const VALID_PRESETS: readonly StreamResolutionPreset[] = [
+  'auto',
+  '720p',
+  '1080p',
+  '1440p',
+  'original',
+];
+const VALID_VIEW_MODES: readonly ViewportMode[] = ['fit', 'fit-height', 'actual', 'smart'];
+
+function loadStoredPreset(): StreamResolutionPreset {
+  try {
+    const v = localStorage.getItem('dd_stream_preset') as StreamResolutionPreset | null;
+    if (v && VALID_PRESETS.includes(v)) return v;
+  } catch {
+    // ignore storage errors
+  }
+  return 'auto';
+}
+
+function loadStoredViewMode(): ViewportMode {
+  try {
+    const v = localStorage.getItem('dd_viewport_mode') as ViewportMode | null;
+    if (v && VALID_VIEW_MODES.includes(v)) return v;
+  } catch {
+    // ignore storage errors
+  }
+  return 'fit';
+}
+
+function loadStoredSmartStyle(): SmartFollowStyle {
+  try {
+    const v = localStorage.getItem('dd_smart_style');
+    if (v === 'edge-pan' || v === 'proportional') return v;
+  } catch {
+    // ignore storage errors
+  }
+  return 'edge-pan';
+}
 
 export function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
@@ -50,6 +102,18 @@ export function App() {
   const [fileStatus, setFileStatus] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
+  // Stream resolution & viewport scaling/panning state
+  const [streamPreset, setStreamPreset] = useState<StreamResolutionPreset>(loadStoredPreset);
+  const [viewportMode, setViewportMode] = useState<ViewportMode>(loadStoredViewMode);
+  const [smartStyle, setSmartStyle] = useState<SmartFollowStyle>(loadStoredSmartStyle);
+  const [zoomOverride, setZoomOverride] = useState<number | null>(null);
+  const [handMode, setHandMode] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
+  const [videoDims, setVideoDims] = useState({ width: 0, height: 0 });
+  const [stageDims, setStageDims] = useState({ width: 0, height: 0 });
+  const [displayCount, setDisplayCount] = useState(1);
+  const [isSpanned, setIsSpanned] = useState(false);
+
   // Settings / Password modals
   const [showSettings, setShowSettings] = useState(false);
   const [newPassword, setNewPassword] = useState('');
@@ -65,7 +129,19 @@ export function App() {
   const clientSessionRef = useRef<PeerSessionController | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const viewerStageRef = useRef<HTMLDivElement | null>(null);
+  const stageScrollRef = useRef<HTMLDivElement | null>(null);
   const touchStartRef = useRef<{ xNorm: number; yNorm: number; ts: number } | null>(null);
+  const streamPresetRef = useRef<StreamResolutionPreset>(streamPreset);
+  const spaceHeldRef = useRef(false);
+  const cursorRatioRef = useRef({ x: 0.5, y: 0.5, inside: false });
+  const panStateRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    startScrollLeft: number;
+    startScrollTop: number;
+  } | null>(null);
+  const pendingSegmentRef = useRef<number | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -76,6 +152,43 @@ export function App() {
     document.documentElement.lang = lang;
     document.documentElement.dir = isRtlLanguage(lang) ? 'rtl' : 'ltr';
   }, [lang]);
+
+  useEffect(() => {
+    streamPresetRef.current = streamPreset;
+    try {
+      localStorage.setItem('dd_stream_preset', streamPreset);
+    } catch {
+      // ignore
+    }
+  }, [streamPreset]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('dd_viewport_mode', viewportMode);
+    } catch {
+      // ignore
+    }
+  }, [viewportMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('dd_smart_style', smartStyle);
+    } catch {
+      // ignore
+    }
+  }, [smartStyle]);
+
+  useEffect(() => {
+    void window.directDeskApi
+      .getDisplayCount()
+      .then((count) => setDisplayCount(count))
+      .catch(() => {});
+    const offDisplays = window.directDeskApi.onDisplaysChanged((count) => {
+      setDisplayCount(count);
+      if (count < 2) setIsSpanned(false);
+    });
+    return offDisplays;
+  }, []);
 
   useEffect(() => {
     void (async () => {
@@ -221,6 +334,9 @@ export function App() {
         },
         onAuthenticated: async (info) => {
           setViewerInfo(info);
+          if (streamPresetRef.current !== 'auto') {
+            ctrl.sendStreamConfig(streamPresetRef.current);
+          }
           const label = contactLabel.trim() || info.deviceName || formatDeviceId(code);
           const existing = config.contacts.filter((c) => c.deviceId !== code);
           const nextContacts: SavedContact[] = [
@@ -251,6 +367,9 @@ export function App() {
         onClosed: (reason) => {
           setViewerInfo(null);
           setClientState(null);
+          setVideoDims({ width: 0, height: 0 });
+          setHandMode(false);
+          setIsPanning(false);
           if (reason) showToast(reason);
         },
       },
@@ -327,8 +446,199 @@ export function App() {
   const isAndroidRemote =
     viewerInfo?.platform === 'android' || viewerInfo?.platform === 'android_tv';
 
+  const geom = computeViewportGeometry({
+    mode: viewportMode,
+    videoWidth: videoDims.width,
+    videoHeight: videoDims.height,
+    stageWidth: stageDims.width,
+    stageHeight: stageDims.height,
+    zoomOverride,
+  });
+  const segmentCount = detectUltrawideSegments(videoDims.width, videoDims.height);
+
+  // Track stage container size via ResizeObserver while viewer is open
+  useEffect(() => {
+    const el = stageScrollRef.current;
+    if (!el || (!viewerInfo && !clientState)) return;
+    const updateSize = () => {
+      setStageDims({ width: el.clientWidth, height: el.clientHeight });
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [viewerInfo, clientState]);
+
+  // Track Space key for Space+Drag panning
+  useEffect(() => {
+    if (!viewerInfo) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space') return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      spaceHeldRef.current = true;
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') spaceHeldRef.current = false;
+    };
+    const onBlur = () => {
+      spaceHeldRef.current = false;
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      spaceHeldRef.current = false;
+    };
+  }, [viewerInfo]);
+
+  // Smart Screen (Edge-Pan / Proportional) animation loop
+  useEffect(() => {
+    if (!viewerInfo || viewportMode !== 'smart' || !geom.scrollable) return;
+    let rafId = 0;
+    let lastTs = performance.now();
+
+    const step = (now: number) => {
+      const dtSec = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
+      lastTs = now;
+      const stage = stageScrollRef.current;
+      const cur = cursorRatioRef.current;
+
+      if (stage && cur.inside && !panStateRef.current?.active) {
+        const maxX = Math.max(0, stage.scrollWidth - stage.clientWidth);
+        const maxY = Math.max(0, stage.scrollHeight - stage.clientHeight);
+        if (smartStyle === 'edge-pan') {
+          const vx = computeEdgePanVelocity(cur.x, 0.7);
+          const vy = computeEdgePanVelocity(cur.y, 0.7);
+          const speed = 1450;
+          if (vx !== 0 && maxX > 0) {
+            stage.scrollLeft = clamp(stage.scrollLeft + vx * speed * dtSec, 0, maxX);
+          }
+          if (vy !== 0 && maxY > 0) {
+            stage.scrollTop = clamp(stage.scrollTop + vy * speed * dtSec, 0, maxY);
+          }
+        } else {
+          const targetX = computeProportionalScroll(cur.x, maxX);
+          const targetY = computeProportionalScroll(cur.y, maxY);
+          const alpha = Math.min(1, dtSec * 12);
+          if (maxX > 0) {
+            stage.scrollLeft += (targetX - stage.scrollLeft) * alpha;
+          }
+          if (maxY > 0) {
+            stage.scrollTop += (targetY - stage.scrollTop) * alpha;
+          }
+        }
+      }
+      rafId = requestAnimationFrame(step);
+    };
+
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [viewerInfo, viewportMode, smartStyle, geom.scrollable]);
+
+  // Apply deferred Surround segment jump after switching out of Fit mode
+  useEffect(() => {
+    if (pendingSegmentRef.current === null || !geom.scrollable) return;
+    const stage = stageScrollRef.current;
+    if (!stage || segmentCount < 2) return;
+    const idx = pendingSegmentRef.current;
+    pendingSegmentRef.current = null;
+    const left = computeSegmentScrollLeft(idx, segmentCount, geom.width, stageDims.width);
+    stage.scrollTo({ left, behavior: 'smooth' });
+  }, [viewportMode, geom.width, geom.scrollable, stageDims.width, segmentCount]);
+
+  const handleSelectStreamPreset = (nextPreset: StreamResolutionPreset) => {
+    setStreamPreset(nextPreset);
+    if (viewerInfo) {
+      clientSessionRef.current?.sendStreamConfig(nextPreset);
+    }
+  };
+
+  const handleSelectViewportMode = (nextMode: ViewportMode) => {
+    setViewportMode(nextMode);
+    if (nextMode === 'fit' || nextMode === 'fit-height' || nextMode === 'smart') {
+      setZoomOverride(null);
+    } else if (nextMode === 'actual') {
+      setZoomOverride(1.0);
+    }
+    if (nextMode === 'fit') {
+      setHandMode(false);
+    }
+  };
+
+  const handleAdjustZoom = (delta: number) => {
+    const nextZoom = clamp(Math.round((geom.zoom + delta) * 100) / 100, MIN_ZOOM, MAX_ZOOM);
+    if (viewportMode === 'fit') {
+      setViewportMode('actual');
+    }
+    setZoomOverride(nextZoom);
+  };
+
+  const handleJumpSegment = (idx: number) => {
+    if (segmentCount < 2) return;
+    if (viewportMode === 'fit') {
+      pendingSegmentRef.current = idx;
+      setZoomOverride(null);
+      setViewportMode('fit-height');
+      return;
+    }
+    const stage = stageScrollRef.current;
+    if (!stage) return;
+    const left = computeSegmentScrollLeft(idx, segmentCount, geom.width, stageDims.width);
+    stage.scrollTo({ left, behavior: 'smooth' });
+  };
+
+  const handleToggleSpanMonitors = async () => {
+    try {
+      const res = await window.directDeskApi.toggleSpanMonitors();
+      setIsSpanned(res.spanned);
+      setDisplayCount(res.displayCount);
+    } catch {
+      // ignore
+    }
+  };
+
+  const startStagePan = (e: React.MouseEvent) => {
+    const stage = stageScrollRef.current;
+    if (!stage) return;
+    e.preventDefault();
+    panStateRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      startScrollLeft: stage.scrollLeft,
+      startScrollTop: stage.scrollTop,
+    };
+    setIsPanning(true);
+
+    const onMove = (ev: MouseEvent) => {
+      const p = panStateRef.current;
+      if (!p || !p.active || !stageScrollRef.current) return;
+      stageScrollRef.current.scrollLeft = p.startScrollLeft - (ev.clientX - p.startX);
+      stageScrollRef.current.scrollTop = p.startScrollTop - (ev.clientY - p.startY);
+    };
+    const onUp = () => {
+      panStateRef.current = null;
+      setIsPanning(false);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
   const handleVideoMouseDown = (e: React.MouseEvent<HTMLVideoElement>) => {
     e.currentTarget.focus();
+    const wantsPan =
+      geom.scrollable &&
+      (handMode || e.button === 1 || (spaceHeldRef.current && e.button === 0));
+    if (wantsPan) {
+      startStagePan(e);
+      return;
+    }
     const pos = computeNormPos(e);
     if (isAndroidRemote) {
       touchStartRef.current = { ...pos, ts: Date.now() };
@@ -344,6 +654,7 @@ export function App() {
   };
 
   const handleVideoMouseUp = (e: React.MouseEvent<HTMLVideoElement>) => {
+    if (panStateRef.current?.active || handMode) return;
     const pos = computeNormPos(e);
     if (isAndroidRemote) {
       const start = touchStartRef.current;
@@ -381,12 +692,17 @@ export function App() {
   };
 
   const handleVideoMouseMove = (e: React.MouseEvent<HTMLVideoElement>) => {
-    if (isAndroidRemote) return;
+    if (isAndroidRemote || panStateRef.current?.active || handMode) return;
     const pos = computeNormPos(e);
     clientSessionRef.current?.sendControl({ type: 'mouse_move', ...pos });
   };
 
   const handleVideoWheel = (e: React.WheelEvent<HTMLVideoElement>) => {
+    if (e.ctrlKey) {
+      e.preventDefault();
+      handleAdjustZoom(e.deltaY < 0 ? 0.15 : -0.15);
+      return;
+    }
     if (isAndroidRemote) {
       const dy = e.deltaY > 0 ? -0.22 : 0.22;
       clientSessionRef.current?.sendControl({
@@ -409,6 +725,7 @@ export function App() {
 
   const handleVideoKey = (down: boolean) => (e: React.KeyboardEvent<HTMLVideoElement>) => {
     e.preventDefault();
+    if (e.code === 'Space' && panStateRef.current?.active) return;
     if (isAndroidRemote) {
       if (!down) return;
       const navMap: Record<string, AndroidNavAction> = {
@@ -461,24 +778,50 @@ export function App() {
   };
 
   if (viewerInfo || clientState) {
+    const stageClasses = [
+      'viewer-stage',
+      viewportMode === 'fit' ? 'mode-fit' : 'mode-scroll',
+      handMode && geom.scrollable ? 'hand-mode' : '',
+      isPanning ? 'is-panning' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    const videoStyle: React.CSSProperties = !viewerInfo
+      ? { display: 'none' }
+      : geom.width > 0
+        ? { display: 'block', width: geom.width, height: geom.height }
+        : { display: 'block', maxWidth: '100%', maxHeight: '100%' };
+
+    const handleSyncVideoDims = (el: HTMLVideoElement) => {
+      if (el.videoWidth > 0 && el.videoHeight > 0) {
+        setVideoDims((prev) =>
+          prev.width === el.videoWidth && prev.height === el.videoHeight
+            ? prev
+            : { width: el.videoWidth, height: el.videoHeight },
+        );
+      }
+    };
+
     return (
       <div className="viewer-shell" ref={viewerStageRef}>
         <div className="viewer-toolbar">
-          <div className="row">
+          <div className="row" style={{ flexWrap: 'wrap' }}>
             <span className="pill ok">{tr('pillEncrypted')}</span>
             <strong>{viewerInfo?.deviceName || formatDeviceId(targetCode)}</strong>
             {viewerInfo && (
               <span className="muted">
+                {videoDims.width > 0 ? `${videoDims.width}×${videoDims.height} • ` : ''}
                 {stats.fps} FPS • {stats.rttMs} ms • {stats.bitrateKbps} kbps
               </span>
             )}
             {fileStatus && <span className="pill warn">{fileStatus}</span>}
           </div>
-          <div className="row">
+          <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
             {viewerInfo?.screens && viewerInfo.screens.length > 1 && (
               <select
                 className="select"
-                style={{ width: 'auto', padding: '6px 10px' }}
+                style={{ width: 'auto', padding: '5px 8px', fontSize: 12 }}
                 onChange={(e) =>
                   clientSessionRef.current?.sendControl({
                     type: 'select_screen',
@@ -492,6 +835,121 @@ export function App() {
                   </option>
                 ))}
               </select>
+            )}
+            {viewerInfo && (
+              <>
+                <select
+                  className="select"
+                  style={{ width: 'auto', padding: '5px 8px', fontSize: 12 }}
+                  value={streamPreset}
+                  title={tr('resLabel')}
+                  onChange={(e) =>
+                    handleSelectStreamPreset(e.target.value as StreamResolutionPreset)
+                  }
+                >
+                  <option value="auto">{tr('resPresetAuto')}</option>
+                  <option value="720p">720p</option>
+                  <option value="1080p">1080p</option>
+                  <option value="1440p">1440p</option>
+                  <option value="original">{tr('resPresetOriginal')}</option>
+                </select>
+
+                <div className="segmented">
+                  <button
+                    className={`btn sm${viewportMode === 'fit' ? ' active' : ''}`}
+                    onClick={() => handleSelectViewportMode('fit')}
+                  >
+                    {tr('viewFit')}
+                  </button>
+                  <button
+                    className={`btn sm${viewportMode === 'fit-height' ? ' active' : ''}`}
+                    onClick={() => handleSelectViewportMode('fit-height')}
+                  >
+                    {tr('viewFitHeight')}
+                  </button>
+                  <button
+                    className={`btn sm${viewportMode === 'actual' ? ' active' : ''}`}
+                    onClick={() => handleSelectViewportMode('actual')}
+                  >
+                    {tr('viewActual')}
+                  </button>
+                  <button
+                    className={`btn sm${viewportMode === 'smart' ? ' active' : ''}`}
+                    onClick={() => handleSelectViewportMode('smart')}
+                  >
+                    {tr('viewSmart')}
+                  </button>
+                </div>
+
+                {viewportMode === 'smart' && (
+                  <select
+                    className="select"
+                    style={{ width: 'auto', padding: '5px 8px', fontSize: 12 }}
+                    value={smartStyle}
+                    onChange={(e) => setSmartStyle(e.target.value as SmartFollowStyle)}
+                  >
+                    <option value="edge-pan">{tr('smartEdgePan')}</option>
+                    <option value="proportional">{tr('smartProportional')}</option>
+                  </select>
+                )}
+
+                <div className="segmented">
+                  <button
+                    className="btn sm"
+                    onClick={() => handleAdjustZoom(-0.15)}
+                    title="Zoom out"
+                  >
+                    −
+                  </button>
+                  <span className="zoom-readout">{Math.round(geom.zoom * 100)}%</span>
+                  <button
+                    className="btn sm"
+                    onClick={() => handleAdjustZoom(0.15)}
+                    title="Zoom in"
+                  >
+                    +
+                  </button>
+                </div>
+
+                {geom.scrollable && (
+                  <button
+                    className={`btn sm${handMode ? ' primary' : ''}`}
+                    title={tr('handPanHint')}
+                    onClick={() => setHandMode((h) => !h)}
+                  >
+                    ✋ {tr('btnHandPan')}
+                  </button>
+                )}
+
+                {segmentCount >= 2 && (
+                  <div className="segmented">
+                    {Array.from({ length: segmentCount }, (_, idx) => (
+                      <button
+                        key={idx}
+                        className="btn sm"
+                        title={tr('surroundSegmentTitle', {
+                          index: idx + 1,
+                          total: segmentCount,
+                        })}
+                        onClick={() => handleJumpSegment(idx)}
+                      >
+                        {idx + 1}/{segmentCount}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {displayCount > 1 && (
+                  <button
+                    className={`btn sm${isSpanned ? ' primary' : ''}`}
+                    onClick={() => void handleToggleSpanMonitors()}
+                  >
+                    {isSpanned
+                      ? tr('btnUnspanMonitors')
+                      : tr('btnSpanMonitors', { count: displayCount })}
+                  </button>
+                )}
+              </>
             )}
             <button className="btn sm" onClick={() => setMutedAudio((m) => !m)}>
               {mutedAudio ? tr('btnSoundOff') : tr('btnSoundOn')}
@@ -523,9 +981,25 @@ export function App() {
           </div>
         </div>
 
-        <div className="viewer-stage">
+        <div
+          className={stageClasses}
+          ref={stageScrollRef}
+          onMouseMove={(e) => {
+            const el = stageScrollRef.current;
+            if (!el) return;
+            const rect = el.getBoundingClientRect();
+            cursorRatioRef.current = {
+              x: clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1),
+              y: clamp((e.clientY - rect.top) / Math.max(1, rect.height), 0, 1),
+              inside: true,
+            };
+          }}
+          onMouseLeave={() => {
+            cursorRatioRef.current.inside = false;
+          }}
+        >
           {!viewerInfo && (
-            <div style={{ textAlign: 'center', padding: 32 }}>
+            <div style={{ textAlign: 'center', padding: 32, margin: 'auto' }}>
               <h3>{clientState}</h3>
               <p className="muted">{tr('connectingSubtext')}</p>
             </div>
@@ -533,11 +1007,13 @@ export function App() {
           <video
             ref={videoRef}
             className="remote-video"
-            style={{ display: viewerInfo ? 'block' : 'none' }}
+            style={videoStyle}
             autoPlay
             playsInline
             muted={mutedAudio}
             tabIndex={0}
+            onLoadedMetadata={(e) => handleSyncVideoDims(e.currentTarget)}
+            onResize={(e) => handleSyncVideoDims(e.currentTarget)}
             onContextMenu={(e) => e.preventDefault()}
             onMouseDown={handleVideoMouseDown}
             onMouseUp={handleVideoMouseUp}
@@ -776,6 +1252,25 @@ export function App() {
               value={contactLabel}
               onChange={(e) => setContactLabel(e.target.value)}
             />
+          </div>
+          <div className="row">
+            <span className="muted" style={{ whiteSpace: 'nowrap' }}>
+              {tr('resLabel')}:
+            </span>
+            <select
+              className="select"
+              style={{ padding: '8px 10px' }}
+              value={streamPreset}
+              onChange={(e) =>
+                handleSelectStreamPreset(e.target.value as StreamResolutionPreset)
+              }
+            >
+              <option value="auto">{tr('resPresetAuto')}</option>
+              <option value="720p">720p</option>
+              <option value="1080p">1080p</option>
+              <option value="1440p">1440p</option>
+              <option value="original">{tr('resPresetOriginal')}</option>
+            </select>
           </div>
           <button className="btn primary" onClick={() => void handleConnect()}>
             {tr('btnConnectP2P')}

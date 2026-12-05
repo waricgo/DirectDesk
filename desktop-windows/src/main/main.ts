@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, screen } from 'electron';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -21,6 +21,34 @@ import { checkForUpdates, downloadAndInstallUpdate } from './updater';
 import { UpdateCandidate } from '../shared/semver';
 
 let mainWindow: BrowserWindow | null = null;
+let savedNormalBounds: Electron.Rectangle | null = null;
+let savedWasMaximized = false;
+let isSpanned = false;
+
+function computeSpanBounds(displays: Electron.Display[]): Electron.Rectangle {
+  const minX = Math.min(...displays.map((d) => d.workArea.x));
+  const maxX = Math.max(...displays.map((d) => d.workArea.x + d.workArea.width));
+  const overlapTop = Math.max(...displays.map((d) => d.workArea.y));
+  const overlapBottom = Math.min(...displays.map((d) => d.workArea.y + d.workArea.height));
+
+  if (overlapBottom - overlapTop >= 480) {
+    return {
+      x: minX,
+      y: overlapTop,
+      width: maxX - minX,
+      height: overlapBottom - overlapTop,
+    };
+  }
+
+  const minY = Math.min(...displays.map((d) => d.workArea.y));
+  const maxY = Math.max(...displays.map((d) => d.workArea.y + d.workArea.height));
+  return {
+    x: minX,
+    y: minY,
+    width: maxX - minX,
+    height: maxY - minY,
+  };
+}
 
 function getConfigPath(): string {
   return path.join(app.getPath('userData'), 'directdesk-config.json');
@@ -82,6 +110,9 @@ function createWindow() {
 
   mainWindow.on('closed', () => {
     setControlAuthorized(false);
+    isSpanned = false;
+    savedNormalBounds = null;
+    savedWasMaximized = false;
     mainWindow = null;
   });
 }
@@ -191,6 +222,45 @@ app.whenReady().then(() => {
     });
     return true;
   });
+
+  ipcMain.handle('window:get-display-count', () => screen.getAllDisplays().length);
+
+  ipcMain.handle('window:toggle-span-monitors', () => {
+    const displays = screen.getAllDisplays();
+    if (!mainWindow || displays.length < 2) {
+      isSpanned = false;
+      return { spanned: false, displayCount: displays.length };
+    }
+    if (!isSpanned) {
+      if (mainWindow.isFullScreen()) {
+        mainWindow.setFullScreen(false);
+      }
+      savedWasMaximized = mainWindow.isMaximized();
+      if (savedWasMaximized) {
+        mainWindow.unmaximize();
+      }
+      savedNormalBounds = mainWindow.getBounds();
+      mainWindow.setBounds(computeSpanBounds(displays));
+      isSpanned = true;
+    } else {
+      if (savedNormalBounds) {
+        mainWindow.setBounds(savedNormalBounds);
+      }
+      if (savedWasMaximized) {
+        mainWindow.maximize();
+      }
+      isSpanned = false;
+    }
+    return { spanned: isSpanned, displayCount: displays.length };
+  });
+
+  const notifyDisplays = () => {
+    const count = screen.getAllDisplays().length;
+    if (count < 2) isSpanned = false;
+    mainWindow?.webContents.send('window:displays-changed', count);
+  };
+  screen.on('display-added', notifyDisplays);
+  screen.on('display-removed', notifyDisplays);
 });
 
 app.on('will-quit', () => {

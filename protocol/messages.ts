@@ -1,5 +1,7 @@
 export type PlatformKind = 'windows' | 'android' | 'android_tv';
 
+export type StreamResolutionPreset = 'auto' | '720p' | '1080p' | '1440p' | 'original';
+
 export interface ScreenInfo {
   id: string;
   name: string;
@@ -109,6 +111,7 @@ export type ControlPacket =
   | { type: 'text_input'; text: string }
   | { type: 'android_nav'; action: AndroidNavAction }
   | { type: 'select_screen'; screenId: string }
+  | { type: 'set_stream_config'; preset: StreamResolutionPreset; maxFps?: number }
   | { type: 'clipboard_sync'; text: string }
   | { type: 'file_offer'; transferId: string; name: string; size: number; sha256: string }
   | { type: 'file_accept'; transferId: string; accepted: boolean; reason?: string }

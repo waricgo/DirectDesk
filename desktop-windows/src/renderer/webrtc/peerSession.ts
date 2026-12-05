@@ -6,6 +6,7 @@ import {
   PlatformKind,
   ScreenInfo,
   SignalingPayload,
+  StreamResolutionPreset,
 } from '../../../../protocol/messages';
 import {
   AuthRateLimiter,
@@ -104,6 +105,9 @@ export class PeerSessionController {
   private hostChallengeNonceB64: string | null = null;
   private hostPeerHello: Extract<ControlPacket, { type: 'auth_hello' }> | null = null;
   private hostAuthenticated = false;
+  private hostStreamPreset: StreamResolutionPreset = 'auto';
+  private hostNativeWidth = 0;
+  private hostNativeHeight = 0;
 
   constructor(
     private readonly role: 'host' | 'client',
@@ -568,6 +572,12 @@ export class PeerSessionController {
       return;
     }
 
+    if (pkt.type === 'set_stream_config') {
+      this.hostStreamPreset = pkt.preset;
+      await this.applyHostStreamConfig(pkt.preset, pkt.maxFps ?? 60);
+      return;
+    }
+
     if (pkt.type === 'clipboard_sync') {
       await window.directDeskApi.writeClipboard(pkt.text);
       this.events.onClipboardReceived?.(pkt.text);
@@ -602,6 +612,10 @@ export class PeerSessionController {
     }
   }
 
+  sendStreamConfig(preset: StreamResolutionPreset, maxFps = 60): void {
+    this.sendControl({ type: 'set_stream_config', preset, maxFps });
+  }
+
   private async captureDisplayStream(): Promise<MediaStream> {
     return await navigator.mediaDevices.getDisplayMedia({
       video: {
@@ -611,25 +625,94 @@ export class PeerSessionController {
     });
   }
 
+  private async applyHostStreamConfig(
+    preset: StreamResolutionPreset,
+    maxFps = 60,
+  ): Promise<void> {
+    if (!this.pc) return;
+    const videoSender = this.pc.getSenders().find((s) => s.track?.kind === 'video');
+    const track = videoSender?.track;
+    if (!videoSender || !track) return;
+
+    const settings = track.getSettings();
+    const natW = this.hostNativeWidth || settings.width || 1920;
+    const natH = this.hostNativeHeight || settings.height || 1080;
+
+    let maxHeight: number | null;
+    let maxBitrate: number;
+    let degradation: RTCDegradationPreference;
+    switch (preset) {
+      case '720p':
+        maxHeight = 720;
+        maxBitrate = 4_000_000;
+        degradation = 'maintain-framerate';
+        break;
+      case '1080p':
+        maxHeight = 1080;
+        maxBitrate = 8_000_000;
+        degradation = 'balanced';
+        break;
+      case '1440p':
+        maxHeight = 1440;
+        maxBitrate = 12_000_000;
+        degradation = 'balanced';
+        break;
+      case 'original':
+        maxHeight = null;
+        maxBitrate = 16_000_000;
+        degradation = 'maintain-resolution';
+        break;
+      case 'auto':
+      default:
+        maxHeight = 1440;
+        maxBitrate = 8_000_000;
+        degradation = 'balanced';
+        break;
+    }
+
+    const targetH = maxHeight && natH > maxHeight ? maxHeight : natH;
+    const targetW = Math.max(320, Math.round(((natW * targetH) / natH) / 2) * 2);
+
+    try {
+      await track.applyConstraints({
+        width: { ideal: targetW },
+        height: { ideal: targetH },
+        frameRate: { ideal: maxFps, max: maxFps },
+      });
+    } catch {
+      // ignore if display track refuses live constraints; scaleResolutionDownBy handles fallback
+    }
+
+    const afterH = track.getSettings().height ?? natH;
+    const scaleDown = afterH > targetH + 16 ? Math.max(1, afterH / targetH) : 1;
+
+    try {
+      const params = videoSender.getParameters();
+      params.degradationPreference = degradation;
+      if (params.encodings && params.encodings.length > 0) {
+        params.encodings[0].maxBitrate = maxBitrate;
+        params.encodings[0].maxFramerate = maxFps;
+        params.encodings[0].scaleResolutionDownBy = scaleDown;
+        await videoSender.setParameters(params);
+      }
+    } catch {
+      // ignore if driver doesn't support tuning
+    }
+  }
+
   private async startHostMediaCapture(): Promise<void> {
     if (!this.pc) return;
     const stream = await this.captureDisplayStream();
     this.localStream = stream;
     for (const track of stream.getTracks()) {
-      const sender = this.pc.addTrack(track, stream);
+      this.pc.addTrack(track, stream);
       if (track.kind === 'video') {
-        try {
-          const params = sender.getParameters();
-          if (params.encodings && params.encodings.length > 0) {
-            params.encodings[0].maxBitrate = 8_000_000;
-            params.encodings[0].maxFramerate = 60;
-            await sender.setParameters(params);
-          }
-        } catch {
-          // ignore if driver doesn't support tuning
-        }
+        const s = track.getSettings();
+        this.hostNativeWidth = s.width ?? 1920;
+        this.hostNativeHeight = s.height ?? 1080;
       }
     }
+    await this.applyHostStreamConfig(this.hostStreamPreset, 60);
     // Renegotiate over the already-open encrypted control channel
     const offer = await this.pc.createOffer();
     await this.pc.setLocalDescription(offer);
@@ -641,12 +724,16 @@ export class PeerSessionController {
     const newStream = await this.captureDisplayStream();
     const newVideo = newStream.getVideoTracks()[0];
     if (newVideo) {
+      const s = newVideo.getSettings();
+      this.hostNativeWidth = s.width ?? 1920;
+      this.hostNativeHeight = s.height ?? 1080;
       const videoSender = this.pc.getSenders().find((s) => s.track?.kind === 'video');
       if (videoSender) {
         await videoSender.replaceTrack(newVideo);
       }
       this.localStream?.getVideoTracks().forEach((t) => t.stop());
       this.localStream = newStream;
+      await this.applyHostStreamConfig(this.hostStreamPreset, 60);
     }
   }
 

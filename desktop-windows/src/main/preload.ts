@@ -68,4 +68,12 @@ contextBridge.exposeInMainWorld('directDeskApi', {
     ipcRenderer.on('update:progress', listener);
     return () => ipcRenderer.removeListener('update:progress', listener);
   },
+  getDisplayCount: (): Promise<number> => ipcRenderer.invoke('window:get-display-count'),
+  toggleSpanMonitors: (): Promise<{ spanned: boolean; displayCount: number }> =>
+    ipcRenderer.invoke('window:toggle-span-monitors'),
+  onDisplaysChanged: (cb: (count: number) => void) => {
+    const listener = (_e: unknown, count: number) => cb(count);
+    ipcRenderer.on('window:displays-changed', listener);
+    return () => ipcRenderer.removeListener('window:displays-changed', listener);
+  },
 });
