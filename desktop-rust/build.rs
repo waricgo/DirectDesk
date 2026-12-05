@@ -6,9 +6,31 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=OPUS_LIB_DIR");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
+    }
+
+    // Link static libopus.a (48 kHz stereo WebRTC audio)
+    let opus_lib_dir = env::var("OPUS_LIB_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let local_app = env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+            PathBuf::from(local_app)
+                .join("DirectDeskBuild")
+                .join("toolchain")
+                .join("opus")
+                .join("lib")
+        });
+    if opus_lib_dir.join("libopus.a").exists() {
+        println!("cargo:rustc-link-search=native={}", opus_lib_dir.display());
+        println!("cargo:rustc-link-lib=static=opus");
+    } else {
+        panic!(
+            "Static libopus.a not found in {}. Set OPUS_LIB_DIR or build toolchain/opus.",
+            opus_lib_dir.display()
+        );
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
@@ -24,8 +46,8 @@ fn main() {
     let rc_content = format!(
         "1 ICON \"{ico_escaped}\"\r\n\
          1 VERSIONINFO\r\n\
-         FILEVERSION 2,0,0,0\r\n\
-         PRODUCTVERSION 2,0,0,0\r\n\
+         FILEVERSION 2,0,1,0\r\n\
+         PRODUCTVERSION 2,0,1,0\r\n\
          BEGIN\r\n\
            BLOCK \"StringFileInfo\"\r\n\
            BEGIN\r\n\
@@ -33,7 +55,7 @@ fn main() {
              BEGIN\r\n\
                VALUE \"FileDescription\", \"DirectDesk — Serverless P2P Remote Desktop\"\r\n\
                VALUE \"ProductName\", \"DirectDesk\"\r\n\
-               VALUE \"ProductVersion\", \"2.0.0-alpha\"\r\n\
+               VALUE \"ProductVersion\", \"2.0.1-alpha\"\r\n\
                VALUE \"OriginalFilename\", \"DirectDesk-Windows-Portable.exe\"\r\n\
              END\r\n\
            END\r\n\

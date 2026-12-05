@@ -87,6 +87,7 @@ pub struct DirectDeskApp {
     video_dims: (u32, u32),
     touch_start: Option<(f64, f64, Instant)>,
     android_text: String,
+    muted_audio: bool,
 
     // Viewport state
     zoom_override: Option<f32>,
@@ -183,6 +184,7 @@ impl DirectDeskApp {
             video_dims: (0, 0),
             touch_start: None,
             android_text: String::new(),
+            muted_audio: false,
             zoom_override: None,
             hand_mode: false,
             scroll_offset: Vec2::ZERO,
@@ -302,6 +304,7 @@ impl DirectDeskApp {
             code,
             self.target_password.clone(),
             self.config.stream_preset,
+            self.muted_audio,
             self.latest_frame.clone(),
             self.ui_tx.clone(),
             ctx.clone(),
@@ -776,6 +779,18 @@ impl DirectDeskApp {
                             if styled_small_button(ui, &label, self.is_spanned, false).clicked() {
                                 self.toggle_span_monitors(ctx);
                             }
+                        }
+                    }
+
+                    let sound_lbl = if self.muted_audio {
+                        format!("🔇 {}", self.t("btnSoundOff"))
+                    } else {
+                        format!("🔊 {}", self.t("btnSoundOn"))
+                    };
+                    if styled_small_button(ui, &sound_lbl, !self.muted_audio, false).clicked() {
+                        self.muted_audio = !self.muted_audio;
+                        if let Some(h) = &self.client_handle {
+                            h.set_muted(self.muted_audio);
                         }
                     }
 

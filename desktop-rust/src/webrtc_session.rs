@@ -245,6 +245,7 @@ pub struct PeerSessionHandle {
     pc: Arc<Mutex<Option<Arc<RTCPeerConnection>>>>,
     signaling: Arc<Mutex<Option<NostrSignalingClient>>>,
     capture_ctrl: Arc<HostCaptureControl>,
+    muted_audio: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     outgoing_files: Arc<Mutex<HashMap<String, (String, Vec<u8>)>>>,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
@@ -269,6 +270,10 @@ impl PeerSessionHandle {
             preset,
             max_fps: Some(max_fps),
         });
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted_audio.store(muted, Ordering::Relaxed);
     }
 
     pub fn send_file(&self, name: String, data: Vec<u8>) {
@@ -349,6 +354,7 @@ pub fn start_host_session(
         pc: Arc::new(Mutex::new(None)),
         signaling: Arc::new(Mutex::new(Some(sig.clone()))),
         capture_ctrl: Arc::new(HostCaptureControl::new()),
+        muted_audio: Arc::new(AtomicBool::new(false)),
         closed: Arc::new(AtomicBool::new(false)),
         outgoing_files: Arc::new(Mutex::new(HashMap::new())),
         ui_tx: ui_tx.clone(),
@@ -771,7 +777,7 @@ async fn handle_host_control_packet(
             };
 
             if should_start_capture {
-                let _ = start_host_video_track_and_renegotiate(h, pc).await;
+                let _ = start_host_media_tracks_and_renegotiate(h, pc).await;
             }
 
             let screens: Vec<ScreenInfo> = enumerate_monitors()
@@ -877,7 +883,7 @@ async fn handle_host_control_packet(
     }
 }
 
-async fn start_host_video_track_and_renegotiate(
+async fn start_host_media_tracks_and_renegotiate(
     h: &PeerSessionHandle,
     pc: &Arc<RTCPeerConnection>,
 ) -> Result<(), String> {
@@ -897,9 +903,9 @@ async fn start_host_video_track_and_renegotiate(
     let rtp_sender = pc
         .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
         .await
-        .map_err(|e| format!("add_track failed: {e}"))?;
+        .map_err(|e| format!("add_track video failed: {e}"))?;
 
-    // Drain RTCP packets and trigger IDR keyframes on PLI/FIR
+    // Drain video RTCP packets and trigger IDR keyframes on PLI/FIR
     let ctrl_rtcp = h.capture_ctrl.clone();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 1500];
@@ -915,6 +921,33 @@ async fn start_host_video_track_and_renegotiate(
             }
         }
     });
+
+    // Add 48 kHz Stereo Opus audio track (WASAPI loopback system audio)
+    let audio_track = Arc::new(TrackLocalStaticSample::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            clock_rate: 48000,
+            channels: 2,
+            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+            rtcp_feedback: vec![],
+        },
+        "audio".to_owned(),
+        "DD_STREAM".to_owned(),
+    ));
+    if let Ok(audio_sender) = pc
+        .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal + Send + Sync>)
+        .await
+    {
+        let ctrl_audio_rtcp = h.capture_ctrl.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 1500];
+            while audio_sender.read(&mut buf).await.is_ok() {
+                if ctrl_audio_rtcp.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        });
+    }
 
     // Renegotiate over the open encrypted control DataChannel
     let offer = pc
@@ -932,6 +965,13 @@ async fn start_host_video_track_and_renegotiate(
     let rt_handle = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
         run_host_capture_encode_loop(ctrl, track, rt_handle);
+    });
+
+    // Dedicated OS thread for WASAPI loopback capture + 48 kHz stereo Opus encoding
+    let stop_audio = h.closed.clone();
+    let rt_audio = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        crate::audio_win32::run_host_audio_loop(stop_audio, audio_track, rt_audio);
     });
 
     Ok(())
@@ -1044,6 +1084,7 @@ pub fn start_client_session(
     target_device_id: String,
     password: String,
     initial_preset: StreamResolutionPreset,
+    initial_muted: bool,
     latest_frame: SharedLatestFrame,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
     egui_ctx: eframe::egui::Context,
@@ -1060,6 +1101,7 @@ pub fn start_client_session(
         pc: Arc::new(Mutex::new(None)),
         signaling: Arc::new(Mutex::new(Some(sig.clone()))),
         capture_ctrl: Arc::new(HostCaptureControl::new()),
+        muted_audio: Arc::new(AtomicBool::new(initial_muted)),
         closed: Arc::new(AtomicBool::new(false)),
         outgoing_files: Arc::new(Mutex::new(HashMap::new())),
         ui_tx: ui_tx.clone(),
@@ -1284,13 +1326,14 @@ async fn setup_client_pc(
         })
     }));
 
-    // Handle incoming H.264 video RTP track
+    // Handle incoming H.264 video & Opus audio RTP tracks
     let lf_track = latest_frame.clone();
     let f_cnt_track = rx_frames_counter.clone();
     let b_cnt_track = rx_bytes_counter.clone();
     let ctx_track = egui_ctx.clone();
     let pc_pli = Arc::downgrade(&pc);
     let closed_track = h.closed.clone();
+    let muted_track = h.muted_audio.clone();
     pc.on_track(Box::new(move |track, _receiver, _transceiver| {
         let lf = lf_track.clone();
         let f_cnt = f_cnt_track.clone();
@@ -1298,7 +1341,24 @@ async fn setup_client_pc(
         let ctx = ctx_track.clone();
         let pc_w = pc_pli.clone();
         let closed_c = closed_track.clone();
+        let muted_c = muted_track.clone();
         Box::pin(async move {
+            if track.kind() == RTPCodecType::Audio {
+                let (opus_tx, opus_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+                crate::audio_win32::spawn_client_audio_player(opus_rx, muted_c);
+                while !closed_c.load(Ordering::SeqCst) {
+                    match track.read_rtp().await {
+                        Ok((rtp_pkt, _)) => {
+                            if !rtp_pkt.payload.is_empty() {
+                                b_cnt.fetch_add(rtp_pkt.payload.len() as u64, Ordering::Relaxed);
+                                let _ = opus_tx.try_send(rtp_pkt.payload.to_vec());
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                return;
+            }
             if track.kind() != RTPCodecType::Video {
                 return;
             }

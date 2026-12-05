@@ -1,6 +1,6 @@
 [package]
 name = "directdesk"
-version = "2.0.0-alpha"
+version = "2.0.1-alpha"
 edition = "2021"
 description = "DirectDesk serverless P2P remote desktop & Android TV client (Pure Rust)"
 
@@ -45,6 +45,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",

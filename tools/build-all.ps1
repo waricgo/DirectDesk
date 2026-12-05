@@ -15,6 +15,7 @@ if (-not (Test-Path $RustBuildDir)) {
 
 $env:RUSTUP_HOME = Join-Path $ToolchainDir "rustup"
 $env:CARGO_HOME = Join-Path $ToolchainDir "cargo"
+$env:OPUS_LIB_DIR = Join-Path $ToolchainDir "opus\lib"
 $env:PATH = "$(Join-Path $ToolchainDir 'cargo\bin');$(Join-Path $ToolchainDir 'w64devkit\bin');$env:PATH"
 
 Push-Location $RustBuildDir
