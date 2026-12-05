@@ -129,7 +129,7 @@ class ViewerActivity : AppCompatActivity() {
         renderer.setOnTouchListener { v, ev ->
             val xNorm = (ev.x / v.width.coerceAtLeast(1)).toDouble().coerceIn(0.0, 1.0)
             val yNorm = (ev.y / v.height.coerceAtLeast(1)).toDouble().coerceIn(0.0, 1.0)
-            if (remotePlatform == "windows") {
+            if (!remotePlatform.startsWith("android")) {
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         session?.sendControl(JSONObject().apply {

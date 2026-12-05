@@ -1,4 +1,4 @@
-export type PlatformKind = 'windows' | 'android' | 'android_tv';
+export type PlatformKind = 'windows' | 'macos' | 'linux' | 'android' | 'android_tv';
 
 export type StreamResolutionPreset = 'auto' | '720p' | '1080p' | '1440p' | 'original';
 

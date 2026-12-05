@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::Command;
 
 use serde_json::Value;
@@ -108,8 +109,9 @@ fn extract_sha256_from_notes(notes: &str, asset_name: &str) -> Option<String> {
         let lower = line.to_lowercase();
         if lower.contains(&target) {
             for token in lower.split_whitespace() {
-                if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return Some(token.to_string());
+                let clean = token.trim_matches(|c: char| !c.is_ascii_hexdigit());
+                if clean.len() == 64 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Some(clean.to_string());
                 }
             }
         }
@@ -117,7 +119,25 @@ fn extract_sha256_from_notes(notes: &str, asset_name: &str) -> Option<String> {
     None
 }
 
+fn asset_matches_os(asset_name: &str, target_os: &str) -> bool {
+    let lower = asset_name.to_lowercase();
+    match target_os {
+        "windows" => lower.ends_with(".exe"),
+        "macos" => lower.ends_with(".dmg"),
+        "linux" => lower.ends_with(".appimage"),
+        _ => false,
+    }
+}
+
 pub fn parse_update_info(json: &Value, current_version: &str) -> UpdateCandidate {
+    parse_update_info_for_os(json, current_version, std::env::consts::OS)
+}
+
+pub fn parse_update_info_for_os(
+    json: &Value,
+    current_version: &str,
+    target_os: &str,
+) -> UpdateCandidate {
     let no_update = UpdateCandidate {
         available: false,
         current_version: current_version.to_string(),
@@ -144,7 +164,7 @@ pub fn parse_update_info(json: &Value, current_version: &str) -> UpdateCandidate
             let Some(asset) = assets.iter().find(|a| {
                 a.get("name")
                     .and_then(Value::as_str)
-                    .map(|n| n.to_lowercase().ends_with(".exe"))
+                    .map(|n| asset_matches_os(n, target_os))
                     .unwrap_or(false)
                     && a.get("browser_download_url").and_then(Value::as_str).is_some()
             }) else {
@@ -191,8 +211,13 @@ pub fn parse_update_info(json: &Value, current_version: &str) -> UpdateCandidate
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
+        let (url_key, sha_key) = match target_os {
+            "macos" => ("macosUrl", "macosSha256"),
+            "linux" => ("linuxUrl", "linuxSha256"),
+            _ => ("windowsUrl", "windowsSha256"),
+        };
         let url = obj
-            .get("windowsUrl")
+            .get(url_key)
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
@@ -210,7 +235,7 @@ pub fn parse_update_info(json: &Value, current_version: &str) -> UpdateCandidate
                 .trim()
                 .to_string(),
             download_url: url.to_string(),
-            sha256: extract_sha256_field(obj.get("windowsSha256")),
+            sha256: extract_sha256_field(obj.get(sha_key)),
             size: None,
             silent_error: false,
         };
@@ -286,8 +311,13 @@ where
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' })
         .collect();
-    let dest_path = std::env::temp_dir().join(format!("DirectDesk-update-{safe_ver}.exe"));
-    let mut out = File::create(&dest_path).map_err(|e| format!("Create temp exe failed: {e}"))?;
+    let ext = match std::env::consts::OS {
+        "macos" => "dmg",
+        "linux" => "AppImage",
+        _ => "exe",
+    };
+    let dest_path = std::env::temp_dir().join(format!("DirectDesk-update-{safe_ver}.{ext}"));
+    let mut out = File::create(&dest_path).map_err(|e| format!("Create temp file failed: {e}"))?;
 
     let mut reader = resp.into_reader();
     let mut hasher = Sha256::new();
@@ -302,7 +332,7 @@ where
         }
         hasher.update(&buf[..n]);
         out.write_all(&buf[..n])
-            .map_err(|e| format!("Write temp exe failed: {e}"))?;
+            .map_err(|e| format!("Write temp file failed: {e}"))?;
         received += n as u64;
         if total_bytes > 0 {
             let pct = ((received * 100) / total_bytes).min(99) as u8;
@@ -320,36 +350,127 @@ where
         }
     }
 
-    let current_exe =
-        std::env::current_exe().map_err(|e| format!("Failed to locate current exe: {e}"))?;
-    let script_path =
-        std::env::temp_dir().join(format!("directdesk-apply-{}.cmd", crate::crypto::now_ms()));
-    let src_str = dest_path.to_string_lossy().replace('"', "\"\"");
-    let dst_str = current_exe.to_string_lossy().replace('"', "\"\"");
-    let script = format!(
-        "@echo off\r\n\
-         setlocal\r\n\
-         set /a tries=0\r\n\
-         :retry\r\n\
-         timeout /t 1 /nobreak >nul\r\n\
-         copy /y \"{src_str}\" \"{dst_str}\" >nul 2>&1\r\n\
-         if errorlevel 1 (\r\n\
-           set /a tries+=1\r\n\
-           if %tries% LSS 20 goto retry\r\n\
-           exit /b 1\r\n\
-         )\r\n\
-         del /f /q \"{src_str}\" >nul 2>&1\r\n\
-         start \"\" \"{dst_str}\"\r\n\
-         del /f /q \"%~f0\" >nul 2>&1\r\n"
-    );
-    fs::write(&script_path, script).map_err(|e| format!("Write updater script failed: {e}"))?;
+    #[cfg(target_os = "windows")]
+    {
+        let current_exe =
+            std::env::current_exe().map_err(|e| format!("Failed to locate current exe: {e}"))?;
+        let script_path = std::env::temp_dir()
+            .join(format!("directdesk-apply-{}.cmd", crate::crypto::now_ms()));
+        let src_str = dest_path.to_string_lossy().replace('"', "\"\"");
+        let dst_str = current_exe.to_string_lossy().replace('"', "\"\"");
+        let script = format!(
+            "@echo off\r\n\
+             setlocal\r\n\
+             set /a tries=0\r\n\
+             :retry\r\n\
+             timeout /t 1 /nobreak >nul\r\n\
+             copy /y \"{src_str}\" \"{dst_str}\" >nul 2>&1\r\n\
+             if errorlevel 1 (\r\n\
+               set /a tries+=1\r\n\
+               if %tries% LSS 20 goto retry\r\n\
+               exit /b 1\r\n\
+             )\r\n\
+             del /f /q \"{src_str}\" >nul 2>&1\r\n\
+             start \"\" \"{dst_str}\"\r\n\
+             del /f /q \"%~f0\" >nul 2>&1\r\n"
+        );
+        fs::write(&script_path, script)
+            .map_err(|e| format!("Write updater script failed: {e}"))?;
 
-    Command::new("cmd.exe")
-        .args(["/C", &script_path.to_string_lossy()])
-        .spawn()
-        .map_err(|e| format!("Launch updater script failed: {e}"))?;
+        Command::new("cmd.exe")
+            .args(["/C", &script_path.to_string_lossy()])
+            .spawn()
+            .map_err(|e| format!("Launch updater script failed: {e}"))?;
 
-    std::process::exit(0);
+        std::process::exit(0);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let current_exe =
+            std::env::current_exe().map_err(|e| format!("Failed to locate current exe: {e}"))?;
+        let target_app = current_exe
+            .ancestors()
+            .find(|p| {
+                p.extension()
+                    .and_then(|s| s.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("app"))
+                    .unwrap_or(false)
+            })
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/Applications/DirectDesk.app"));
+
+        let mount_dir =
+            std::env::temp_dir().join(format!("directdesk-mnt-{}", crate::crypto::now_ms()));
+        let script_path =
+            std::env::temp_dir().join(format!("directdesk-apply-{}.sh", crate::crypto::now_ms()));
+        let dmg_q = sh_quote(&dest_path);
+        let mnt_q = sh_quote(&mount_dir);
+        let app_q = sh_quote(&target_app);
+        let script = format!(
+            "#!/bin/sh\n\
+             sleep 1\n\
+             mkdir -p {mnt_q}\n\
+             if hdiutil attach -nobrowse -readonly -mountpoint {mnt_q} {dmg_q} >/dev/null 2>&1; then\n\
+               if [ -d {mnt_q}/DirectDesk.app ]; then\n\
+                 rm -rf {app_q}.bak\n\
+                 [ -d {app_q} ] && mv {app_q} {app_q}.bak\n\
+                 ditto {mnt_q}/DirectDesk.app {app_q} && rm -rf {app_q}.bak\n\
+               fi\n\
+               hdiutil detach {mnt_q} -quiet >/dev/null 2>&1 || true\n\
+             fi\n\
+             rm -rf {mnt_q} {dmg_q}\n\
+             open {app_q}\n\
+             rm -f \"$0\"\n"
+        );
+        fs::write(&script_path, script)
+            .map_err(|e| format!("Write macOS updater script failed: {e}"))?;
+        Command::new("/bin/sh")
+            .arg(&script_path)
+            .spawn()
+            .map_err(|e| format!("Launch macOS updater failed: {e}"))?;
+        std::process::exit(0);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(mut perms) = fs::metadata(&dest_path).map(|m| m.permissions()) {
+            perms.set_mode(0o755);
+            let _ = fs::set_permissions(&dest_path, perms);
+        }
+        let target_bin = std::env::var_os("APPIMAGE")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| {
+                std::env::current_exe().unwrap_or_else(|_| PathBuf::from("DirectDesk"))
+            });
+        let script_path =
+            std::env::temp_dir().join(format!("directdesk-apply-{}.sh", crate::crypto::now_ms()));
+        let src_q = sh_quote(&dest_path);
+        let dst_q = sh_quote(&target_bin);
+        let script = format!(
+            "#!/bin/sh\n\
+             sleep 1\n\
+             cp -f {src_q} {dst_q} && chmod +x {dst_q}\n\
+             rm -f {src_q}\n\
+             nohup {dst_q} >/dev/null 2>&1 &\n\
+             rm -f \"$0\"\n"
+        );
+        fs::write(&script_path, script)
+            .map_err(|e| format!("Write Linux updater script failed: {e}"))?;
+        Command::new("/bin/sh")
+            .arg(&script_path)
+            .spawn()
+            .map_err(|e| format!("Launch Linux updater failed: {e}"))?;
+        std::process::exit(0);
+    }
+}
+
+#[allow(dead_code)]
+fn sh_quote(p: &PathBuf) -> String {
+    let s = p.to_string_lossy();
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
@@ -358,25 +479,54 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn semver_ordering_and_release_sha_extraction() {
-        assert_eq!(compare_semver("2.0.0-alpha", "1.0.5-alpha"), Ordering::Greater);
-        assert_eq!(compare_semver("2.0.0", "2.0.0-alpha"), Ordering::Greater);
+    fn semver_ordering_and_multi_os_release_sha_extraction() {
+        assert_eq!(compare_semver("2.1.0-alpha", "2.0.1-alpha"), Ordering::Greater);
+        assert_eq!(compare_semver("2.1.0", "2.1.0-alpha"), Ordering::Greater);
         assert_eq!(compare_semver("v1.0.5-alpha", "1.0.5-alpha"), Ordering::Equal);
 
-        let fake_sha = "d0f974c4cd01f4319443680ffc21905d3e3ce37ad6ae42b5445ae607f60e8645";
+        let sha_win = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sha_mac = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let sha_lin = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         let payload = json!([{
-            "tag_name": "v2.0.0-alpha",
+            "tag_name": "v2.1.0-alpha",
             "draft": false,
-            "body": format!("Release notes\n{fake_sha}  DirectDesk-Windows-Portable.exe"),
-            "assets": [{
-                "name": "DirectDesk-Windows-Portable.exe",
-                "browser_download_url": "https://example.invalid/DirectDesk-Windows-Portable.exe",
-                "size": 10485760
-            }]
+            "body": format!(
+                "{sha_win}  DirectDesk-Windows-Portable.exe\n\
+                 {sha_mac}  DirectDesk-macOS-Universal.dmg\n\
+                 {sha_lin}  DirectDesk-Linux-x86_64.AppImage"
+            ),
+            "assets": [
+                {
+                    "name": "DirectDesk-Windows-Portable.exe",
+                    "browser_download_url": "https://example.invalid/DirectDesk-Windows-Portable.exe",
+                    "size": 12000000
+                },
+                {
+                    "name": "DirectDesk-macOS-Universal.dmg",
+                    "browser_download_url": "https://example.invalid/DirectDesk-macOS-Universal.dmg",
+                    "size": 18000000
+                },
+                {
+                    "name": "DirectDesk-Linux-x86_64.AppImage",
+                    "browser_download_url": "https://example.invalid/DirectDesk-Linux-x86_64.AppImage",
+                    "size": 16000000
+                }
+            ]
         }]);
-        let info = parse_update_info(&payload, "1.0.5-alpha");
-        assert!(info.available);
-        assert_eq!(info.latest_version, "2.0.0-alpha");
-        assert_eq!(info.sha256.as_deref(), Some(fake_sha));
+
+        let win = parse_update_info_for_os(&payload, "2.0.1-alpha", "windows");
+        assert!(win.available);
+        assert!(win.download_url.ends_with(".exe"));
+        assert_eq!(win.sha256.as_deref(), Some(sha_win));
+
+        let mac = parse_update_info_for_os(&payload, "2.0.1-alpha", "macos");
+        assert!(mac.available);
+        assert!(mac.download_url.ends_with(".dmg"));
+        assert_eq!(mac.sha256.as_deref(), Some(sha_mac));
+
+        let lin = parse_update_info_for_os(&payload, "2.0.1-alpha", "linux");
+        assert!(lin.available);
+        assert!(lin.download_url.ends_with(".AppImage"));
+        assert_eq!(lin.sha256.as_deref(), Some(sha_lin));
     }
 }

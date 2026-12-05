@@ -1,16 +1,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+#[cfg(not(target_os = "windows"))]
+mod audio_cpal;
+#[cfg(target_os = "windows")]
 mod audio_win32;
+#[cfg(target_os = "windows")]
 mod capture;
+#[cfg(target_os = "windows")]
 mod codec_mf;
+#[cfg(not(target_os = "windows"))]
+mod codec_openh264;
 mod config;
 mod crypto;
 mod file_transfer;
 mod i18n;
 mod icon;
+#[cfg(target_os = "windows")]
 mod input_win32;
+mod media_types;
 mod nostr;
+mod opus_codec;
+mod platform;
 mod protocol;
 mod updater;
 mod viewport;
@@ -22,7 +33,7 @@ fn main() -> eframe::Result<()> {
     // Ensure rustls uses ring (pure Rust / zero CMake aws-lc)
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    input_win32::init_dpi_awareness();
+    platform::init_platform();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

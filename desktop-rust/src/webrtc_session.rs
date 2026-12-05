@@ -31,8 +31,6 @@ use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
 
-use crate::capture::{bgra_to_nv12_scaled, compute_encode_dimensions, ScreenCapturer};
-use crate::codec_mf::{DecodedRgbaFrame, MfH264Decoder, MfH264Encoder};
 use crate::config::{TrustedPeer, TurnConfig};
 use crate::crypto::{
     b64_decode, b64_encode, compute_challenge_hmac, compute_key_fingerprint, compute_pairing_code,
@@ -44,10 +42,12 @@ use crate::file_transfer::{
     chunk_bytes_for_transfer, decode_file_frame, default_chunk_size, save_received_file,
     FileReassembler,
 };
-use crate::input_win32::{
-    enumerate_monitors, get_selected_monitor, inject_key_event, inject_mouse_button,
-    inject_mouse_move, inject_mouse_wheel, inject_text, set_control_authorized,
-    set_selected_display_id, write_clipboard_text,
+use crate::media_types::{compute_encode_dimensions, DecodedRgbaFrame};
+use crate::platform::{
+    current_platform, enumerate_monitors, get_selected_monitor, inject_key_event,
+    inject_mouse_button, inject_mouse_move, inject_mouse_wheel, inject_text,
+    on_host_session_ended, run_host_audio_loop, set_control_authorized, set_selected_display_id,
+    spawn_client_audio_player, write_clipboard_text, H264Decoder, H264Encoder, ScreenCapturer,
 };
 use crate::nostr::{NostrSignalingClient, SignalingEvent, SignalingRole};
 use crate::protocol::{
@@ -308,6 +308,7 @@ impl PeerSessionHandle {
         self.capture_ctrl.stop.store(true, Ordering::SeqCst);
         if self.role == SignalingRole::Host {
             set_control_authorized(false);
+            on_host_session_ended();
         }
         let this = self.clone();
         tokio::spawn(async move {
@@ -648,7 +649,7 @@ async fn handle_host_control_packet(
                     ok: false,
                     reason: Some(format!("Too many attempts. Retry in {rem}s")),
                     screens: None,
-                    platform: PlatformKind::Windows,
+                    platform: current_platform(),
                     device_name: None,
                 });
                 return;
@@ -687,7 +688,7 @@ async fn handle_host_control_packet(
                     ok: false,
                     reason: Some("Invalid device key signature".to_string()),
                     screens: None,
-                    platform: PlatformKind::Windows,
+                    platform: current_platform(),
                     device_name: None,
                 });
                 return;
@@ -719,7 +720,7 @@ async fn handle_host_control_packet(
                     ok: false,
                     reason: Some(msg),
                     screens: None,
-                    platform: PlatformKind::Windows,
+                    platform: current_platform(),
                     device_name: None,
                 });
                 return;
@@ -758,7 +759,7 @@ async fn handle_host_control_packet(
                     ok: false,
                     reason: Some("Access denied by user".to_string()),
                     screens: None,
-                    platform: PlatformKind::Windows,
+                    platform: current_platform(),
                     device_name: None,
                 });
                 h.close(Some("Denied".to_string()));
@@ -788,7 +789,7 @@ async fn handle_host_control_packet(
                 ok: true,
                 reason: None,
                 screens: Some(screens),
-                platform: PlatformKind::Windows,
+                platform: current_platform(),
                 device_name: Some(cfg.my_device_name.clone()),
             });
             let _ = ui_tx.send(UiEvent::HostAuthenticated {
@@ -821,10 +822,10 @@ async fn handle_host_control_packet(
                     down,
                     ctrl,
                     alt,
+                    shift,
                     meta,
-                    ..
                 } => {
-                    inject_key_event(&code, &key, down, ctrl, alt, meta);
+                    inject_key_event(&code, &key, down, ctrl, alt, shift, meta);
                 }
                 ControlPacket::TextInput { text } => {
                     inject_text(&text);
@@ -960,18 +961,18 @@ async fn start_host_media_tracks_and_renegotiate(
         .map_err(|e| format!("set_local_description renegotiate failed: {e}"))?;
     h.send_control(ControlPacket::RenegotiateOffer { sdp });
 
-    // Dedicated OS thread for DXGI/GDI capture + Media Foundation H.264 low-latency encoding
+    // Dedicated OS thread for screen capture + H.264 low-latency encoding
     let ctrl = h.capture_ctrl.clone();
     let rt_handle = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
         run_host_capture_encode_loop(ctrl, track, rt_handle);
     });
 
-    // Dedicated OS thread for WASAPI loopback capture + 48 kHz stereo Opus encoding
+    // Dedicated OS thread for system loopback capture + 48 kHz stereo Opus encoding
     let stop_audio = h.closed.clone();
     let rt_audio = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
-        crate::audio_win32::run_host_audio_loop(stop_audio, audio_track, rt_audio);
+        run_host_audio_loop(stop_audio, audio_track, rt_audio);
     });
 
     Ok(())
@@ -983,10 +984,9 @@ fn run_host_capture_encode_loop(
     rt: tokio::runtime::Handle,
 ) {
     let mut capturer = ScreenCapturer::new(get_selected_monitor());
-    let mut encoder: Option<MfH264Encoder> = None;
+    let mut encoder: Option<H264Encoder> = None;
     let mut active_preset = ctrl.preset();
     let mut active_fps = ctrl.max_fps.load(Ordering::SeqCst).clamp(15, 60);
-    let mut nv12_buf = Vec::new();
     let start_instant = Instant::now();
     let mut frame_idx = 0u64;
 
@@ -1022,7 +1022,7 @@ fn run_host_capture_encode_loop(
                 3840,
                 2160,
             );
-            let created = MfH264Encoder::new(ew, eh, active_fps, bitrate).or_else(|_| {
+            let created = H264Encoder::new(ew, eh, active_fps, bitrate).or_else(|_| {
                 let (fw, fh) = compute_encode_dimensions(
                     bgra.width,
                     bgra.height,
@@ -1030,7 +1030,7 @@ fn run_host_capture_encode_loop(
                     1920,
                     1080,
                 );
-                MfH264Encoder::new(fw, fh, active_fps, bitrate.min(10_000_000))
+                H264Encoder::new(fw, fh, active_fps, bitrate.min(10_000_000))
             });
             match created {
                 Ok(enc) => {
@@ -1047,21 +1047,13 @@ fn run_host_capture_encode_loop(
         let Some(enc) = encoder.as_mut() else {
             continue;
         };
-        bgra_to_nv12_scaled(
-            &bgra.data,
-            bgra.stride,
-            bgra.width,
-            bgra.height,
-            &mut nv12_buf,
-            enc.width,
-            enc.height,
-        );
 
         let ts_100ns = (start_instant.elapsed().as_nanos() / 100) as i64;
-        let force_kf = ctrl.force_keyframe.swap(false, Ordering::SeqCst) || frame_idx % (active_fps as u64 * 2) == 0;
+        let force_kf = ctrl.force_keyframe.swap(false, Ordering::SeqCst)
+            || frame_idx % (active_fps as u64 * 2) == 0;
         frame_idx += 1;
 
-        if let Ok(annex_b) = enc.encode_nv12(&nv12_buf, ts_100ns, force_kf) {
+        if let Ok(annex_b) = enc.encode_bgra(&bgra, ts_100ns, force_kf) {
             if !annex_b.is_empty() {
                 let sample = Sample {
                     data: Bytes::from(annex_b),
@@ -1345,7 +1337,7 @@ async fn setup_client_pc(
         Box::pin(async move {
             if track.kind() == RTPCodecType::Audio {
                 let (opus_tx, opus_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
-                crate::audio_win32::spawn_client_audio_player(opus_rx, muted_c);
+                spawn_client_audio_player(opus_rx, muted_c);
                 while !closed_c.load(Ordering::SeqCst) {
                     match track.read_rtp().await {
                         Ok((rtp_pkt, _)) => {
@@ -1384,13 +1376,13 @@ async fn setup_client_pc(
                 }
             });
 
-            // Dedicated OS thread for Media Foundation H.264 decoding
+            // Dedicated OS thread for H.264 decoding
             let (au_tx, mut au_rx) = tokio::sync::mpsc::channel::<(Vec<u8>, i64)>(4);
             let lf_dec = lf.clone();
             let f_cnt_dec = f_cnt.clone();
             let ctx_dec = ctx.clone();
             std::thread::spawn(move || {
-                let Ok(mut decoder) = MfH264Decoder::new() else {
+                let Ok(mut decoder) = H264Decoder::new() else {
                     return;
                 };
                 while let Some((annex_b, ts_100ns)) = au_rx.blocking_recv() {

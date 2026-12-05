@@ -22,13 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::input_win32::MonitorDescriptor;
-
-pub struct CapturedBgra {
-    pub width: u32,
-    pub height: u32,
-    pub stride: usize,
-    pub data: Vec<u8>,
-}
+use crate::media_types::CapturedBgra;
 
 struct DxgiDup {
     _device: ID3D11Device,
@@ -303,103 +297,6 @@ impl ScreenCapturer {
                 stride: row_bytes,
                 data: self.gdi_buf.clone(),
             })
-        }
-    }
-}
-
-/// Computes 16px-aligned target dimensions respecting preset height cap & encoder max dimensions.
-pub fn compute_encode_dimensions(
-    src_w: u32,
-    src_h: u32,
-    max_height_preset: Option<u32>,
-    encoder_max_w: u32,
-    encoder_max_h: u32,
-) -> (u32, u32) {
-    let sw = src_w.max(320) as f64;
-    let sh = src_h.max(240) as f64;
-    let mut scale = 1.0f64;
-    if let Some(mh) = max_height_preset {
-        if sh > mh as f64 {
-            scale = scale.min(mh as f64 / sh);
-        }
-    }
-    if sw * scale > encoder_max_w as f64 {
-        scale = scale.min(encoder_max_w as f64 / sw);
-    }
-    if sh * scale > encoder_max_h as f64 {
-        scale = scale.min(encoder_max_h as f64 / sh);
-    }
-    let w = ((((sw * scale) as u32) / 16) * 16).max(320);
-    let h = ((((sh * scale) as u32) / 16) * 16).max(240);
-    (w, h)
-}
-
-/// Fast scaled BGRA -> NV12 converter (BT.601 studio-swing integer math).
-pub fn bgra_to_nv12_scaled(
-    src: &[u8],
-    src_stride: usize,
-    src_w: u32,
-    src_h: u32,
-    dst_nv12: &mut Vec<u8>,
-    dst_w: u32,
-    dst_h: u32,
-) {
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let y_size = dw * dh;
-    let uv_size = dw * (dh / 2);
-    if dst_nv12.len() != y_size + uv_size {
-        dst_nv12.resize(y_size + uv_size, 128);
-    }
-
-    let x_step = ((src_w as u64) << 16) / (dst_w as u64).max(1);
-    let y_step = ((src_h as u64) << 16) / (dst_h as u64).max(1);
-    let max_sx = (src_w.saturating_sub(1)) as usize;
-    let max_sy = (src_h.saturating_sub(1)) as usize;
-
-    let (y_plane, uv_plane) = dst_nv12.split_at_mut(y_size);
-
-    for dy in 0..dh {
-        let sy = (((dy as u64 * y_step) >> 16) as usize).min(max_sy);
-        let src_row = &src[sy * src_stride..];
-        let y_row = &mut y_plane[dy * dw..(dy + 1) * dw];
-
-        if dy & 1 == 0 {
-            let uv_row = &mut uv_plane[(dy / 2) * dw..(dy / 2 + 1) * dw];
-            for dx in (0..dw).step_by(2) {
-                let sx0 = (((dx as u64 * x_step) >> 16) as usize).min(max_sx) * 4;
-                let sx1 = ((((dx + 1) as u64 * x_step) >> 16) as usize).min(max_sx) * 4;
-
-                let b0 = src_row[sx0] as i32;
-                let g0 = src_row[sx0 + 1] as i32;
-                let r0 = src_row[sx0 + 2] as i32;
-                let y0 = ((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16;
-
-                let b1 = src_row[sx1] as i32;
-                let g1 = src_row[sx1 + 1] as i32;
-                let r1 = src_row[sx1 + 2] as i32;
-                let y1 = ((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16;
-
-                y_row[dx] = y0.clamp(16, 235) as u8;
-                y_row[dx + 1] = y1.clamp(16, 235) as u8;
-
-                let r = (r0 + r1) >> 1;
-                let g = (g0 + g1) >> 1;
-                let b = (b0 + b1) >> 1;
-                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                uv_row[dx] = u.clamp(16, 240) as u8;
-                uv_row[dx + 1] = v.clamp(16, 240) as u8;
-            }
-        } else {
-            for dx in 0..dw {
-                let sx = (((dx as u64 * x_step) >> 16) as usize).min(max_sx) * 4;
-                let b = src_row[sx] as i32;
-                let g = src_row[sx + 1] as i32;
-                let r = src_row[sx + 2] as i32;
-                let yv = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-                y_row[dx] = yv.clamp(16, 235) as u8;
-            }
         }
     }
 }

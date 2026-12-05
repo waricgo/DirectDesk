@@ -219,7 +219,15 @@
       "handPanHint": "Перетаскивание экрана (или СКМ / Space + ЛКМ)",
       "btnSpanMonitors": "На {count} монитора",
       "btnUnspanMonitors": "Вернуть окно",
-      "surroundSegmentTitle": "Экран {index}/{total}"
+      "surroundSegmentTitle": "Экран {index}/{total}",
+      "thisDeviceMac": "Это устройство (macOS)",
+      "thisDeviceLinux": "Это устройство (Linux)",
+      "permScreenLabel": "Запись экрана",
+      "permInputLabel": "Управление (Accessibility)",
+      "permGranted": "Разрешено",
+      "permMissing": "Требуется доступ",
+      "btnGrantAccess": "Выдать доступ",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "en": {
       "badgeServerless": "Serverless • E2EE",
@@ -338,7 +346,15 @@
       "handPanHint": "Drag to pan (or Middle-click / Space + Drag)",
       "btnSpanMonitors": "Span {count} monitors",
       "btnUnspanMonitors": "Restore window",
-      "surroundSegmentTitle": "Screen {index}/{total}"
+      "surroundSegmentTitle": "Screen {index}/{total}",
+      "thisDeviceMac": "This Device (macOS)",
+      "thisDeviceLinux": "This Device (Linux)",
+      "permScreenLabel": "Screen Recording",
+      "permInputLabel": "Input Control (Accessibility)",
+      "permGranted": "Granted",
+      "permMissing": "Permission needed",
+      "btnGrantAccess": "Grant Access",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "uk": {
       "badgeServerless": "Без серверів • E2EE",
@@ -457,7 +473,15 @@
       "handPanHint": "Перетягування екрана (або СКМ / Space + ЛКМ)",
       "btnSpanMonitors": "На {count} монітори",
       "btnUnspanMonitors": "Повернути вікно",
-      "surroundSegmentTitle": "Екран {index}/{total}"
+      "surroundSegmentTitle": "Екран {index}/{total}",
+      "thisDeviceMac": "Цей пристрій (macOS)",
+      "thisDeviceLinux": "Цей пристрій (Linux)",
+      "permScreenLabel": "Запис екрана",
+      "permInputLabel": "Керування (Accessibility)",
+      "permGranted": "Дозволено",
+      "permMissing": "Потрібен дозвіл",
+      "btnGrantAccess": "Надати доступ",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "id": {
       "badgeServerless": "Tanpa server • E2EE",
@@ -576,7 +600,15 @@
       "handPanHint": "Seret untuk menggeser (atau Klik Tengah / Space + Seret)",
       "btnSpanMonitors": "Bentang {count} layar",
       "btnUnspanMonitors": "Kembalikan jendela",
-      "surroundSegmentTitle": "Layar {index}/{total}"
+      "surroundSegmentTitle": "Layar {index}/{total}",
+      "thisDeviceMac": "Perangkat Ini (macOS)",
+      "thisDeviceLinux": "Perangkat Ini (Linux)",
+      "permScreenLabel": "Rekam Layar",
+      "permInputLabel": "Kontrol Input (Aksesibilitas)",
+      "permGranted": "Diizinkan",
+      "permMissing": "Butuh izin",
+      "btnGrantAccess": "Beri Izin",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "kk": {
       "badgeServerless": "Серверсіз • E2EE",
@@ -695,7 +727,15 @@
       "handPanHint": "Экранды жылжыту (немесе Ортаңғы түйме / Space + Сүйреу)",
       "btnSpanMonitors": "{count} мониторға",
       "btnUnspanMonitors": "Терезені қайтару",
-      "surroundSegmentTitle": "Экран {index}/{total}"
+      "surroundSegmentTitle": "Экран {index}/{total}",
+      "thisDeviceMac": "Осы құрылғы (macOS)",
+      "thisDeviceLinux": "Осы құрылғы (Linux)",
+      "permScreenLabel": "Экран жазу",
+      "permInputLabel": "Басқару (Accessibility)",
+      "permGranted": "Рұқсат берілді",
+      "permMissing": "Рұқсат қажет",
+      "btnGrantAccess": "Рұқсат беру",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "es": {
       "badgeServerless": "Sin servidores • E2EE",
@@ -814,7 +854,15 @@
       "handPanHint": "Arrastrar para mover (o clic central / Space + arrastrar)",
       "btnSpanMonitors": "Expandir {count} monitores",
       "btnUnspanMonitors": "Restaurar ventana",
-      "surroundSegmentTitle": "Pantalla {index}/{total}"
+      "surroundSegmentTitle": "Pantalla {index}/{total}",
+      "thisDeviceMac": "Este dispositivo (macOS)",
+      "thisDeviceLinux": "Este dispositivo (Linux)",
+      "permScreenLabel": "Grabación de pantalla",
+      "permInputLabel": "Control (Accesibilidad)",
+      "permGranted": "Concedido",
+      "permMissing": "Falta permiso",
+      "btnGrantAccess": "Conceder",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "fr": {
       "badgeServerless": "Sans serveur • E2EE",
@@ -933,7 +981,15 @@
       "handPanHint": "Glisser pour déplacer (ou clic milieu / Espace + glisser)",
       "btnSpanMonitors": "Étendre ({count} écrans)",
       "btnUnspanMonitors": "Rétablir fenêtre",
-      "surroundSegmentTitle": "Écran {index}/{total}"
+      "surroundSegmentTitle": "Écran {index}/{total}",
+      "thisDeviceMac": "Cet appareil (macOS)",
+      "thisDeviceLinux": "Cet appareil (Linux)",
+      "permScreenLabel": "Capture d'écran",
+      "permInputLabel": "Contrôle (Accessibilité)",
+      "permGranted": "Autorisé",
+      "permMissing": "Accès requis",
+      "btnGrantAccess": "Autoriser",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "de": {
       "badgeServerless": "Serverlos • E2EE",
@@ -1052,7 +1108,15 @@
       "handPanHint": "Ziehen zum Verschieben (oder Mittelklick / Leertaste + Ziehen)",
       "btnSpanMonitors": "Über {count} Monitore",
       "btnUnspanMonitors": "Fenster zurücksetzen",
-      "surroundSegmentTitle": "Monitor {index}/{total}"
+      "surroundSegmentTitle": "Monitor {index}/{total}",
+      "thisDeviceMac": "Dieses Gerät (macOS)",
+      "thisDeviceLinux": "Dieses Gerät (Linux)",
+      "permScreenLabel": "Bildschirmaufnahme",
+      "permInputLabel": "Steuerung (Bedienungshilfen)",
+      "permGranted": "Erlaubt",
+      "permMissing": "Zugriff fehlt",
+      "btnGrantAccess": "Freigeben",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "it": {
       "badgeServerless": "Senza server • E2EE",
@@ -1171,7 +1235,15 @@
       "handPanHint": "Trascina per spostare (o clic centrale / Spazio + trascina)",
       "btnSpanMonitors": "Estendi su {count} monitor",
       "btnUnspanMonitors": "Ripristina finestra",
-      "surroundSegmentTitle": "Schermo {index}/{total}"
+      "surroundSegmentTitle": "Schermo {index}/{total}",
+      "thisDeviceMac": "Questo dispositivo (macOS)",
+      "thisDeviceLinux": "Questo dispositivo (Linux)",
+      "permScreenLabel": "Registrazione schermo",
+      "permInputLabel": "Controllo (Accessibilità)",
+      "permGranted": "Consentito",
+      "permMissing": "Accesso richiesto",
+      "btnGrantAccess": "Consenti",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "pt": {
       "badgeServerless": "Sem servidor • E2EE",
@@ -1290,7 +1362,15 @@
       "handPanHint": "Arraste para mover (ou clique do meio / Espaço + arrastar)",
       "btnSpanMonitors": "Expandir {count} monitores",
       "btnUnspanMonitors": "Restaurar janela",
-      "surroundSegmentTitle": "Tela {index}/{total}"
+      "surroundSegmentTitle": "Tela {index}/{total}",
+      "thisDeviceMac": "Este dispositivo (macOS)",
+      "thisDeviceLinux": "Este dispositivo (Linux)",
+      "permScreenLabel": "Gravação de ecrã",
+      "permInputLabel": "Controlo (Acessibilidade)",
+      "permGranted": "Permitido",
+      "permMissing": "Permissão necessária",
+      "btnGrantAccess": "Permitir",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "pl": {
       "badgeServerless": "Bez serwerów • E2EE",
@@ -1409,7 +1489,15 @@
       "handPanHint": "Przeciągnij, aby przesunąć (lub ŚPM / Spacja + przeciągnij)",
       "btnSpanMonitors": "Rozciągnij ({count} monitory)",
       "btnUnspanMonitors": "Przywróć okno",
-      "surroundSegmentTitle": "Ekran {index}/{total}"
+      "surroundSegmentTitle": "Ekran {index}/{total}",
+      "thisDeviceMac": "To urządzenie (macOS)",
+      "thisDeviceLinux": "To urządzenie (Linux)",
+      "permScreenLabel": "Nagrywanie ekranu",
+      "permInputLabel": "Sterowanie (Dostępność)",
+      "permGranted": "Przyznano",
+      "permMissing": "Wymagany dostęp",
+      "btnGrantAccess": "Przyznaj",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "tr": {
       "badgeServerless": "Sunucusuz • E2EE",
@@ -1528,7 +1616,15 @@
       "handPanHint": "Kaydırmak için sürükleyin (veya Orta tuş / Boşluk + Sürükle)",
       "btnSpanMonitors": "{count} ekrana yay",
       "btnUnspanMonitors": "Pencereyi geri al",
-      "surroundSegmentTitle": "Ekran {index}/{total}"
+      "surroundSegmentTitle": "Ekran {index}/{total}",
+      "thisDeviceMac": "Bu Cihaz (macOS)",
+      "thisDeviceLinux": "Bu Cihaz (Linux)",
+      "permScreenLabel": "Ekran Kaydı",
+      "permInputLabel": "Giriş Kontrolü (Erişilebilirlik)",
+      "permGranted": "İzin Verildi",
+      "permMissing": "İzin Gerekli",
+      "btnGrantAccess": "İzin Ver",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "ar": {
       "badgeServerless": "بدون خوادم • E2EE",
@@ -1647,7 +1743,15 @@
       "handPanHint": "اسحب للتحريك (أو الزر الأوسط / مسافة + سحب)",
       "btnSpanMonitors": "تمديد على {count} شاشات",
       "btnUnspanMonitors": "استعادة النافذة",
-      "surroundSegmentTitle": "الشاشة {index}/{total}"
+      "surroundSegmentTitle": "الشاشة {index}/{total}",
+      "thisDeviceMac": "هذا الجهاز (macOS)",
+      "thisDeviceLinux": "هذا الجهاز (Linux)",
+      "permScreenLabel": "تسجيل الشاشة",
+      "permInputLabel": "التحكم (تسهيلات الاستخدام)",
+      "permGranted": "مسموح",
+      "permMissing": "مطلوب إذن",
+      "btnGrantAccess": "منح الإذن",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "zh": {
       "badgeServerless": "无服务器 • 端到端加密",
@@ -1766,7 +1870,15 @@
       "handPanHint": "拖动画面（或中键 / 空格 + 拖动）",
       "btnSpanMonitors": "跨 {count} 屏显示",
       "btnUnspanMonitors": "还原窗口",
-      "surroundSegmentTitle": "屏幕 {index}/{total}"
+      "surroundSegmentTitle": "屏幕 {index}/{total}",
+      "thisDeviceMac": "本设备 (macOS)",
+      "thisDeviceLinux": "本设备 (Linux)",
+      "permScreenLabel": "屏幕录制",
+      "permInputLabel": "输入控制 (辅助功能)",
+      "permGranted": "已授权",
+      "permMissing": "需要权限",
+      "btnGrantAccess": "授予权限",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "ja": {
       "badgeServerless": "サーバーレス • E2EE",
@@ -1885,7 +1997,15 @@
       "handPanHint": "ドラッグで移動（または中クリック / Space + ドラッグ）",
       "btnSpanMonitors": "{count}画面に拡張",
       "btnUnspanMonitors": "ウィンドウを戻す",
-      "surroundSegmentTitle": "画面 {index}/{total}"
+      "surroundSegmentTitle": "画面 {index}/{total}",
+      "thisDeviceMac": "このデバイス (macOS)",
+      "thisDeviceLinux": "このデバイス (Linux)",
+      "permScreenLabel": "画面収録",
+      "permInputLabel": "操作制御 (アクセシビリティ)",
+      "permGranted": "許可済み",
+      "permMissing": "権限が必要",
+      "btnGrantAccess": "許可する",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "ko": {
       "badgeServerless": "서버리스 • E2EE",
@@ -2004,7 +2124,15 @@
       "handPanHint": "드래그하여 이동 (또는 휠 클릭 / Space + 드래그)",
       "btnSpanMonitors": "{count}개 모니터 확장",
       "btnUnspanMonitors": "창 복원",
-      "surroundSegmentTitle": "화면 {index}/{total}"
+      "surroundSegmentTitle": "화면 {index}/{total}",
+      "thisDeviceMac": "이 기기 (macOS)",
+      "thisDeviceLinux": "이 기기 (Linux)",
+      "permScreenLabel": "화면 기록",
+      "permInputLabel": "입력 제어 (손쉬운 사용)",
+      "permGranted": "허용됨",
+      "permMissing": "권한 필요",
+      "btnGrantAccess": "권한 허용",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "hi": {
       "badgeServerless": "सर्वरलेस • E2EE",
@@ -2123,7 +2251,15 @@
       "handPanHint": "खिसकाने के लिए खींचें (या मिडिल-क्लिक / Space + ड्रैग)",
       "btnSpanMonitors": "{count} मॉनिटर पर फैलाएँ",
       "btnUnspanMonitors": "विंडो वापस करें",
-      "surroundSegmentTitle": "स्क्रीन {index}/{total}"
+      "surroundSegmentTitle": "स्क्रीन {index}/{total}",
+      "thisDeviceMac": "यह डिवाइस (macOS)",
+      "thisDeviceLinux": "यह डिवाइस (Linux)",
+      "permScreenLabel": "स्क्रीन रिकॉर्डिंग",
+      "permInputLabel": "नियंत्रण (Accessibility)",
+      "permGranted": "अनुमत",
+      "permMissing": "अनुमति आवश्यक",
+      "btnGrantAccess": "अनुमति दें",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "vi": {
       "badgeServerless": "Không máy chủ • E2EE",
@@ -2242,7 +2378,15 @@
       "handPanHint": "Kéo để di chuyển (hoặc nút giữa / Space + kéo)",
       "btnSpanMonitors": "Mở rộng {count} màn hình",
       "btnUnspanMonitors": "Khôi phục cửa sổ",
-      "surroundSegmentTitle": "Màn hình {index}/{total}"
+      "surroundSegmentTitle": "Màn hình {index}/{total}",
+      "thisDeviceMac": "Thiết bị này (macOS)",
+      "thisDeviceLinux": "Thiết bị này (Linux)",
+      "permScreenLabel": "Ghi màn hình",
+      "permInputLabel": "Điều khiển (Trợ năng)",
+      "permGranted": "Đã cấp quyền",
+      "permMissing": "Cần cấp quyền",
+      "btnGrantAccess": "Cấp quyền",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "nl": {
       "badgeServerless": "Serverloos • E2EE",
@@ -2361,7 +2505,15 @@
       "handPanHint": "Sleep om te schuiven (of middelklik / Spatie + slepen)",
       "btnSpanMonitors": "Over {count} schermen",
       "btnUnspanMonitors": "Venster herstellen",
-      "surroundSegmentTitle": "Scherm {index}/{total}"
+      "surroundSegmentTitle": "Scherm {index}/{total}",
+      "thisDeviceMac": "Dit apparaat (macOS)",
+      "thisDeviceLinux": "Dit apparaat (Linux)",
+      "permScreenLabel": "Schermopname",
+      "permInputLabel": "Invoerbediening (Toegankelijkheid)",
+      "permGranted": "Toegestaan",
+      "permMissing": "Toestemming vereist",
+      "btnGrantAccess": "Toestaan",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     },
     "cs": {
       "badgeServerless": "Bez serverů • E2EE",
@@ -2480,7 +2632,15 @@
       "handPanHint": "Tažením posuňte (nebo prostřední tlačítko / Mezerník + tah)",
       "btnSpanMonitors": "Na {count} monitory",
       "btnUnspanMonitors": "Obnovit okno",
-      "surroundSegmentTitle": "Obrazovka {index}/{total}"
+      "surroundSegmentTitle": "Obrazovka {index}/{total}",
+      "thisDeviceMac": "Toto zařízení (macOS)",
+      "thisDeviceLinux": "Toto zařízení (Linux)",
+      "permScreenLabel": "Záznam obrazovky",
+      "permInputLabel": "Ovládání (Zpřístupnění)",
+      "permGranted": "Povoleno",
+      "permMissing": "Vyžaduje přístup",
+      "btnGrantAccess": "Povolit",
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
     }
   }
 }

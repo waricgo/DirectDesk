@@ -1,6 +1,8 @@
 use std::mem::ManuallyDrop;
 use std::sync::Once;
 
+use crate::media_types::{bgra_to_nv12_scaled, CapturedBgra, DecodedRgbaFrame};
+
 use windows::core::{GUID, Interface, VARIANT};
 use windows::Win32::Media::MediaFoundation::{
     ICodecAPI, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType,
@@ -62,6 +64,7 @@ pub struct MfH264Encoder {
     pub bitrate_bps: u32,
     sps_pps: Vec<u8>,
     frame_duration_100ns: i64,
+    nv12_buf: Vec<u8>,
 }
 
 impl MfH264Encoder {
@@ -163,8 +166,30 @@ impl MfH264Encoder {
                 bitrate_bps,
                 sps_pps,
                 frame_duration_100ns: 10_000_000 / (fps as i64),
+                nv12_buf: Vec::new(),
             })
         }
+    }
+
+    pub fn encode_bgra(
+        &mut self,
+        bgra: &CapturedBgra,
+        timestamp_100ns: i64,
+        force_keyframe: bool,
+    ) -> Result<Vec<u8>, String> {
+        let mut nv12 = std::mem::take(&mut self.nv12_buf);
+        bgra_to_nv12_scaled(
+            &bgra.data,
+            bgra.stride,
+            bgra.width,
+            bgra.height,
+            &mut nv12,
+            self.width,
+            self.height,
+        );
+        let res = self.encode_nv12(&nv12, timestamp_100ns, force_keyframe);
+        self.nv12_buf = nv12;
+        res
     }
 
     pub fn encode_nv12(
@@ -300,12 +325,7 @@ fn contains_idr_without_sps(annex_b: &[u8]) -> bool {
     has_idr && !has_sps
 }
 
-#[derive(Debug, Clone)]
-pub struct DecodedRgbaFrame {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
+// DecodedRgbaFrame is defined in crate::media_types
 
 pub struct MfH264Decoder {
     mft: IMFTransform,
@@ -584,7 +604,7 @@ pub fn nv12_to_rgba(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::bgra_to_nv12_scaled;
+    use crate::media_types::bgra_to_nv12_scaled;
 
     #[test]
     fn test_mf_h264_encode_decode_roundtrip() {

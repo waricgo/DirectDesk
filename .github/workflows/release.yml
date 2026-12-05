@@ -1,0 +1,173 @@
+name: Build & Release DirectDesk (Windows + macOS + Linux + Android)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Setup MinGW64 & build static libopus.a
+        shell: bash
+        run: |
+          export PATH="/c/msys64/mingw64/bin:$PATH"
+          echo "C:/msys64/mingw64/bin" >> "$GITHUB_PATH"
+          GCC_DIR=$(dirname "$(gcc -print-libgcc-file-name)")
+          if [ ! -f "$GCC_DIR/libgcc_eh.a" ]; then
+            ar rcs "$GCC_DIR/libgcc_eh.a"
+          fi
+          mkdir -p /tmp/opus-src "$RUNNER_TEMP/opus"
+          curl -fsSL "https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz" -o /tmp/opus.tar.gz \
+            || curl -fsSL "https://github.com/xiph/opus/releases/download/v1.5.2/opus-1.5.2.tar.gz" -o /tmp/opus.tar.gz
+          tar -xzf /tmp/opus.tar.gz -C /tmp/opus-src --strip-components=1
+          cmake -S /tmp/opus-src -B /tmp/opus-build -G "MinGW Makefiles" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPUS_BUILD_SHARED_LIBRARY=OFF \
+            -DOPUS_BUILD_TESTING=OFF \
+            -DOPUS_BUILD_PROGRAMS=OFF \
+            -DCMAKE_C_FLAGS="-O3" \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/opus"
+          cmake --build /tmp/opus-build -j 4
+          cmake --install /tmp/opus-build
+          ls -lh "$RUNNER_TEMP/opus/lib/libopus.a"
+      - name: Test & build DirectDesk-Windows-Portable.exe
+        working-directory: desktop-rust
+        shell: bash
+        env:
+          OPUS_LIB_DIR: ${{ runner.temp }}\opus\lib
+        run: |
+          cargo test --target x86_64-pc-windows-gnu
+          cargo build --release --target x86_64-pc-windows-gnu
+          cp target/x86_64-pc-windows-gnu/release/directdesk.exe ../DirectDesk-Windows-Portable.exe
+          ls -lh ../DirectDesk-Windows-Portable.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DirectDesk-Windows-Portable
+          path: DirectDesk-Windows-Portable.exe
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NASM for OpenH264 assembly
+        run: |
+          which nasm || brew install nasm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build static Universal libopus.a
+        run: bash tools/build-opus.sh
+      - name: Run unit tests natively on Apple Silicon
+        working-directory: desktop-rust
+        env:
+          OPUS_LIB_DIR: /tmp/opus-install/lib
+        run: cargo test
+      - name: Package DirectDesk-macOS-Universal.dmg
+        run: bash tools/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DirectDesk-macOS-Universal
+          path: DirectDesk-macOS-Universal.dmg
+
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config nasm file wget curl \
+            libasound2-dev libx11-dev libxrandr-dev libxi-dev \
+            libxcursor-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - name: Build static libopus.a
+        run: bash tools/build-opus.sh
+      - name: Run unit tests on Ubuntu 22.04
+        working-directory: desktop-rust
+        env:
+          OPUS_LIB_DIR: /tmp/opus-install/lib
+        run: cargo test
+      - name: Package DirectDesk-Linux-x86_64.AppImage
+        run: bash tools/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DirectDesk-Linux-x86_64
+          path: DirectDesk-Linux-x86_64.AppImage
+
+  build-android:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Decode release keystore (if configured in secrets)
+        if: ${{ secrets.ANDROID_KEYSTORE_B64 != '' }}
+        working-directory: android-app
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_B64 }}" | base64 -d > directdesk-release.jks
+      - name: Run unit tests & build APK
+        working-directory: android-app
+        env:
+          DD_KEYSTORE_PASS: ${{ secrets.DD_KEYSTORE_PASS }}
+          DD_KEY_ALIAS: ${{ secrets.DD_KEY_ALIAS }}
+          DD_KEY_PASS: ${{ secrets.DD_KEY_PASS }}
+        run: |
+          gradle testDebugUnitTest assembleRelease
+      - name: Stage signed APK for artifact upload
+        if: ${{ secrets.ANDROID_KEYSTORE_B64 != '' }}
+        shell: bash
+        run: |
+          APK=$(ls android-app/app/build/outputs/apk/release/*.apk | head -n 1)
+          cp "$APK" DirectDesk-Android-Universal.apk
+      - uses: actions/upload-artifact@v4
+        if: ${{ secrets.ANDROID_KEYSTORE_B64 != '' }}
+        with:
+          name: DirectDesk-Android-Universal
+          path: DirectDesk-Android-Universal.apk
+
+  publish-release:
+    needs: [build-windows, build-macos, build-linux, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA-256 checksums & release notes
+        run: |
+          cd dist
+          sha256sum DirectDesk-* > SHA256SUMS.txt
+          {
+            echo "## DirectDesk ${{ github.ref_name }} — Multi-OS Pure Rust Release"
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } > ../release_notes.md
+          cat ../release_notes.md
+      - name: Publish Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: true
+          body_path: release_notes.md
+          files: |
+            dist/DirectDesk-*
+            dist/SHA256SUMS.txt

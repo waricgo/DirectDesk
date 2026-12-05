@@ -22,8 +22,12 @@ pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
 #[serde(rename_all = "snake_case")]
 pub enum PlatformKind {
     Windows,
+    Macos,
+    Linux,
     Android,
     AndroidTv,
+    #[serde(other)]
+    Unknown,
 }
 
 impl PlatformKind {
@@ -31,11 +35,23 @@ impl PlatformKind {
         matches!(self, PlatformKind::Android | PlatformKind::AndroidTv)
     }
 
+    #[allow(dead_code)]
+    pub fn is_desktop(self) -> bool {
+        !self.is_android()
+    }
+
+    pub fn is_macos(self) -> bool {
+        matches!(self, PlatformKind::Macos)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             PlatformKind::Windows => "windows",
+            PlatformKind::Macos => "macos",
+            PlatformKind::Linux => "linux",
             PlatformKind::Android => "android",
             PlatformKind::AndroidTv => "android_tv",
+            PlatformKind::Unknown => "unknown",
         }
     }
 }

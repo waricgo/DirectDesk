@@ -17,9 +17,10 @@ use crate::crypto::{
 };
 use crate::i18n::{resolve_language, supported_languages, tr, tr_vars};
 use crate::icon::paint_brand_badge;
-use crate::input_win32::{
-    compute_span_bounds, enumerate_monitors, read_clipboard_text, spawn_emergency_hotkey_listener,
-    write_clipboard_text,
+use crate::platform::{
+    check_permissions, compute_span_bounds, current_platform, enumerate_monitors,
+    read_clipboard_text, request_input_permission, request_screen_permission,
+    spawn_emergency_hotkey_listener, write_clipboard_text,
 };
 use crate::protocol::{
     AndroidNavAction, ControlPacket, PlatformKind, ScreenInfo, StreamResolutionPreset, TouchPoint,
@@ -100,6 +101,8 @@ pub struct DirectDeskApp {
     is_spanned: bool,
     saved_window_rect: Option<(Pos2, Vec2)>,
     last_monitor_check: Instant,
+    last_perm_check: Instant,
+    cached_perms: (bool, bool),
 
     // Notifications & file transfer
     file_status: Option<(String, Instant)>,
@@ -195,6 +198,8 @@ impl DirectDeskApp {
             is_spanned: false,
             saved_window_rect: None,
             last_monitor_check: Instant::now(),
+            last_perm_check: Instant::now(),
+            cached_perms: check_permissions(),
             file_status: None,
             toast: None,
             show_settings: false,
@@ -337,6 +342,11 @@ impl DirectDeskApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| {
+            i.modifiers.ctrl && i.modifiers.alt && i.modifiers.shift && i.key_pressed(Key::Escape)
+        }) {
+            self.emergency_stop_flag.store(true, Ordering::SeqCst);
+        }
         if self.emergency_stop_flag.swap(false, Ordering::SeqCst) {
             if let Some(h) = self.host_handle.take() {
                 h.close(Some("Ctrl+Alt+Shift+Esc".to_string()));
@@ -359,6 +369,10 @@ impl DirectDeskApp {
             if self.display_count < 2 {
                 self.is_spanned = false;
             }
+        }
+        if self.last_perm_check.elapsed() > Duration::from_secs(2) {
+            self.last_perm_check = Instant::now();
+            self.cached_perms = check_permissions();
         }
 
         if let Some((_, exp)) = &self.toast {
@@ -558,11 +572,12 @@ impl DirectDeskApp {
         let dt_sec = (now - self.last_frame_time).as_secs_f32().clamp(0.001, 0.05);
         self.last_frame_time = now;
 
-        let is_android = self
-            .viewer_info
-            .as_ref()
-            .map(|v| v.platform.is_android())
+        let remote_platform = self.viewer_info.as_ref().map(|v| v.platform);
+        let is_android = remote_platform.map(|p| p.is_android()).unwrap_or(false);
+        let show_cmd_swap = remote_platform
+            .map(|rp| !rp.is_android() && (current_platform().is_macos() != rp.is_macos()))
             .unwrap_or(false);
+        let swap_cmd_ctrl = show_cmd_swap && self.config.swap_cmd_ctrl.unwrap_or(true);
         let segment_count = detect_ultrawide_segments(self.video_dims.0, self.video_dims.1);
 
         // Top toolbar
@@ -792,6 +807,14 @@ impl DirectDeskApp {
                         if let Some(h) = &self.client_handle {
                             h.set_muted(self.muted_audio);
                         }
+                    }
+
+                    if show_cmd_swap
+                        && styled_small_button(ui, &self.t("btnSwapCmdCtrl"), swap_cmd_ctrl, false)
+                            .clicked()
+                    {
+                        self.config.swap_cmd_ctrl = Some(!swap_cmd_ctrl);
+                        let _ = save_config(&self.config);
                     }
 
                     if styled_small_button(ui, &self.t("btnSendClipboard"), false, false).clicked()
@@ -1204,14 +1227,19 @@ impl DirectDeskApp {
                                             modifiers.ctrl || modifiers.alt || modifiers.mac_cmd;
                                         let is_special = !is_printable_egui_key(key);
                                         if is_chord || is_special {
+                                            let (send_ctrl, send_meta) = if swap_cmd_ctrl {
+                                                (modifiers.mac_cmd, modifiers.ctrl)
+                                            } else {
+                                                (modifiers.ctrl, modifiers.mac_cmd)
+                                            };
                                             h.send_control(ControlPacket::KeyEvent {
                                                 code: code.to_string(),
                                                 key: String::new(),
                                                 down: pressed,
-                                                ctrl: modifiers.ctrl,
+                                                ctrl: send_ctrl,
                                                 alt: modifiers.alt,
                                                 shift: modifiers.shift,
-                                                meta: modifiers.mac_cmd,
+                                                meta: send_meta,
                                             });
                                         }
                                     }
@@ -1344,8 +1372,13 @@ impl DirectDeskApp {
                         // LEFT CARD: This Device (Host)
                         card_frame().show(&mut cols[0], |ui| {
                             ui.horizontal(|ui| {
+                                let dev_title = match current_platform() {
+                                    PlatformKind::Macos => self.t("thisDeviceMac"),
+                                    PlatformKind::Linux => self.t("thisDeviceLinux"),
+                                    _ => self.t("thisDeviceWindows"),
+                                };
                                 ui.heading(
-                                    RichText::new(self.t("thisDeviceWindows"))
+                                    RichText::new(dev_title)
                                         .size(16.0)
                                         .color(TEXT_MAIN),
                                 );
@@ -1362,6 +1395,69 @@ impl DirectDeskApp {
                                 );
                             });
                             ui.add_space(8.0);
+
+                            // macOS TCC Permissions status card when missing
+                            if current_platform().is_macos()
+                                && (!self.cached_perms.0 || !self.cached_perms.1)
+                            {
+                                list_item_frame().show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(self.t("permScreenLabel"))
+                                                .color(TEXT_MAIN)
+                                                .size(12.0),
+                                        );
+                                        pill_badge(
+                                            ui,
+                                            &self.t(if self.cached_perms.0 {
+                                                "permGranted"
+                                            } else {
+                                                "permMissing"
+                                            }),
+                                            if self.cached_perms.0 { GREEN } else { AMBER },
+                                        );
+                                        if !self.cached_perms.0
+                                            && styled_small_button(
+                                                ui,
+                                                &self.t("btnGrantAccess"),
+                                                true,
+                                                false,
+                                            )
+                                            .clicked()
+                                        {
+                                            request_screen_permission();
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(self.t("permInputLabel"))
+                                                .color(TEXT_MAIN)
+                                                .size(12.0),
+                                        );
+                                        pill_badge(
+                                            ui,
+                                            &self.t(if self.cached_perms.1 {
+                                                "permGranted"
+                                            } else {
+                                                "permMissing"
+                                            }),
+                                            if self.cached_perms.1 { GREEN } else { AMBER },
+                                        );
+                                        if !self.cached_perms.1
+                                            && styled_small_button(
+                                                ui,
+                                                &self.t("btnGrantAccess"),
+                                                true,
+                                                false,
+                                            )
+                                            .clicked()
+                                        {
+                                            request_input_permission();
+                                        }
+                                    });
+                                });
+                                ui.add_space(8.0);
+                            }
 
                             // 9-digit device code box
                             Frame::none()
@@ -2038,19 +2134,38 @@ fn apply_directdesk_theme(ctx: &egui::Context) {
 
 fn install_system_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let font_dir = std::path::Path::new(&windir).join("Fonts");
-
-    let candidates = [
-        ("win_segoe", "segoeui.ttf"),
-        ("win_arial", "arial.ttf"),
-        ("win_cjk", "msyh.ttc"),
-        ("win_kr", "malgun.ttf"),
-        ("win_indic", "Nirmala.ttf"),
-    ];
     let mut loaded_names = Vec::new();
-    for (name, file) in candidates {
-        let p = font_dir.join(file);
+
+    #[cfg(target_os = "windows")]
+    let candidates: Vec<(&str, std::path::PathBuf)> = {
+        let windir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let font_dir = std::path::Path::new(&windir).join("Fonts");
+        vec![
+            ("sys_segoe", font_dir.join("segoeui.ttf")),
+            ("sys_arial", font_dir.join("arial.ttf")),
+            ("sys_cjk", font_dir.join("msyh.ttc")),
+            ("sys_kr", font_dir.join("malgun.ttf")),
+            ("sys_indic", font_dir.join("Nirmala.ttf")),
+        ]
+    };
+    #[cfg(target_os = "macos")]
+    let candidates: Vec<(&str, std::path::PathBuf)> = vec![
+        ("sys_sf", std::path::PathBuf::from("/System/Library/Fonts/SFNS.ttf")),
+        ("sys_helv", std::path::PathBuf::from("/System/Library/Fonts/Helvetica.ttc")),
+        ("sys_uni", std::path::PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf")),
+        ("sys_cjk", std::path::PathBuf::from("/System/Library/Fonts/PingFang.ttc")),
+        ("sys_kr", std::path::PathBuf::from("/System/Library/Fonts/AppleSDGothicNeo.ttc")),
+    ];
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let candidates: Vec<(&str, std::path::PathBuf)> = vec![
+        ("sys_noto", std::path::PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf")),
+        ("sys_dejavu", std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")),
+        ("sys_dejavu2", std::path::PathBuf::from("/usr/share/fonts/TTF/DejaVuSans.ttf")),
+        ("sys_ubuntu", std::path::PathBuf::from("/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf")),
+        ("sys_cjk", std::path::PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")),
+    ];
+
+    for (name, p) in candidates {
         if let Ok(bytes) = std::fs::read(&p) {
             fonts
                 .font_data

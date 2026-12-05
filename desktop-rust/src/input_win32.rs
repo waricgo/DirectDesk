@@ -26,36 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_HOTKEY,
 };
 
-use crate::protocol::ScreenInfo;
+pub use crate::media_types::MonitorDescriptor;
 
 const CF_UNICODETEXT_U32: u32 = 13;
-
-#[derive(Debug, Clone)]
-pub struct MonitorDescriptor {
-    pub id: String,
-    pub name: String,
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-    pub work_x: i32,
-    pub work_y: i32,
-    pub work_w: i32,
-    pub work_h: i32,
-    pub is_primary: bool,
-}
-
-impl MonitorDescriptor {
-    pub fn to_screen_info(&self) -> ScreenInfo {
-        ScreenInfo {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            width: self.width.max(1) as u32,
-            height: self.height.max(1) as u32,
-            is_primary: self.is_primary,
-        }
-    }
-}
 
 static CONTROL_AUTHORIZED: AtomicBool = AtomicBool::new(false);
 static SELECTED_DISPLAY_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -388,7 +361,15 @@ fn resolve_vk(code: &str) -> Option<(u16, bool)> {
     }
 }
 
-pub fn inject_key_event(code: &str, key: &str, down: bool, ctrl: bool, alt: bool, meta: bool) {
+pub fn inject_key_event(
+    code: &str,
+    key: &str,
+    down: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    meta: bool,
+) {
     if !is_control_authorized() {
         return;
     }
@@ -403,26 +384,69 @@ pub fn inject_key_event(code: &str, key: &str, down: bool, ctrl: bool, alt: bool
     let Some((vk, extended)) = resolve_vk(code) else {
         return;
     };
-    let mut flags = KEYBD_EVENT_FLAGS(0);
-    if extended {
-        flags |= KEYEVENTF_EXTENDEDKEY;
+
+    let is_mod_key = matches!(
+        code,
+        "ControlLeft"
+            | "ControlRight"
+            | "AltLeft"
+            | "AltRight"
+            | "ShiftLeft"
+            | "ShiftRight"
+            | "MetaLeft"
+            | "MetaRight"
+    );
+    let mut mod_keys: Vec<(u16, bool)> = Vec::new();
+    if !is_mod_key {
+        if ctrl {
+            mod_keys.push((0x11, false));
+        }
+        if alt {
+            mod_keys.push((0x12, false));
+        }
+        if shift {
+            mod_keys.push((0x10, false));
+        }
+        if meta {
+            mod_keys.push((0x5b, true));
+        }
     }
-    if !down {
-        flags |= KEYEVENTF_KEYUP;
-    }
-    let input = INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk),
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
+
+    let make_kbd = |k: u16, ext: bool, is_down: bool| -> INPUT {
+        let mut fl = KEYBD_EVENT_FLAGS(0);
+        if ext {
+            fl |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !is_down {
+            fl |= KEYEVENTF_KEYUP;
+        }
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(k),
+                    wScan: 0,
+                    dwFlags: fl,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
             },
-        },
+        }
     };
-    send_inputs(&[input]);
+
+    let mut inputs = Vec::with_capacity(mod_keys.len() + 1);
+    if down {
+        for &(mvk, mext) in &mod_keys {
+            inputs.push(make_kbd(mvk, mext, true));
+        }
+        inputs.push(make_kbd(vk, extended, true));
+    } else {
+        inputs.push(make_kbd(vk, extended, false));
+        for &(mvk, mext) in mod_keys.iter().rev() {
+            inputs.push(make_kbd(mvk, mext, false));
+        }
+    }
+    send_inputs(&inputs);
 }
 
 pub fn inject_text(text: &str) {

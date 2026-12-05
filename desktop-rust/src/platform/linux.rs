@@ -1,0 +1,921 @@
+#![cfg(target_os = "linux")]
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::os::fd::IntoRawFd;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use ashpd::desktop::remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop};
+use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
+use ashpd::desktop::PersistMode;
+use tokio::sync::mpsc;
+use x11rb::connection::Connection;
+use x11rb::protocol::randr;
+use x11rb::protocol::xproto::{self, ConnectionExt as XProtoExt, ImageFormat};
+use x11rb::protocol::xtest::ConnectionExt as XTestExt;
+use x11rb::rust_connection::RustConnection;
+
+pub use crate::audio_cpal::{run_host_audio_loop, spawn_client_audio_player};
+pub use crate::codec_openh264::{H264Decoder, H264Encoder};
+use crate::config::{load_or_init_config, update_wayland_restore_token};
+use crate::media_types::{CapturedBgra, MonitorDescriptor};
+use crate::protocol::PlatformKind;
+
+static CONTROL_AUTHORIZED: AtomicBool = AtomicBool::new(false);
+static SELECTED_DISPLAY_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static CLIPBOARD_HOLDER: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
+static WAYLAND_STATE: OnceLock<Mutex<Option<WaylandHandle>>> = OnceLock::new();
+
+#[derive(Clone)]
+struct WaylandHandle {
+    latest_frame: Arc<Mutex<Option<CapturedBgra>>>,
+    dimensions: Arc<Mutex<(u32, u32)>>,
+    input_tx: mpsc::UnboundedSender<WaylandCmd>,
+    shutdown: Arc<AtomicBool>,
+}
+
+enum WaylandCmd {
+    MouseMove { x_norm: f64, y_norm: f64 },
+    MouseButton { evdev_btn: i32, down: bool },
+    Wheel { axis: Axis, steps: i32 },
+    KeyCode { evdev_code: i32, down: bool },
+    KeySym { keysym: i32, down: bool },
+}
+
+pub fn current_platform() -> PlatformKind {
+    PlatformKind::Linux
+}
+
+pub fn default_device_name() -> String {
+    if let Ok(h) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = h.trim().to_string();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("USER").map(|u| format!("{u}-Linux")))
+        .unwrap_or_else(|_| "Linux-PC".to_string())
+}
+
+pub fn init_platform() {}
+
+pub fn is_wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var("XDG_SESSION_TYPE")
+            .map(|v| v.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false)
+}
+
+pub fn set_control_authorized(authorized: bool) {
+    CONTROL_AUTHORIZED.store(authorized, Ordering::SeqCst);
+}
+
+pub fn is_control_authorized() -> bool {
+    CONTROL_AUTHORIZED.load(Ordering::SeqCst)
+}
+
+pub fn set_selected_display_id(id: Option<String>) {
+    let lock = SELECTED_DISPLAY_ID.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = id;
+    }
+}
+
+pub fn get_selected_display_id() -> Option<String> {
+    let lock = SELECTED_DISPLAY_ID.get_or_init(|| Mutex::new(None));
+    lock.lock().ok().and_then(|g| g.clone())
+}
+
+pub fn check_permissions() -> (bool, bool) {
+    (true, true)
+}
+
+pub fn request_screen_permission() {}
+
+pub fn request_input_permission() {}
+
+pub fn on_host_session_ended() {
+    if let Some(lock) = WAYLAND_STATE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            if let Some(wh) = guard.take() {
+                wh.shutdown.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+fn x11_enumerate_monitors() -> Vec<MonitorDescriptor> {
+    let mut list = Vec::new();
+    if let Ok((conn, screen_num)) = x11rb::connect(None) {
+        let screen = &conn.setup().roots[screen_num];
+        let root = screen.root;
+        if let Ok(cookie) = randr::get_monitors(&conn, root, true) {
+            if let Ok(reply) = cookie.reply() {
+                for (idx, m) in reply.monitors.iter().enumerate() {
+                    let w = m.width.max(1) as i32;
+                    let h = m.height.max(1) as i32;
+                    let id = conn
+                        .get_atom_name(m.name)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .map(|r| String::from_utf8_lossy(&r.name).into_owned())
+                        .unwrap_or_else(|| format!("x11-{}", idx + 1));
+                    list.push(MonitorDescriptor {
+                        id,
+                        name: format!("Monitor {} ({w}x{h})", idx + 1),
+                        x: m.x as i32,
+                        y: m.y as i32,
+                        width: w,
+                        height: h,
+                        work_x: m.x as i32,
+                        work_y: m.y as i32,
+                        work_w: w,
+                        work_h: h,
+                        is_primary: m.primary,
+                    });
+                }
+            }
+        }
+        if list.is_empty() {
+            let w = screen.width_in_pixels.max(1) as i32;
+            let h = screen.height_in_pixels.max(1) as i32;
+            list.push(MonitorDescriptor {
+                id: "x11-primary".to_string(),
+                name: format!("Display 1 ({w}x{h})"),
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+                work_x: 0,
+                work_y: 0,
+                work_w: w,
+                work_h: h,
+                is_primary: true,
+            });
+        }
+    }
+    list
+}
+
+pub fn enumerate_monitors() -> Vec<MonitorDescriptor> {
+    if is_wayland_session() {
+        if let Some(lock) = WAYLAND_STATE.get() {
+            if let Ok(guard) = lock.lock() {
+                if let Some(wh) = guard.as_ref() {
+                    if let Ok((w, h)) = wh.dimensions.lock().map(|d| *d) {
+                        if w > 0 && h > 0 {
+                            return vec![MonitorDescriptor {
+                                id: "wayland-portal".to_string(),
+                                name: format!("Wayland Screen ({w}x{h})"),
+                                x: 0,
+                                y: 0,
+                                width: w as i32,
+                                height: h as i32,
+                                work_x: 0,
+                                work_y: 0,
+                                work_w: w as i32,
+                                work_h: h as i32,
+                                is_primary: true,
+                            }];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut list = x11_enumerate_monitors();
+    if list.is_empty() {
+        list.push(MonitorDescriptor {
+            id: "default".to_string(),
+            name: "Screen (1920x1080)".to_string(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            work_x: 0,
+            work_y: 0,
+            work_w: 1920,
+            work_h: 1080,
+            is_primary: true,
+        });
+    }
+    list
+}
+
+pub fn get_selected_monitor() -> MonitorDescriptor {
+    let monitors = enumerate_monitors();
+    if let Some(sel) = get_selected_display_id() {
+        if let Some(m) = monitors.iter().find(|m| m.id == sel) {
+            return m.clone();
+        }
+    }
+    monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .cloned()
+        .unwrap_or_else(|| monitors[0].clone())
+}
+
+pub fn compute_span_bounds() -> Option<(i32, i32, i32, i32)> {
+    let displays = enumerate_monitors();
+    if displays.len() < 2 {
+        return None;
+    }
+    let min_x = displays.iter().map(|d| d.work_x).min()?;
+    let max_x = displays.iter().map(|d| d.work_x + d.work_w).max()?;
+    let overlap_top = displays.iter().map(|d| d.work_y).max()?;
+    let overlap_bottom = displays.iter().map(|d| d.work_y + d.work_h).min()?;
+
+    if overlap_bottom - overlap_top >= 480 {
+        Some((min_x, overlap_top, max_x - min_x, overlap_bottom - overlap_top))
+    } else {
+        let min_y = displays.iter().map(|d| d.work_y).min()?;
+        let max_y = displays.iter().map(|d| d.work_y + d.work_h).max()?;
+        Some((min_x, min_y, max_x - min_x, max_y - min_y))
+    }
+}
+
+fn ensure_wayland_session_started() -> Result<WaylandHandle, String> {
+    let lock = WAYLAND_STATE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock.lock().map_err(|_| "wayland lock poisoned".to_string())?;
+        if let Some(h) = guard.as_ref() {
+            if !h.shutdown.load(Ordering::SeqCst) {
+                return Ok(h.clone());
+            }
+        }
+    }
+
+    let latest_frame: Arc<Mutex<Option<CapturedBgra>>> = Arc::new(Mutex::new(None));
+    let dimensions = Arc::new(Mutex::new((1920u32, 1080u32)));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<WaylandCmd>();
+
+    let handle = WaylandHandle {
+        latest_frame: latest_frame.clone(),
+        dimensions: dimensions.clone(),
+        input_tx,
+        shutdown: shutdown.clone(),
+    };
+
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(handle.clone());
+    }
+
+    let h_rt = tokio::runtime::Handle::current();
+    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+    h_rt.spawn(async move {
+        let setup_res: Result<(), String> = (|| {
+            Ok(())
+        })();
+        let _ = setup_res;
+
+        let portal_res: Result<(), String> = async {
+            let saved_token = load_or_init_config().wayland_restore_token;
+            let rd = RemoteDesktop::new()
+                .await
+                .map_err(|e| format!("RemoteDesktop portal unavailable: {e}"))?;
+            let sc = Screencast::new()
+                .await
+                .map_err(|e| format!("Screencast portal unavailable: {e}"))?;
+
+            let session = rd
+                .create_session(Default::default())
+                .await
+                .map_err(|e| format!("create_session: {e}"))?;
+
+            let mut dev_opts = ashpd::desktop::remote_desktop::SelectDevicesOptions::default()
+                .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
+                .set_persist_mode(PersistMode::ExplicitlyRevoked);
+            if let Some(tok) = saved_token.as_deref() {
+                dev_opts = dev_opts.set_restore_token(tok);
+            }
+            rd.select_devices(&session, dev_opts)
+                .await
+                .map_err(|e| format!("select_devices: {e}"))?
+                .response()
+                .map_err(|e| format!("select_devices resp: {e}"))?;
+
+            let mut sc_opts = ashpd::desktop::screencast::SelectSourcesOptions::default()
+                .set_sources(SourceType::Monitor | SourceType::Virtual)
+                .set_cursor_mode(CursorMode::Embedded)
+                .set_multiple(false)
+                .set_persist_mode(PersistMode::ExplicitlyRevoked);
+            if let Some(tok) = saved_token.as_deref() {
+                sc_opts = sc_opts.set_restore_token(tok);
+            }
+            sc.select_sources(&session, sc_opts)
+                .await
+                .map_err(|e| format!("select_sources: {e}"))?
+                .response()
+                .map_err(|e| format!("select_sources resp: {e}"))?;
+
+            let selected = rd
+                .start(&session, None, Default::default())
+                .await
+                .map_err(|e| format!("remote_desktop start: {e}"))?
+                .response()
+                .map_err(|e| format!("remote_desktop start resp: {e}"))?;
+
+            if let Some(new_tok) = selected.restore_token() {
+                let _ = update_wayland_restore_token(new_tok);
+            }
+
+            let stream = selected
+                .streams()
+                .first()
+                .ok_or_else(|| "No PipeWire stream returned by Wayland portal".to_string())?;
+            let node_id = stream.pipe_wire_node_id();
+            let (sw, sh) = stream
+                .size()
+                .map(|(w, h)| (w.max(320) as u32, h.max(240) as u32))
+                .unwrap_or((1920, 1080));
+            if let Ok(mut d) = dimensions.lock() {
+                *d = (sw, sh);
+            }
+
+            let pw_fd = sc
+                .open_pipe_wire_remote(&session, Default::default())
+                .await
+                .map_err(|e| format!("open_pipe_wire_remote: {e}"))?;
+            let raw_fd = pw_fd.into_raw_fd();
+
+            // Spawn GStreamer pipewiresrc -> BGRA stdout pipe
+            let mut gst_cmd = Command::new("gst-launch-1.0");
+            gst_cmd
+                .args([
+                    "-q",
+                    "pipewiresrc",
+                    &format!("fd={raw_fd}"),
+                    &format!("path={node_id}"),
+                    "do-timestamp=true",
+                    "!",
+                    "videoconvert",
+                    "!",
+                    &format!("video/x-raw,format=BGRA,width={sw},height={sh}"),
+                    "!",
+                    "fdsink",
+                    "fd=1",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            unsafe {
+                gst_cmd.pre_exec(move || {
+                    let flags = libc::fcntl(raw_fd, libc::F_GETFD);
+                    if flags >= 0 {
+                        libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                    }
+                    Ok(())
+                });
+            }
+
+            let mut child: Child = gst_cmd
+                .spawn()
+                .map_err(|e| format!("spawn gst-launch-1.0 failed: {e}"))?;
+            unsafe { libc::close(raw_fd) };
+
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "gst-launch stdout missing".to_string())?;
+            let lf_reader = latest_frame.clone();
+            let stop_reader = shutdown.clone();
+            std::thread::spawn(move || {
+                let frame_bytes = (sw as usize) * (sh as usize) * 4;
+                let mut frame_buf = vec![0u8; frame_bytes];
+                while !stop_reader.load(Ordering::SeqCst) {
+                    if stdout.read_exact(&mut frame_buf).is_err() {
+                        break;
+                    }
+                    if let Ok(mut g) = lf_reader.lock() {
+                        *g = Some(CapturedBgra {
+                            width: sw,
+                            height: sh,
+                            stride: (sw as usize) * 4,
+                            data: frame_buf.clone(),
+                        });
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+
+            let _ = init_tx.send(Ok(()));
+
+            while !shutdown.load(Ordering::SeqCst) {
+                match tokio::time::timeout(Duration::from_millis(200), input_rx.recv()).await {
+                    Ok(Some(cmd)) => match cmd {
+                        WaylandCmd::MouseMove { x_norm, y_norm } => {
+                            let px = x_norm.clamp(0.0, 1.0) * (sw as f64);
+                            let py = y_norm.clamp(0.0, 1.0) * (sh as f64);
+                            let _ = rd
+                                .notify_pointer_motion_absolute(&session, node_id, px, py, Default::default())
+                                .await;
+                        }
+                        WaylandCmd::MouseButton { evdev_btn, down } => {
+                            let state = if down { KeyState::Pressed } else { KeyState::Released };
+                            let _ = rd
+                                .notify_pointer_button(&session, evdev_btn, state, Default::default())
+                                .await;
+                        }
+                        WaylandCmd::Wheel { axis, steps } => {
+                            let _ = rd
+                                .notify_pointer_axis_discrete(&session, axis, steps, Default::default())
+                                .await;
+                        }
+                        WaylandCmd::KeyCode { evdev_code, down } => {
+                            let state = if down { KeyState::Pressed } else { KeyState::Released };
+                            let _ = rd
+                                .notify_keyboard_keycode(&session, evdev_code, state, Default::default())
+                                .await;
+                        }
+                        WaylandCmd::KeySym { keysym, down } => {
+                            let state = if down { KeyState::Pressed } else { KeyState::Released };
+                            let _ = rd
+                                .notify_keyboard_keysym(&session, keysym, state, Default::default())
+                                .await;
+                        }
+                    },
+                    Ok(None) => break,
+                    Err(_) => {}
+                }
+            }
+
+            let _ = session.close().await;
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = portal_res {
+            shutdown.store(true, Ordering::SeqCst);
+            let _ = init_tx.send(Err(err));
+        }
+    });
+
+    match init_rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(Ok(())) => Ok(handle),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("Wayland portal authorization timed out".to_string()),
+    }
+}
+
+pub struct ScreenCapturer {
+    monitor: MonitorDescriptor,
+    wayland: Option<WaylandHandle>,
+    x11: Option<(RustConnection, xproto::Window)>,
+}
+
+impl ScreenCapturer {
+    pub fn new(monitor: MonitorDescriptor) -> Self {
+        let wayland = if is_wayland_session() {
+            ensure_wayland_session_started().ok()
+        } else {
+            None
+        };
+        let x11 = if wayland.is_none() {
+            x11rb::connect(None).ok().map(|(c, sn)| {
+                let root = c.setup().roots[sn].root;
+                (c, root)
+            })
+        } else {
+            None
+        };
+        Self {
+            monitor,
+            wayland,
+            x11,
+        }
+    }
+
+    pub fn switch_monitor(&mut self, monitor: MonitorDescriptor) {
+        self.monitor = monitor;
+    }
+
+    pub fn capture_bgra(&mut self, _timeout_ms: u32) -> Result<CapturedBgra, String> {
+        if let Some(wh) = &self.wayland {
+            if !wh.shutdown.load(Ordering::SeqCst) {
+                if let Ok(mut g) = wh.latest_frame.lock() {
+                    if let Some(frame) = g.take() {
+                        return Ok(frame);
+                    }
+                }
+                return Err("Waiting for first Wayland PipeWire frame".to_string());
+            }
+        }
+
+        if let Some((conn, root)) = &self.x11 {
+            let w = self.monitor.width.clamp(1, i16::MAX as i32) as u16;
+            let h = self.monitor.height.clamp(1, i16::MAX as i32) as u16;
+            let reply = conn
+                .get_image(
+                    ImageFormat::Z_PIXMAP,
+                    *root,
+                    self.monitor.x as i16,
+                    self.monitor.y as i16,
+                    w,
+                    h,
+                    !0,
+                )
+                .map_err(|e| format!("X11 GetImage send failed: {e}"))?
+                .reply()
+                .map_err(|e| format!("X11 GetImage reply failed: {e}"))?;
+
+            return Ok(CapturedBgra {
+                width: w as u32,
+                height: h as u32,
+                stride: (w as usize) * 4,
+                data: reply.data,
+            });
+        }
+
+        Err("No Linux display capture backend available".to_string())
+    }
+}
+
+fn active_wayland_handle() -> Option<WaylandHandle> {
+    if !is_wayland_session() {
+        return None;
+    }
+    let lock = WAYLAND_STATE.get()?;
+    let guard = lock.lock().ok()?;
+    let wh = guard.as_ref()?;
+    if wh.shutdown.load(Ordering::SeqCst) {
+        None
+    } else {
+        Some(wh.clone())
+    }
+}
+
+fn x11_conn() -> &'static Mutex<Option<(RustConnection, xproto::Window, HashMap<u32, u8>)>> {
+    static CONN: OnceLock<Mutex<Option<(RustConnection, xproto::Window, HashMap<u32, u8>)>>> =
+        OnceLock::new();
+    CONN.get_or_init(|| {
+        let init = x11rb::connect(None).ok().map(|(conn, sn)| {
+            let root = conn.setup().roots[sn].root;
+            let min_kc = conn.setup().min_keycode;
+            let max_kc = conn.setup().max_keycode;
+            let mut keysym_map = HashMap::new();
+            if let Ok(cookie) =
+                conn.get_keyboard_mapping(min_kc, max_kc.wrapping_sub(min_kc).saturating_add(1))
+            {
+                if let Ok(reply) = cookie.reply() {
+                    let per = reply.keysyms_per_keycode as usize;
+                    if per > 0 {
+                        for (idx, chunk) in reply.keysyms.chunks(per).enumerate() {
+                            let kc = min_kc.saturating_add(idx as u8);
+                            for &sym in chunk.iter().take(2) {
+                                if sym != 0 {
+                                    keysym_map.entry(sym).or_insert(kc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (conn, root, keysym_map)
+        });
+        Mutex::new(init)
+    })
+}
+
+pub fn inject_mouse_move(x_norm: f64, y_norm: f64) {
+    if !is_control_authorized() {
+        return;
+    }
+    if let Some(wh) = active_wayland_handle() {
+        let _ = wh.input_tx.send(WaylandCmd::MouseMove { x_norm, y_norm });
+        return;
+    }
+    let mon = get_selected_monitor();
+    let ax = (mon.x as f64 + x_norm.clamp(0.0, 1.0) * (mon.width - 1).max(1) as f64).round() as i16;
+    let ay = (mon.y as f64 + y_norm.clamp(0.0, 1.0) * (mon.height - 1).max(1) as f64).round() as i16;
+    if let Ok(guard) = x11_conn().lock() {
+        if let Some((conn, root, _)) = guard.as_ref() {
+            let _ = conn.xtest_fake_input(6, 0, x11rb::CURRENT_TIME, *root, ax, ay, 0);
+            let _ = conn.flush();
+        }
+    }
+}
+
+pub fn inject_mouse_button(button: &str, down: bool, x_norm: f64, y_norm: f64) {
+    if !is_control_authorized() {
+        return;
+    }
+    if let Some(wh) = active_wayland_handle() {
+        let _ = wh.input_tx.send(WaylandCmd::MouseMove { x_norm, y_norm });
+        let evdev_btn = match button {
+            "right" => 0x111,
+            "middle" => 0x112,
+            _ => 0x110,
+        };
+        let _ = wh.input_tx.send(WaylandCmd::MouseButton { evdev_btn, down });
+        return;
+    }
+    inject_mouse_move(x_norm, y_norm);
+    let xbtn = match button {
+        "middle" => 2u8,
+        "right" => 3u8,
+        _ => 1u8,
+    };
+    let ev_type = if down { 4u8 } else { 5u8 };
+    if let Ok(guard) = x11_conn().lock() {
+        if let Some((conn, root, _)) = guard.as_ref() {
+            let _ = conn.xtest_fake_input(ev_type, xbtn, x11rb::CURRENT_TIME, *root, 0, 0, 0);
+            let _ = conn.flush();
+        }
+    }
+}
+
+pub fn inject_mouse_wheel(delta_x: f64, delta_y: f64) {
+    if !is_control_authorized() {
+        return;
+    }
+    if let Some(wh) = active_wayland_handle() {
+        if delta_y.abs() > 0.01 {
+            let steps = if delta_y > 0.0 { 1 } else { -1 };
+            let _ = wh.input_tx.send(WaylandCmd::Wheel {
+                axis: Axis::Vertical,
+                steps,
+            });
+        }
+        if delta_x.abs() > 0.01 {
+            let steps = if delta_x > 0.0 { 1 } else { -1 };
+            let _ = wh.input_tx.send(WaylandCmd::Wheel {
+                axis: Axis::Horizontal,
+                steps,
+            });
+        }
+        return;
+    }
+    if let Ok(guard) = x11_conn().lock() {
+        if let Some((conn, root, _)) = guard.as_ref() {
+            if delta_y.abs() > 0.01 {
+                let btn = if delta_y < 0.0 { 4u8 } else { 5u8 };
+                let _ = conn.xtest_fake_input(4, btn, x11rb::CURRENT_TIME, *root, 0, 0, 0);
+                let _ = conn.xtest_fake_input(5, btn, x11rb::CURRENT_TIME, *root, 0, 0, 0);
+            }
+            if delta_x.abs() > 0.01 {
+                let btn = if delta_x < 0.0 { 6u8 } else { 7u8 };
+                let _ = conn.xtest_fake_input(4, btn, x11rb::CURRENT_TIME, *root, 0, 0, 0);
+                let _ = conn.xtest_fake_input(5, btn, x11rb::CURRENT_TIME, *root, 0, 0, 0);
+            }
+            let _ = conn.flush();
+        }
+    }
+}
+
+/// Maps DOM KeyboardEvent `code` to standard Linux evdev keycode (X11 keycode = evdev + 8).
+fn dom_code_to_evdev(code: &str) -> Option<i32> {
+    Some(match code {
+        "Escape" => 1,
+        "Digit1" => 2,
+        "Digit2" => 3,
+        "Digit3" => 4,
+        "Digit4" => 5,
+        "Digit5" => 6,
+        "Digit6" => 7,
+        "Digit7" => 8,
+        "Digit8" => 9,
+        "Digit9" => 10,
+        "Digit0" => 11,
+        "Minus" => 12,
+        "Equal" => 13,
+        "Backspace" => 14,
+        "Tab" => 15,
+        "KeyQ" => 16,
+        "KeyW" => 17,
+        "KeyE" => 18,
+        "KeyR" => 19,
+        "KeyT" => 20,
+        "KeyY" => 21,
+        "KeyU" => 22,
+        "KeyI" => 23,
+        "KeyO" => 24,
+        "KeyP" => 25,
+        "BracketLeft" => 26,
+        "BracketRight" => 27,
+        "Enter" => 28,
+        "ControlLeft" => 29,
+        "KeyA" => 30,
+        "KeyS" => 31,
+        "KeyD" => 32,
+        "KeyF" => 33,
+        "KeyG" => 34,
+        "KeyH" => 35,
+        "KeyJ" => 36,
+        "KeyK" => 37,
+        "KeyL" => 38,
+        "Semicolon" => 39,
+        "Quote" => 40,
+        "Backquote" => 41,
+        "ShiftLeft" => 42,
+        "Backslash" => 43,
+        "KeyZ" => 44,
+        "KeyX" => 45,
+        "KeyC" => 46,
+        "KeyV" => 47,
+        "KeyB" => 48,
+        "KeyN" => 49,
+        "KeyM" => 50,
+        "Comma" => 51,
+        "Period" => 52,
+        "Slash" => 53,
+        "ShiftRight" => 54,
+        "AltLeft" => 56,
+        "Space" => 57,
+        "CapsLock" => 58,
+        "F1" => 59,
+        "F2" => 60,
+        "F3" => 61,
+        "F4" => 62,
+        "F5" => 63,
+        "F6" => 64,
+        "F7" => 65,
+        "F8" => 66,
+        "F9" => 67,
+        "F10" => 68,
+        "F11" => 87,
+        "F12" => 88,
+        "NumpadEnter" => 96,
+        "ControlRight" => 97,
+        "AltRight" => 100,
+        "Home" => 102,
+        "ArrowUp" => 103,
+        "PageUp" => 104,
+        "ArrowLeft" => 105,
+        "ArrowRight" => 106,
+        "End" => 107,
+        "ArrowDown" => 108,
+        "PageDown" => 109,
+        "Insert" => 110,
+        "Delete" => 111,
+        "MetaLeft" => 125,
+        "MetaRight" => 126,
+        _ => return None,
+    })
+}
+
+pub fn inject_key_event(
+    code: &str,
+    key: &str,
+    down: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    meta: bool,
+) {
+    if !is_control_authorized() {
+        return;
+    }
+    let has_shortcut_mod = ctrl || alt || meta;
+    if !has_shortcut_mod && key.chars().count() == 1 {
+        if down {
+            inject_text(key);
+        }
+        return;
+    }
+    let Some(evdev_code) = dom_code_to_evdev(code) else {
+        return;
+    };
+    let is_mod_key = matches!(
+        code,
+        "ControlLeft"
+            | "ControlRight"
+            | "AltLeft"
+            | "AltRight"
+            | "ShiftLeft"
+            | "ShiftRight"
+            | "MetaLeft"
+            | "MetaRight"
+    );
+    let mut mod_evdev: Vec<i32> = Vec::new();
+    if !is_mod_key {
+        if ctrl {
+            mod_evdev.push(29);
+        }
+        if alt {
+            mod_evdev.push(56);
+        }
+        if shift {
+            mod_evdev.push(42);
+        }
+        if meta {
+            mod_evdev.push(125);
+        }
+    }
+
+    let mut seq: Vec<(i32, bool)> = Vec::with_capacity(mod_evdev.len() + 1);
+    if down {
+        for &mc in &mod_evdev {
+            seq.push((mc, true));
+        }
+        seq.push((evdev_code, true));
+    } else {
+        seq.push((evdev_code, false));
+        for &mc in mod_evdev.iter().rev() {
+            seq.push((mc, false));
+        }
+    }
+
+    if let Some(wh) = active_wayland_handle() {
+        for (kc, kd) in seq {
+            let _ = wh.input_tx.send(WaylandCmd::KeyCode {
+                evdev_code: kc,
+                down: kd,
+            });
+        }
+        return;
+    }
+    if let Ok(guard) = x11_conn().lock() {
+        if let Some((conn, root, _)) = guard.as_ref() {
+            for (kc, kd) in seq {
+                let x11_kc = (kc + 8) as u8;
+                let ev_type = if kd { 2u8 } else { 3u8 };
+                let _ =
+                    conn.xtest_fake_input(ev_type, x11_kc, x11rb::CURRENT_TIME, *root, 0, 0, 0);
+            }
+            let _ = conn.flush();
+        }
+    }
+}
+
+pub fn inject_text(text: &str) {
+    if !is_control_authorized() || text.is_empty() {
+        return;
+    }
+    if let Some(wh) = active_wayland_handle() {
+        for ch in text.chars() {
+            let sym = if ch.is_ascii() && (ch as u32) >= 0x20 {
+                ch as i32
+            } else {
+                0x0100_0000 | (ch as i32)
+            };
+            let _ = wh.input_tx.send(WaylandCmd::KeySym { keysym: sym, down: true });
+            let _ = wh.input_tx.send(WaylandCmd::KeySym {
+                keysym: sym,
+                down: false,
+            });
+        }
+        return;
+    }
+    if let Ok(guard) = x11_conn().lock() {
+        if let Some((conn, root, keysyms)) = guard.as_ref() {
+            for ch in text.chars() {
+                let sym = if (ch as u32) < 0x80 {
+                    ch as u32
+                } else {
+                    0x0100_0000 | (ch as u32)
+                };
+                if let Some(&kc) = keysyms.get(&sym) {
+                    let _ = conn.xtest_fake_input(2, kc, x11rb::CURRENT_TIME, *root, 0, 0, 0);
+                    let _ = conn.xtest_fake_input(3, kc, x11rb::CURRENT_TIME, *root, 0, 0, 0);
+                }
+            }
+            let _ = conn.flush();
+        }
+    }
+}
+
+pub fn read_clipboard_text() -> Option<String> {
+    let lock = CLIPBOARD_HOLDER.get_or_init(|| Mutex::new(arboard::Clipboard::new().ok()));
+    let mut guard = lock.lock().ok()?;
+    if guard.is_none() {
+        *guard = arboard::Clipboard::new().ok();
+    }
+    guard.as_mut()?.get_text().ok()
+}
+
+pub fn write_clipboard_text(text: &str) {
+    let lock = CLIPBOARD_HOLDER.get_or_init(|| Mutex::new(arboard::Clipboard::new().ok()));
+    if let Ok(mut guard) = lock.lock() {
+        if guard.is_none() {
+            *guard = arboard::Clipboard::new().ok();
+        }
+        if let Some(cb) = guard.as_mut() {
+            let _ = cb.set_text(text.to_string());
+        }
+    }
+}
+
+pub fn spawn_emergency_hotkey_listener(_flag: Arc<AtomicBool>) {
+    // On Linux X11/Wayland, in-window Ctrl+Alt+Shift+Esc and the green Host Stop button end the session cleanly.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_evdev_keymap_mappings() {
+        assert_eq!(dom_code_to_evdev("Escape"), Some(1));
+        assert_eq!(dom_code_to_evdev("Enter"), Some(28));
+        assert_eq!(dom_code_to_evdev("KeyA"), Some(30));
+        assert_eq!(dom_code_to_evdev("Space"), Some(57));
+    }
+}

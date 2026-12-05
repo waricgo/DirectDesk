@@ -56,14 +56,17 @@ pub struct AppConfig {
     pub stream_preset: StreamResolutionPreset,
     pub viewport_mode: ViewportMode,
     pub smart_style: SmartFollowStyle,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap_cmd_ctrl: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wayland_restore_token: Option<String>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".to_string());
         Self {
             device_id: generate_device_id(),
-            device_name: host,
+            device_name: crate::platform::default_device_name(),
             language: None,
             identity: generate_identity_keypair().ok(),
             password_record: None,
@@ -75,14 +78,41 @@ impl Default for AppConfig {
             stream_preset: StreamResolutionPreset::Auto,
             viewport_mode: ViewportMode::Fit,
             smart_style: SmartFollowStyle::EdgePan,
+            swap_cmd_ctrl: None,
+            wayland_restore_token: None,
         }
     }
 }
 
 fn appdata_root() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    #[cfg(target_os = "windows")]
+    {
+        return std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support");
+        }
+        return PathBuf::from(".");
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            let p = PathBuf::from(xdg);
+            if !p.as_os_str().is_empty() {
+                return p;
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".config");
+        }
+        PathBuf::from(".")
+    }
 }
 
 pub fn config_path() -> PathBuf {
@@ -140,4 +170,11 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("serialize config failed: {e}"))?;
     fs::write(&path, json).map_err(|e| format!("write config failed: {e}"))
+}
+
+#[allow(dead_code)]
+pub fn update_wayland_restore_token(token: &str) -> Result<(), String> {
+    let mut cfg = load_or_init_config();
+    cfg.wayland_restore_token = Some(token.to_string());
+    save_config(&cfg)
 }
