@@ -103,7 +103,7 @@ pub fn spawn_client_audio_player(
 
         let stream = match sample_format {
             SampleFormat::F32 => device.build_output_stream(
-                &cfg,
+                cfg,
                 move |data: &mut [f32], _| {
                     let is_muted = muted_cb.load(Ordering::Relaxed);
                     if let Ok(mut q) = ring_cb.lock() {
@@ -119,7 +119,7 @@ pub fn spawn_client_audio_player(
                 None,
             ),
             SampleFormat::I16 => device.build_output_stream(
-                &cfg,
+                cfg,
                 move |data: &mut [i16], _| {
                     let is_muted = muted_cb.load(Ordering::Relaxed);
                     if let Ok(mut q) = ring_cb.lock() {
@@ -263,7 +263,7 @@ pub fn run_host_audio_loop(
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(16);
     let stream = match sample_format {
         SampleFormat::F32 => loopback.build_input_stream(
-            &cfg,
+            cfg,
             move |data: &[f32], _| {
                 let mut out = Vec::with_capacity((data.len() / in_ch) * 2);
                 for frame in data.chunks(in_ch) {
@@ -278,7 +278,7 @@ pub fn run_host_audio_loop(
             None,
         ),
         SampleFormat::I16 => loopback.build_input_stream(
-            &cfg,
+            cfg,
             move |data: &[i16], _| {
                 let mut out = Vec::with_capacity((data.len() / in_ch) * 2);
                 for frame in data.chunks(in_ch) {

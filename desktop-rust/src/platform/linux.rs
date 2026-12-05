@@ -303,8 +303,8 @@ fn ensure_wayland_session_started() -> Result<WaylandHandle, String> {
                 .map_err(|e| format!("select_devices resp: {e}"))?;
 
             let mut sc_opts = ashpd::desktop::screencast::SelectSourcesOptions::default()
-                .set_sources(SourceType::Monitor | SourceType::Virtual)
-                .set_cursor_mode(CursorMode::Embedded)
+                .set_sources(SourceType::MONITOR | SourceType::VIRTUAL)
+                .set_cursor_mode(CursorMode::EMBEDDED)
                 .set_multiple(false)
                 .set_persist_mode(PersistMode::ExplicitlyRevoked);
             if let Some(tok) = saved_token.as_deref() {

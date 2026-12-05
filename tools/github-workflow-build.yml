@@ -13,6 +13,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-rust
       - name: Setup MinGW64 & build static libopus.a
         shell: bash
         run: |
@@ -52,7 +55,7 @@ jobs:
           path: DirectDesk-Windows-Portable.exe
 
   build-macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Install NASM for OpenH264 assembly
@@ -61,6 +64,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-rust
       - name: Build static Universal libopus.a
         run: bash tools/build-opus.sh
       - name: Run unit tests natively on Apple Silicon
@@ -89,6 +95,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-rust
       - name: Build static libopus.a
         run: bash tools/build-opus.sh
       - name: Run unit tests on Ubuntu 22.04

@@ -24,7 +24,7 @@ if [ "${OS_NAME}" = "Darwin" ]; then
 
   (
     cd /tmp/opus-build-arm64
-    CFLAGS="-O3 -arch arm64 -mmacosx-version-min=11.0" "${SRC_ROOT}/configure" \
+    CC="clang -arch arm64 -mmacosx-version-min=11.0" CFLAGS="-O3" "${SRC_ROOT}/configure" \
       --host=aarch64-apple-darwin \
       --disable-shared \
       --enable-static \
@@ -37,7 +37,7 @@ if [ "${OS_NAME}" = "Darwin" ]; then
 
   (
     cd /tmp/opus-build-x86_64
-    CFLAGS="-O3 -arch x86_64 -mmacosx-version-min=11.0" "${SRC_ROOT}/configure" \
+    CC="clang -arch x86_64 -mmacosx-version-min=11.0" CFLAGS="-O3" "${SRC_ROOT}/configure" \
       --host=x86_64-apple-darwin \
       --disable-shared \
       --enable-static \
