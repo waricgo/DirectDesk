@@ -89,4 +89,69 @@ mod tests {
             "На 2 монитора"
         );
     }
+
+    #[test]
+    fn all_referenced_translation_keys_exist_in_locales() {
+        fn extract_keys_after(src: &str, prefix: &str, out: &mut Vec<String>) {
+            let mut rest = src;
+            while let Some(pos) = rest.find(prefix) {
+                rest = &rest[pos + prefix.len()..];
+                let trimmed = rest.trim_start();
+                if let Some(after_q) = trimmed.strip_prefix('"') {
+                    if let Some(end_q) = after_q.find('"') {
+                        out.push(after_q[..end_q].to_string());
+                    }
+                }
+            }
+        }
+
+        let b = bundle();
+        let ru = b.strings.get("ru").expect("ru dict");
+        let en = b.strings.get("en").expect("en dict");
+
+        let app_src = include_str!("app.rs");
+        let rtc_src = include_str!("webrtc_session.rs");
+        let mut keys = Vec::new();
+        for src in [app_src, rtc_src] {
+            for pat in [".t(", ".tv(", "tr(&", "tr_vars(&"] {
+                if pat.ends_with('&') {
+                    // Handle tr(&self.lang, "key") / tr(&cfg.lang, "key") / tr_vars(&..., "key", ...)
+                    let mut rest = src;
+                    while let Some(pos) = rest.find(pat) {
+                        rest = &rest[pos + pat.len()..];
+                        if let Some(comma) = rest.find(',') {
+                            let after_comma = rest[comma + 1..].trim_start();
+                            if let Some(after_q) = after_comma.strip_prefix('"') {
+                                if let Some(end_q) = after_q.find('"') {
+                                    keys.push(after_q[..end_q].to_string());
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    extract_keys_after(src, pat, &mut keys);
+                }
+            }
+        }
+        // Check explicit viewport array keys and preset keys
+        for extra in [
+            "viewFit",
+            "viewFitHeight",
+            "viewActual",
+            "viewSmart",
+            "resPresetAuto",
+            "resPresetOriginal",
+            "permGranted",
+            "permMissing",
+        ] {
+            keys.push(extra.to_string());
+        }
+        keys.sort();
+        keys.dedup();
+        assert!(!keys.is_empty());
+        for k in &keys {
+            assert!(ru.contains_key(k), "Missing 'ru' locale key: {k}");
+            assert!(en.contains_key(k), "Missing 'en' locale key: {k}");
+        }
+    }
 }

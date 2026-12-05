@@ -106,7 +106,7 @@ struct SignalingInner {
     signing_key: SigningKey,
     eph_ecdh: EphemeralEcdh,
     relays_total: usize,
-    outbound_senders: Mutex<HashMap<usize, mpsc::UnboundedSender<String>>>,
+    outbound_senders: Mutex<HashMap<usize, mpsc::UnboundedSender<Message>>>,
     seen_events: Mutex<HashSet<String>>,
     peer_eph_keys: Mutex<HashMap<String, String>>,
     closed: Mutex<bool>,
@@ -131,7 +131,7 @@ impl SignalingInner {
             return;
         };
         self.seen_events.lock().await.insert(ev.id.clone());
-        let frame = json!(["EVENT", ev]).to_string();
+        let frame = Message::Text(json!(["EVENT", ev]).to_string());
         let senders = self.outbound_senders.lock().await;
         for tx in senders.values() {
             let _ = tx.send(frame.clone());
@@ -303,7 +303,15 @@ impl NostrSignalingClient {
         if role == SignalingRole::Client {
             let inner_c = inner.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(700)).await;
+                // Wait briefly until at least one relay WebSocket is ready before first sig_hello
+                for _ in 0..32 {
+                    if *inner_c.closed.lock().await
+                        || !inner_c.outbound_senders.lock().await.is_empty()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
                 loop {
                     if *inner_c.closed.lock().await {
                         break;
@@ -311,8 +319,10 @@ impl NostrSignalingClient {
                     if !inner_c.peer_eph_keys.lock().await.is_empty() {
                         break;
                     }
-                    inner_c.send_hello().await;
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if !inner_c.outbound_senders.lock().await.is_empty() {
+                        inner_c.send_hello().await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
                 }
             });
         }
@@ -321,66 +331,110 @@ impl NostrSignalingClient {
     }
 
     async fn run_relay_loop(inner: Arc<SignalingInner>, idx: usize, url: String) {
-        let Ok(Ok((ws_stream, _))) =
-            tokio::time::timeout(Duration::from_secs(6), tokio_tungstenite::connect_async(&url))
-                .await
-        else {
-            inner.report_status().await;
-            return;
-        };
-
-        if *inner.closed.lock().await {
-            return;
-        }
-
-        let (mut write, mut read) = ws_stream.split();
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-
-        let since = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            .saturating_sub(30);
-        let req = json!([
-            "REQ",
-            inner.sub_id,
-            {
-                "kinds": [NOSTR_EPHEMERAL_KIND],
-                "#t": [inner.room_tag],
-                "since": since
-            }
-        ])
-        .to_string();
-        let _ = out_tx.send(req);
-
-        inner.outbound_senders.lock().await.insert(idx, out_tx);
-        inner.report_status().await;
-
-        let write_task = tokio::spawn(async move {
-            while let Some(txt) = out_rx.recv().await {
-                if write.send(Message::Text(txt)).await.is_err() {
-                    break;
-                }
-            }
-            let _ = write.close().await;
-        });
-
-        while let Some(msg_res) = read.next().await {
+        let mut attempt = 0u32;
+        loop {
             if *inner.closed.lock().await {
                 break;
             }
-            match msg_res {
-                Ok(Message::Text(txt)) => {
-                    inner.handle_relay_text(&txt).await;
-                }
-                Ok(Message::Close(_)) | Err(_) => break,
-                _ => {}
-            }
-        }
 
-        write_task.abort();
-        inner.outbound_senders.lock().await.remove(&idx);
-        inner.report_status().await;
+            let conn_res = tokio::time::timeout(
+                Duration::from_secs(8),
+                tokio_tungstenite::connect_async(&url),
+            )
+            .await;
+
+            let Ok(Ok((ws_stream, _))) = conn_res else {
+                inner.report_status().await;
+                if *inner.closed.lock().await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                attempt = attempt.saturating_add(1);
+                continue;
+            };
+
+            if *inner.closed.lock().await {
+                break;
+            }
+
+            let (mut write, mut read) = ws_stream.split();
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+
+            // Omit "since" for ephemeral kind 25950 so PC clock skew (>30s) never drops signaling
+            let req = json!([
+                "REQ",
+                inner.sub_id,
+                {
+                    "kinds": [NOSTR_EPHEMERAL_KIND],
+                    "#t": [inner.room_tag]
+                }
+            ])
+            .to_string();
+            let _ = out_tx.send(Message::Text(req));
+
+            inner
+                .outbound_senders
+                .lock()
+                .await
+                .insert(idx, out_tx.clone());
+            inner.report_status().await;
+
+            if attempt > 0
+                && inner.role == SignalingRole::Client
+                && inner.peer_eph_keys.lock().await.is_empty()
+            {
+                inner.send_hello().await;
+            }
+
+            let write_task = tokio::spawn(async move {
+                let mut ping_iv = tokio::time::interval(Duration::from_secs(25));
+                ping_iv.tick().await;
+                loop {
+                    tokio::select! {
+                        maybe_msg = out_rx.recv() => {
+                            let Some(msg) = maybe_msg else {
+                                break;
+                            };
+                            if write.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ = ping_iv.tick() => {
+                            if write.send(Message::Ping(Vec::new())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = write.close().await;
+            });
+
+            while let Some(msg_res) = read.next().await {
+                if *inner.closed.lock().await {
+                    break;
+                }
+                match msg_res {
+                    Ok(Message::Text(txt)) => {
+                        inner.handle_relay_text(&txt).await;
+                    }
+                    Ok(Message::Ping(payload)) => {
+                        let _ = out_tx.send(Message::Pong(payload));
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
+
+            write_task.abort();
+            inner.outbound_senders.lock().await.remove(&idx);
+            inner.report_status().await;
+
+            if *inner.closed.lock().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            attempt = attempt.saturating_add(1);
+        }
     }
 
     pub async fn send_encrypted(&self, target_peer_session_id: &str, payload: &SignalingPayload) {
@@ -408,7 +462,7 @@ impl NostrSignalingClient {
 
     pub async fn close(&self) {
         *self.inner.closed.lock().await = true;
-        let close_frame = json!(["CLOSE", self.inner.sub_id]).to_string();
+        let close_frame = Message::Text(json!(["CLOSE", self.inner.sub_id]).to_string());
         let mut senders = self.inner.outbound_senders.lock().await;
         for tx in senders.values() {
             let _ = tx.send(close_frame.clone());
@@ -433,5 +487,75 @@ mod tests {
         let mut bad = ev.clone();
         bad.content = r#"{"kind":"tampered"}"#.to_string();
         assert!(!verify_nostr_event(&bad));
+    }
+
+    #[tokio::test]
+    async fn live_nostr_signaling_host_client_handshake() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let room_num: u32 = 100_000_000 + (rand::random::<u32>() % 899_999_999);
+        let room_id = room_num.to_string();
+        let relays: Vec<String> = crate::protocol::DEFAULT_RELAYS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        let (host_sig, mut host_rx) =
+            NostrSignalingClient::start(SignalingRole::Host, &room_id, relays.clone()).unwrap();
+        let (client_sig, mut client_rx) =
+            NostrSignalingClient::start(SignalingRole::Client, &room_id, relays).unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(12), async {
+            let mut host_peer: Option<String> = None;
+            let mut client_peer: Option<String> = None;
+            let mut got_offer = false;
+            let mut got_answer = false;
+
+            while !(got_offer && got_answer) {
+                tokio::select! {
+                    Some(ev) = host_rx.recv() => {
+                        match ev {
+                            SignalingEvent::PeerReady { peer_session_id } => {
+                                host_peer = Some(peer_session_id);
+                            }
+                            SignalingEvent::Payload { peer_session_id, payload } => {
+                                if let SignalingPayload::Offer { sdp } = payload {
+                                    assert_eq!(sdp, "v=0-test-offer");
+                                    got_offer = true;
+                                    host_sig.send_encrypted(&peer_session_id, &SignalingPayload::Answer {
+                                        sdp: "v=0-test-answer".to_string(),
+                                    }).await;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(ev) = client_rx.recv() => {
+                        match ev {
+                            SignalingEvent::PeerReady { peer_session_id } => {
+                                client_peer = Some(peer_session_id.clone());
+                                client_sig.send_encrypted(&peer_session_id, &SignalingPayload::Offer {
+                                    sdp: "v=0-test-offer".to_string(),
+                                }).await;
+                            }
+                            SignalingEvent::Payload { payload, .. } => {
+                                if let SignalingPayload::Answer { sdp } = payload {
+                                    assert_eq!(sdp, "v=0-test-answer");
+                                    got_answer = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert!(host_peer.is_some());
+            assert!(client_peer.is_some());
+        })
+        .await;
+
+        host_sig.close().await;
+        client_sig.close().await;
+        assert!(res.is_ok(), "Live Nostr signaling handshake timed out");
     }
 }

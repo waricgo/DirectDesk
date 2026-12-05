@@ -118,7 +118,15 @@ class ConfigStore(context: Context) {
 
     fun getRelays(): List<String> {
         val raw = prefs.getString("relays", null) ?: return DEFAULT_RELAYS
-        return raw.split("\n").map { it.trim() }.filter { it.startsWith("wss://") }.ifEmpty { DEFAULT_RELAYS }
+        val list = raw.split("\n").map { it.trim() }.filter { it.startsWith("wss://") }.toMutableList()
+        if (list.any { it.contains("nostr.oxtr.dev") }) {
+            list.removeAll { it.contains("nostr.oxtr.dev") }
+            for (r in listOf("wss://relay.damus.io", "wss://relay.snort.social")) {
+                if (!list.contains(r)) list.add(r)
+            }
+            prefs.edit().putString("relays", list.joinToString("\n")).apply()
+        }
+        return list.ifEmpty { DEFAULT_RELAYS }
     }
 
     fun getTurnConfig(): Triple<String, String, String>? {
@@ -140,11 +148,12 @@ class ConfigStore(context: Context) {
 
     companion object {
         val DEFAULT_RELAYS = listOf(
-            "wss://offchain.pub",
+            "wss://relay.damus.io",
             "wss://nos.lol",
             "wss://relay.primal.net",
+            "wss://relay.snort.social",
+            "wss://offchain.pub",
             "wss://nostr.mom",
-            "wss://nostr.oxtr.dev",
         )
     }
 }

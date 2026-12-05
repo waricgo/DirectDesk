@@ -249,6 +249,7 @@ impl DirectDeskApp {
         Some(SessionConfig {
             my_device_id: self.config.device_id.clone(),
             my_device_name: self.config.device_name.clone(),
+            lang: self.lang.clone(),
             identity,
             relays,
             turn_config: self.config.turn_config.clone(),
@@ -1727,7 +1728,7 @@ impl DirectDeskApp {
                                             |ui| {
                                                 if styled_small_button(
                                                     ui,
-                                                    &self.t("btnConnectShort"),
+                                                    &self.t("btnEnter"),
                                                     true,
                                                     false,
                                                 )
@@ -1759,7 +1760,7 @@ impl DirectDeskApp {
         // Incoming Auth Prompt Modal
         if self.auth_prompt.is_some() {
             let mut chosen: Option<AuthDecision> = None;
-            egui::Window::new(self.t("authModalTitle"))
+            egui::Window::new(self.t("incomingTitle"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1768,7 +1769,7 @@ impl DirectDeskApp {
                     if let Some(p) = &self.auth_prompt {
                         ui.label(
                             RichText::new(self.tv(
-                                "authModalDesc",
+                                "incomingBody",
                                 &[
                                     ("name", p.device_name.clone()),
                                     ("id", format_device_id(&p.device_id)),
@@ -1778,10 +1779,14 @@ impl DirectDeskApp {
                         );
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new(format!("Pairing code: {}", p.pairing_code))
-                                .size(22.0)
-                                .strong()
-                                .color(GREEN),
+                            RichText::new(format!(
+                                "{}: {}",
+                                self.t("securityCodeLabel"),
+                                p.pairing_code
+                            ))
+                            .size(22.0)
+                            .strong()
+                            .color(GREEN),
                         );
                         ui.label(
                             RichText::new(self.tv("keyLabel", &[("fp", p.fingerprint.clone())]))
@@ -1790,7 +1795,7 @@ impl DirectDeskApp {
                         );
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if styled_button(ui, &self.t("btnAllow"), true).clicked() {
+                            if styled_button(ui, &self.t("btnAllowOnce"), true).clicked() {
                                 chosen = Some(AuthDecision::Allow);
                             }
                             if styled_button(ui, &self.t("btnAllowTrust"), false).clicked() {
@@ -1816,21 +1821,21 @@ impl DirectDeskApp {
             let mut close_modal = false;
             let mut save_clicked = false;
             let mut check_update_clicked = false;
-            egui::Window::new(self.t("settingsModalTitle"))
+            egui::Window::new(self.t("networkModalTitle"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .default_width(440.0)
                 .frame(modal_frame())
                 .show(ctx, |ui| {
-                    ui.label(RichText::new(self.t("relaysLabel")).color(TEXT_MUTED).size(12.0));
+                    ui.label(RichText::new(self.t("relaysHint")).color(TEXT_MUTED).size(12.0));
                     ui.add(
                         egui::TextEdit::multiline(&mut self.relays_text)
                             .desired_rows(4)
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(6.0);
-                    ui.label(RichText::new(self.t("turnLabel")).color(TEXT_MUTED).size(12.0));
+                    ui.label(RichText::new(self.t("turnHint")).color(TEXT_MUTED).size(12.0));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.turn_url)
                             .desired_width(f32::INFINITY)
@@ -1851,7 +1856,7 @@ impl DirectDeskApp {
                     });
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(self.t("updateUrlLabel"))
+                        RichText::new(self.t("updateManifestHint"))
                             .color(TEXT_MUTED)
                             .size(12.0),
                     );
@@ -1862,7 +1867,7 @@ impl DirectDeskApp {
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if styled_button(ui, &self.t("btnCheckUpdates"), false).clicked() {
+                        if styled_button(ui, &self.t("updateBtnCheck"), false).clicked() {
                             check_update_clicked = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1920,47 +1925,49 @@ impl DirectDeskApp {
             let progress = self.update_progress.lock().ok().and_then(|g| *g);
             let mut dismiss = false;
             let mut install = false;
-            egui::Window::new(self.t("updateModalTitle"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .default_width(420.0)
-                .frame(modal_frame())
-                .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(self.tv(
-                            "updateModalDesc",
-                            &[
-                                ("current", upd.current_version.clone()),
-                                ("latest", upd.latest_version.clone()),
-                            ],
-                        ))
-                        .color(TEXT_MAIN),
+            egui::Window::new(self.tv(
+                "updateAvailableTitle",
+                &[("version", upd.latest_version.clone())],
+            ))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(420.0)
+            .frame(modal_frame())
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} (v{} → v{})",
+                        self.t("updateAvailableBody"),
+                        upd.current_version,
+                        upd.latest_version
+                    ))
+                    .color(TEXT_MAIN),
+                );
+                if !upd.notes.is_empty() {
+                    ui.add_space(6.0);
+                    ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                        ui.label(RichText::new(&upd.notes).color(TEXT_MUTED).size(12.0));
+                    });
+                }
+                ui.add_space(10.0);
+                if let Some(pct) = progress {
+                    ui.add(
+                        egui::ProgressBar::new(pct as f32 / 100.0)
+                            .text(format!("{pct}%"))
+                            .animate(true),
                     );
-                    if !upd.notes.is_empty() {
-                        ui.add_space(6.0);
-                        ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
-                            ui.label(RichText::new(&upd.notes).color(TEXT_MUTED).size(12.0));
-                        });
-                    }
-                    ui.add_space(10.0);
-                    if let Some(pct) = progress {
-                        ui.add(
-                            egui::ProgressBar::new(pct as f32 / 100.0)
-                                .text(format!("{pct}%"))
-                                .animate(true),
-                        );
-                    } else {
-                        ui.horizontal(|ui| {
-                            if styled_button(ui, &self.t("btnUpdateNow"), true).clicked() {
-                                install = true;
-                            }
-                            if styled_button(ui, &self.t("btnUpdateLater"), false).clicked() {
-                                dismiss = true;
-                            }
-                        });
-                    }
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        if styled_button(ui, &self.t("updateBtnOk"), true).clicked() {
+                            install = true;
+                        }
+                        if styled_button(ui, &self.t("updateBtnLater"), false).clicked() {
+                            dismiss = true;
+                        }
+                    });
+                }
+            });
             if dismiss {
                 self.available_update = None;
             }
@@ -2143,6 +2150,7 @@ fn install_system_fonts(ctx: &egui::Context) {
         vec![
             ("sys_segoe", font_dir.join("segoeui.ttf")),
             ("sys_arial", font_dir.join("arial.ttf")),
+            ("sys_sym", font_dir.join("seguisym.ttf")),
             ("sys_cjk", font_dir.join("msyh.ttc")),
             ("sys_kr", font_dir.join("malgun.ttf")),
             ("sys_indic", font_dir.join("Nirmala.ttf")),

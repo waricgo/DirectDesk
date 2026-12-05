@@ -1,16 +1,19 @@
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use uuid::Uuid;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
+use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
@@ -24,7 +27,7 @@ use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndicat
 use webrtc::rtp::codecs::h264::H264Packet;
 use webrtc::rtp::packetizer::Depacketizer;
 use webrtc::rtp_transceiver::rtp_codec::{
-    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RTPCodecType,
 };
 use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
@@ -42,6 +45,7 @@ use crate::file_transfer::{
     chunk_bytes_for_transfer, decode_file_frame, default_chunk_size, save_received_file,
     FileReassembler,
 };
+use crate::i18n::{tr, tr_vars};
 use crate::media_types::{compute_encode_dimensions, DecodedRgbaFrame};
 use crate::platform::{
     current_platform, enumerate_monitors, get_selected_monitor, inject_key_event,
@@ -108,6 +112,7 @@ pub enum UiEvent {
 pub struct SessionConfig {
     pub my_device_id: String,
     pub my_device_name: String,
+    pub lang: String,
     pub identity: StoredIdentity,
     pub relays: Vec<String>,
     pub turn_config: Option<TurnConfig>,
@@ -163,14 +168,67 @@ fn build_webrtc_api() -> Result<webrtc::api::API, String> {
     )
     .map_err(|e| format!("register Opus codec failed: {e}"))?;
 
+    for uri in [
+        "urn:ietf:params:rtp-hdrext:sdes:mid",
+        "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id",
+    ] {
+        let _ = m.register_header_extension(
+            RTCRtpHeaderExtensionCapability {
+                uri: uri.to_owned(),
+            },
+            RTPCodecType::Video,
+            None,
+        );
+        let _ = m.register_header_extension(
+            RTCRtpHeaderExtensionCapability {
+                uri: uri.to_owned(),
+            },
+            RTPCodecType::Audio,
+            None,
+        );
+    }
+
     let mut registry = Registry::new();
     registry = register_default_interceptors(registry, &mut m)
         .map_err(|e| format!("register interceptors failed: {e}"))?;
 
+    let mut setting = SettingEngine::default();
+    setting.set_ice_timeouts(
+        Some(Duration::from_secs(10)),
+        Some(Duration::from_secs(30)),
+        Some(Duration::from_secs(2)),
+    );
+    setting.set_ip_filter(Box::new(|ip: IpAddr| match ip {
+        IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_unspecified() && !v4.is_multicast(),
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !is_link_local && !v6.is_unspecified() && !v6.is_multicast()
+        }
+    }));
+
     Ok(APIBuilder::new()
         .with_media_engine(m)
         .with_interceptor_registry(registry)
+        .with_setting_engine(setting)
         .build())
+}
+
+async fn gather_and_get_local_sdp(
+    pc: &Arc<RTCPeerConnection>,
+    desc: RTCSessionDescription,
+) -> Result<String, String> {
+    let fallback_sdp = desc.sdp.clone();
+    let mut gather_done = pc.gathering_complete_promise().await;
+    pc.set_local_description(desc)
+        .await
+        .map_err(|e| format!("set_local_description failed: {e}"))?;
+    let _ = tokio::time::timeout(Duration::from_millis(1500), gather_done.recv()).await;
+    Ok(pc
+        .local_description()
+        .await
+        .map(|d| d.sdp)
+        .unwrap_or(fallback_sdp))
 }
 
 fn build_rtc_config(turn: &Option<TurnConfig>) -> RTCConfiguration {
@@ -241,6 +299,8 @@ impl HostCaptureControl {
 #[derive(Clone)]
 pub struct PeerSessionHandle {
     control_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    ctrl_tx: mpsc::UnboundedSender<ControlPacket>,
+    dc_open_notify: Arc<Notify>,
     file_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
     pc: Arc<Mutex<Option<Arc<RTCPeerConnection>>>>,
     signaling: Arc<Mutex<Option<NostrSignalingClient>>>,
@@ -253,16 +313,68 @@ pub struct PeerSessionHandle {
 }
 
 impl PeerSessionHandle {
-    pub fn send_control(&self, pkt: ControlPacket) {
-        let dc_lock = self.control_dc.clone();
+    fn new(
+        sig: NostrSignalingClient,
+        ui_tx: mpsc::UnboundedSender<UiEvent>,
+        role: SignalingRole,
+        muted_audio: bool,
+    ) -> Self {
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ControlPacket>();
+        let control_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>> = Arc::new(Mutex::new(None));
+        let dc_open_notify = Arc::new(Notify::new());
+        let closed = Arc::new(AtomicBool::new(false));
+
+        // Strict FIFO writer task so control packets never reorder or drop before DC opens
+        let dc_w = control_dc.clone();
+        let notify_w = dc_open_notify.clone();
+        let closed_w = closed.clone();
         tokio::spawn(async move {
-            let dc = dc_lock.lock().await.clone();
-            if let Some(dc) = dc {
-                if let Ok(txt) = serde_json::to_string(&pkt) {
+            while let Some(pkt) = ctrl_rx.recv().await {
+                if closed_w.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(txt) = serde_json::to_string(&pkt) else {
+                    continue;
+                };
+                let start = Instant::now();
+                let dc = loop {
+                    if closed_w.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Some(d) = dc_w.lock().await.clone() {
+                        if d.ready_state() == RTCDataChannelState::Open {
+                            break Some(d);
+                        }
+                    }
+                    if start.elapsed() > Duration::from_secs(12) {
+                        break None;
+                    }
+                    let _ = tokio::time::timeout(Duration::from_millis(80), notify_w.notified()).await;
+                };
+                if let Some(dc) = dc {
                     let _ = dc.send_text(txt).await;
                 }
             }
         });
+
+        Self {
+            control_dc,
+            ctrl_tx,
+            dc_open_notify,
+            file_dc: Arc::new(Mutex::new(None)),
+            pc: Arc::new(Mutex::new(None)),
+            signaling: Arc::new(Mutex::new(Some(sig))),
+            capture_ctrl: Arc::new(HostCaptureControl::new()),
+            muted_audio: Arc::new(AtomicBool::new(muted_audio)),
+            closed,
+            outgoing_files: Arc::new(Mutex::new(HashMap::new())),
+            ui_tx,
+            role,
+        }
+    }
+
+    pub fn send_control(&self, pkt: ControlPacket) {
+        let _ = self.ctrl_tx.send(pkt);
     }
 
     pub fn send_stream_config(&self, preset: StreamResolutionPreset, max_fps: u32) {
@@ -349,20 +461,9 @@ pub fn start_host_session(
     let (sig, mut sig_rx) =
         NostrSignalingClient::start(SignalingRole::Host, &cfg.my_device_id, cfg.relays.clone())?;
 
-    let handle = PeerSessionHandle {
-        control_dc: Arc::new(Mutex::new(None)),
-        file_dc: Arc::new(Mutex::new(None)),
-        pc: Arc::new(Mutex::new(None)),
-        signaling: Arc::new(Mutex::new(Some(sig.clone()))),
-        capture_ctrl: Arc::new(HostCaptureControl::new()),
-        muted_audio: Arc::new(AtomicBool::new(false)),
-        closed: Arc::new(AtomicBool::new(false)),
-        outgoing_files: Arc::new(Mutex::new(HashMap::new())),
-        ui_tx: ui_tx.clone(),
-        role: SignalingRole::Host,
-    };
+    let handle = PeerSessionHandle::new(sig.clone(), ui_tx.clone(), SignalingRole::Host, false);
 
-    let _ = ui_tx.send(UiEvent::HostState("Nostr P2P...".to_string()));
+    let _ = ui_tx.send(UiEvent::HostState(tr(&cfg.lang, "stateWaitingHost")));
     egui_ctx.request_repaint();
 
     let h = handle.clone();
@@ -374,6 +475,7 @@ pub fn start_host_session(
         let remote_peer_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let pending_ice: Arc<Mutex<Vec<RTCIceCandidateInit>>> = Arc::new(Mutex::new(Vec::new()));
         let trusted_set = Arc::new(Mutex::new(cfg.trusted_pub_keys.clone()));
+        let initial_sdp_sent = Arc::new(AtomicBool::new(false));
 
         while let Some(ev) = sig_rx.recv().await {
             if h.closed.load(Ordering::SeqCst) {
@@ -382,21 +484,27 @@ pub fn start_host_session(
             match ev {
                 SignalingEvent::RelayStatus { open, total } => {
                     if remote_peer_id.lock().await.is_none() {
-                        let _ = ui_tx.send(UiEvent::HostState(format!(
-                            "Ready (relays: {open}/{total})"
+                        let _ = ui_tx.send(UiEvent::HostState(tr_vars(
+                            &cfg.lang,
+                            "stateReadyRelays",
+                            &[
+                                ("open", open.to_string()),
+                                ("total", total.to_string()),
+                            ],
                         )));
                         egui_ctx.request_repaint();
                     }
                 }
                 SignalingEvent::PeerReady { peer_session_id } => {
                     *remote_peer_id.lock().await = Some(peer_session_id.clone());
-                    let _ = ui_tx.send(UiEvent::HostState("Incoming P2P...".to_string()));
+                    let _ = ui_tx.send(UiEvent::HostState(tr(&cfg.lang, "stateIncomingP2P")));
                     egui_ctx.request_repaint();
                     let _ = ensure_host_pc(
                         &h,
                         &cfg,
                         &sig,
                         &remote_peer_id,
+                        &initial_sdp_sent,
                         &rate_limiter,
                         &host_state,
                         &trusted_set,
@@ -416,6 +524,7 @@ pub fn start_host_session(
                         &cfg,
                         &sig,
                         &remote_peer_id,
+                        &initial_sdp_sent,
                         &rate_limiter,
                         &host_state,
                         &trusted_set,
@@ -431,21 +540,38 @@ pub fn start_host_session(
                     match payload {
                         SignalingPayload::Offer { sdp } => {
                             if let Ok(desc) = RTCSessionDescription::offer(sdp) {
-                                if pc.set_remote_description(desc).await.is_ok() {
-                                    let queued: Vec<_> =
-                                        pending_ice.lock().await.drain(..).collect();
-                                    for c in queued {
+                                if let Err(e) = pc.set_remote_description(desc).await {
+                                    let _ = ui_tx.send(UiEvent::HostState(format!(
+                                        "SDP offer error: {e}"
+                                    )));
+                                    continue;
+                                }
+                                let queued: Vec<_> = pending_ice.lock().await.drain(..).collect();
+                                for c in queued {
+                                    if !c.candidate.trim().is_empty() {
                                         let _ = pc.add_ice_candidate(c).await;
                                     }
-                                    if let Ok(ans) = pc.create_answer(None).await {
-                                        let sdp_str = ans.sdp.clone();
-                                        if pc.set_local_description(ans).await.is_ok() {
-                                            sig.send_encrypted(
-                                                &peer_session_id,
-                                                &SignalingPayload::Answer { sdp: sdp_str },
-                                            )
-                                            .await;
+                                }
+                                match pc.create_answer(None).await {
+                                    Ok(ans) => {
+                                        match gather_and_get_local_sdp(&pc, ans).await {
+                                            Ok(sdp_str) => {
+                                                initial_sdp_sent.store(true, Ordering::SeqCst);
+                                                sig.send_encrypted(
+                                                    &peer_session_id,
+                                                    &SignalingPayload::Answer { sdp: sdp_str },
+                                                )
+                                                .await;
+                                            }
+                                            Err(e) => {
+                                                let _ = ui_tx.send(UiEvent::HostState(e));
+                                            }
                                         }
+                                    }
+                                    Err(e) => {
+                                        let _ = ui_tx.send(UiEvent::HostState(format!(
+                                            "create_answer error: {e}"
+                                        )));
                                     }
                                 }
                             }
@@ -455,6 +581,9 @@ pub fn start_host_session(
                             sdp_mid,
                             sdp_mline_index,
                         } => {
+                            if candidate.trim().is_empty() {
+                                continue;
+                            }
                             let cand = RTCIceCandidateInit {
                                 candidate,
                                 sdp_mid,
@@ -486,6 +615,7 @@ struct HostAuthState {
     nonce_b64: Option<String>,
     peer_hello: Option<(String, String, String, String)>, // device_id, device_name, pub_key, auth_mode
     authenticated: bool,
+    prompt_open: bool,
     capture_started: bool,
 }
 
@@ -495,6 +625,7 @@ async fn ensure_host_pc(
     cfg: &SessionConfig,
     sig: &NostrSignalingClient,
     remote_peer_id: &Arc<Mutex<Option<String>>>,
+    initial_sdp_sent: &Arc<AtomicBool>,
     rate_limiter: &Arc<Mutex<AuthRateLimiter>>,
     host_state: &Arc<Mutex<HostAuthState>>,
     trusted_set: &Arc<Mutex<HashSet<String>>>,
@@ -515,12 +646,20 @@ async fn ensure_host_pc(
 
     let sig_ice = sig.clone();
     let peer_ice = remote_peer_id.clone();
+    let sent_ice = initial_sdp_sent.clone();
     pc.on_ice_candidate(Box::new(move |cand| {
         let sig_c = sig_ice.clone();
         let peer_c = peer_ice.clone();
+        let sent_c = sent_ice.clone();
         Box::pin(async move {
+            if !sent_c.load(Ordering::SeqCst) {
+                return;
+            }
             if let Some(c) = cand {
                 if let Ok(init) = c.to_json() {
+                    if init.candidate.trim().is_empty() {
+                        return;
+                    }
                     if let Some(pid) = peer_c.lock().await.clone() {
                         sig_c
                             .send_encrypted(
@@ -539,24 +678,43 @@ async fn ensure_host_pc(
     }));
 
     let h_state = h.clone();
-    let sig_state = sig.clone();
+    let pc_state = Arc::downgrade(&pc);
+    let lang_state = cfg.lang.clone();
     let ui_state = ui_tx.clone();
     let ctx_state = egui_ctx.clone();
     pc.on_peer_connection_state_change(Box::new(move |st| {
         let h_c = h_state.clone();
-        let sig_c = sig_state.clone();
+        let pc_w = pc_state.clone();
+        let lang_c = lang_state.clone();
         let ui_c = ui_state.clone();
         let ctx_c = ctx_state.clone();
         Box::pin(async move {
             match st {
                 RTCPeerConnectionState::Connected => {
-                    let _ = ui_c.send(UiEvent::HostState("P2P Connected".to_string()));
+                    let _ = ui_c.send(UiEvent::HostState(tr(&lang_c, "stateConnected")));
                     ctx_c.request_repaint();
-                    sig_c.close().await;
                 }
-                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Disconnected => {
-                    h_c.close(Some("Connection lost".to_string()));
+                RTCPeerConnectionState::Failed => {
+                    h_c.close(Some(tr(&lang_c, "stateConnectionLost")));
                     ctx_c.request_repaint();
+                }
+                RTCPeerConnectionState::Disconnected => {
+                    // Allow brief transient ICE glitches to recover before dropping session
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(6)).await;
+                        if h_c.closed.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if let Some(pc_ref) = pc_w.upgrade() {
+                            let cur = pc_ref.connection_state();
+                            if cur == RTCPeerConnectionState::Disconnected
+                                || cur == RTCPeerConnectionState::Failed
+                            {
+                                h_c.close(Some(tr(&lang_c, "stateConnectionLost")));
+                                ctx_c.request_repaint();
+                            }
+                        }
+                    });
                 }
                 _ => {}
             }
@@ -582,39 +740,68 @@ async fn ensure_host_pc(
         let ui_c = ui_dc.clone();
         let ctx_c = ctx_dc.clone();
         let pc_c = pc_dc.clone();
-        Box::pin(async move {
-            let label = dc.label().to_string();
-            if label == "control" {
-                *h_c.control_dc.lock().await = Some(dc.clone());
-                dc.on_message(Box::new(move |msg: DataChannelMessage| {
-                    let h_m = h_c.clone();
-                    let cfg_m = cfg_c.clone();
-                    let rl_m = rl_c.clone();
-                    let hs_m = hs_c.clone();
-                    let ts_m = ts_c.clone();
-                    let at_m = at_c.clone();
-                    let ui_m = ui_c.clone();
-                    let ctx_m = ctx_c.clone();
-                    let pc_m = pc_c.clone();
-                    Box::pin(async move {
-                        if msg.is_string {
-                            if let Ok(txt) = std::str::from_utf8(&msg.data) {
-                                if let Ok(pkt) = serde_json::from_str::<ControlPacket>(txt) {
-                                    handle_host_control_packet(
-                                        pkt, &h_m, &pc_m, &cfg_m, &rl_m, &hs_m, &ts_m, &at_m,
-                                        &ui_m, &ctx_m,
-                                    )
-                                    .await;
-                                }
+
+        let label = dc.label().to_string();
+        if label == "control" {
+            let h_m = h_c.clone();
+            let cfg_m = cfg_c.clone();
+            let rl_m = rl_c.clone();
+            let hs_m = hs_c.clone();
+            let ts_m = ts_c.clone();
+            let at_m = at_c.clone();
+            let ui_m = ui_c.clone();
+            let ctx_m = ctx_c.clone();
+            let pc_m = pc_c.clone();
+            dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                let h_in = h_m.clone();
+                let cfg_in = cfg_m.clone();
+                let rl_in = rl_m.clone();
+                let hs_in = hs_m.clone();
+                let ts_in = ts_m.clone();
+                let at_in = at_m.clone();
+                let ui_in = ui_m.clone();
+                let ctx_in = ctx_m.clone();
+                let pc_in = pc_m.clone();
+                Box::pin(async move {
+                    if msg.is_string {
+                        if let Ok(txt) = std::str::from_utf8(&msg.data) {
+                            if let Ok(pkt) = serde_json::from_str::<ControlPacket>(txt) {
+                                handle_host_control_packet(
+                                    pkt, &h_in, &pc_in, &cfg_in, &rl_in, &hs_in, &ts_in,
+                                    &at_in, &ui_in, &ctx_in,
+                                )
+                                .await;
                             }
                         }
-                    })
-                }));
-            } else if label == "file" {
-                *h_c.file_dc.lock().await = Some(dc.clone());
-                attach_file_dc_receiver(&dc, at_c, ui_c, ctx_c);
-            }
-        })
+                    }
+                })
+            }));
+
+            let h_open = h_c.clone();
+            let dc_open = dc.clone();
+            dc.on_open(Box::new(move || {
+                let h_o = h_open.clone();
+                let d_o = dc_open.clone();
+                Box::pin(async move {
+                    *h_o.control_dc.lock().await = Some(d_o);
+                    h_o.dc_open_notify.notify_waiters();
+                })
+            }));
+
+            Box::pin(async move {
+                *h_c.control_dc.lock().await = Some(dc.clone());
+                if dc.ready_state() == RTCDataChannelState::Open {
+                    h_c.dc_open_notify.notify_waiters();
+                }
+            })
+        } else if label == "file" {
+            attach_file_dc_receiver(&dc, at_c, ui_c, ctx_c);
+            Box::pin(async move {
+                *h_c.file_dc.lock().await = Some(dc);
+            })
+        } else {
+            Box::pin(async {})
+        }
     }));
 
     Ok(pc)
@@ -640,6 +827,12 @@ async fn handle_host_control_packet(
             pub_key_spki_b64,
             auth_mode,
         } => {
+            {
+                let st = host_state.lock().await;
+                if st.authenticated || st.prompt_open {
+                    return;
+                }
+            }
             let (blocked, rem) = rate_limiter
                 .lock()
                 .await
@@ -728,6 +921,7 @@ async fn handle_host_control_packet(
                 let fp = compute_key_fingerprint(&pub_key);
                 let pairing = compute_pairing_code(&cfg.identity.pub_key_spki_b64, &pub_key);
                 let (tx, rx) = oneshot::channel();
+                host_state.lock().await.prompt_open = true;
                 let _ = ui_tx.send(UiEvent::HostAuthPrompt(IncomingAuthPrompt {
                     device_id: dev_id.clone(),
                     device_name: dev_name.clone(),
@@ -737,7 +931,9 @@ async fn handle_host_control_packet(
                     responder: Some(tx),
                 }));
                 egui_ctx.request_repaint();
-                match rx.await.unwrap_or(AuthDecision::Deny) {
+                let dec = rx.await.unwrap_or(AuthDecision::Deny);
+                host_state.lock().await.prompt_open = false;
+                match dec {
                     AuthDecision::Deny => false,
                     AuthDecision::Allow => true,
                     AuthDecision::AllowTrust => {
@@ -778,7 +974,9 @@ async fn handle_host_control_packet(
             };
 
             if should_start_capture {
-                let _ = start_host_media_tracks_and_renegotiate(h, pc).await;
+                if let Err(err) = start_host_media_tracks_and_renegotiate(h, pc).await {
+                    let _ = ui_tx.send(UiEvent::HostState(format!("Media init error: {err}")));
+                }
             }
 
             let screens: Vec<ScreenInfo> = enumerate_monitors()
@@ -796,6 +994,9 @@ async fn handle_host_control_packet(
                 peer_name: dev_name,
             });
             egui_ctx.request_repaint();
+            if let Some(sig) = h.signaling.lock().await.take() {
+                sig.close().await;
+            }
         }
         other => {
             if !host_state.lock().await.authenticated {
@@ -1087,18 +1288,8 @@ pub fn start_client_session(
         cfg.relays.clone(),
     )?;
 
-    let handle = PeerSessionHandle {
-        control_dc: Arc::new(Mutex::new(None)),
-        file_dc: Arc::new(Mutex::new(None)),
-        pc: Arc::new(Mutex::new(None)),
-        signaling: Arc::new(Mutex::new(Some(sig.clone()))),
-        capture_ctrl: Arc::new(HostCaptureControl::new()),
-        muted_audio: Arc::new(AtomicBool::new(initial_muted)),
-        closed: Arc::new(AtomicBool::new(false)),
-        outgoing_files: Arc::new(Mutex::new(HashMap::new())),
-        ui_tx: ui_tx.clone(),
-        role: SignalingRole::Client,
-    };
+    let handle =
+        PeerSessionHandle::new(sig.clone(), ui_tx.clone(), SignalingRole::Client, initial_muted);
 
     let h = handle.clone();
     tokio::spawn(async move {
@@ -1108,6 +1299,7 @@ pub fn start_client_session(
             Arc::new(Mutex::new(HashMap::new()));
         let rx_frames_counter = Arc::new(AtomicU32::new(0));
         let rx_bytes_counter = Arc::new(AtomicU64::new(0));
+        let initial_sdp_sent = Arc::new(AtomicBool::new(false));
 
         // Live stats ticker (FPS + bitrate)
         {
@@ -1143,9 +1335,7 @@ pub fn start_client_session(
                 SignalingEvent::RelayStatus { .. } => {}
                 SignalingEvent::PeerReady { peer_session_id } => {
                     *remote_peer_id.lock().await = Some(peer_session_id.clone());
-                    let _ = ui_tx.send(UiEvent::ClientState(
-                        "Peer found, establishing WebRTC P2P...".to_string(),
-                    ));
+                    let _ = ui_tx.send(UiEvent::ClientState(tr(&cfg.lang, "statePeerFound")));
                     egui_ctx.request_repaint();
 
                     let Ok(pc) = setup_client_pc(
@@ -1153,6 +1343,7 @@ pub fn start_client_session(
                         &cfg,
                         &sig,
                         &remote_peer_id,
+                        &initial_sdp_sent,
                         &password,
                         initial_preset,
                         &latest_frame,
@@ -1168,11 +1359,24 @@ pub fn start_client_session(
                         break;
                     };
 
-                    if let Ok(offer) = pc.create_offer(None).await {
-                        let sdp = offer.sdp.clone();
-                        if pc.set_local_description(offer).await.is_ok() {
-                            sig.send_encrypted(&peer_session_id, &SignalingPayload::Offer { sdp })
+                    match pc.create_offer(None).await {
+                        Ok(offer) => match gather_and_get_local_sdp(&pc, offer).await {
+                            Ok(sdp) => {
+                                initial_sdp_sent.store(true, Ordering::SeqCst);
+                                sig.send_encrypted(
+                                    &peer_session_id,
+                                    &SignalingPayload::Offer { sdp },
+                                )
                                 .await;
+                            }
+                            Err(e) => {
+                                h.close(Some(e));
+                                break;
+                            }
+                        },
+                        Err(e) => {
+                            h.close(Some(format!("create_offer failed: {e}")));
+                            break;
                         }
                     }
                 }
@@ -1183,10 +1387,13 @@ pub fn start_client_session(
                     match payload {
                         SignalingPayload::Answer { sdp } => {
                             if let Ok(desc) = RTCSessionDescription::answer(sdp) {
-                                if pc.set_remote_description(desc).await.is_ok() {
-                                    let queued: Vec<_> =
-                                        pending_ice.lock().await.drain(..).collect();
-                                    for c in queued {
+                                if let Err(e) = pc.set_remote_description(desc).await {
+                                    h.close(Some(format!("SDP answer error: {e}")));
+                                    break;
+                                }
+                                let queued: Vec<_> = pending_ice.lock().await.drain(..).collect();
+                                for c in queued {
+                                    if !c.candidate.trim().is_empty() {
                                         let _ = pc.add_ice_candidate(c).await;
                                     }
                                 }
@@ -1197,6 +1404,9 @@ pub fn start_client_session(
                             sdp_mid,
                             sdp_mline_index,
                         } => {
+                            if candidate.trim().is_empty() {
+                                continue;
+                            }
                             let cand = RTCIceCandidateInit {
                                 candidate,
                                 sdp_mid,
@@ -1229,6 +1439,7 @@ async fn setup_client_pc(
     cfg: &SessionConfig,
     sig: &NostrSignalingClient,
     remote_peer_id: &Arc<Mutex<Option<String>>>,
+    initial_sdp_sent: &Arc<AtomicBool>,
     password: &str,
     initial_preset: StreamResolutionPreset,
     latest_frame: &SharedLatestFrame,
@@ -1270,12 +1481,20 @@ async fn setup_client_pc(
 
     let sig_ice = sig.clone();
     let peer_ice = remote_peer_id.clone();
+    let sent_ice = initial_sdp_sent.clone();
     pc.on_ice_candidate(Box::new(move |cand| {
         let sig_c = sig_ice.clone();
         let peer_c = peer_ice.clone();
+        let sent_c = sent_ice.clone();
         Box::pin(async move {
+            if !sent_c.load(Ordering::SeqCst) {
+                return;
+            }
             if let Some(c) = cand {
                 if let Ok(init) = c.to_json() {
+                    if init.candidate.trim().is_empty() {
+                        return;
+                    }
                     if let Some(pid) = peer_c.lock().await.clone() {
                         sig_c
                             .send_encrypted(
@@ -1294,24 +1513,42 @@ async fn setup_client_pc(
     }));
 
     let h_st = h.clone();
-    let sig_st = sig.clone();
+    let pc_st = Arc::downgrade(&pc);
+    let lang_st = cfg.lang.clone();
     let ui_st = ui_tx.clone();
     let ctx_st = egui_ctx.clone();
     pc.on_peer_connection_state_change(Box::new(move |st| {
         let h_c = h_st.clone();
-        let sig_c = sig_st.clone();
+        let pc_w = pc_st.clone();
+        let lang_c = lang_st.clone();
         let ui_c = ui_st.clone();
         let ctx_c = ctx_st.clone();
         Box::pin(async move {
             match st {
                 RTCPeerConnectionState::Connected => {
-                    let _ = ui_c.send(UiEvent::ClientState("P2P Connected".to_string()));
+                    let _ = ui_c.send(UiEvent::ClientState(tr(&lang_c, "stateConnected")));
                     ctx_c.request_repaint();
-                    sig_c.close().await;
                 }
-                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Disconnected => {
-                    h_c.close(Some("Connection lost".to_string()));
+                RTCPeerConnectionState::Failed => {
+                    h_c.close(Some(tr(&lang_c, "stateConnectionLost")));
                     ctx_c.request_repaint();
+                }
+                RTCPeerConnectionState::Disconnected => {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(6)).await;
+                        if h_c.closed.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if let Some(pc_ref) = pc_w.upgrade() {
+                            let cur = pc_ref.connection_state();
+                            if cur == RTCPeerConnectionState::Disconnected
+                                || cur == RTCPeerConnectionState::Failed
+                            {
+                                h_c.close(Some(tr(&lang_c, "stateConnectionLost")));
+                                ctx_c.request_repaint();
+                            }
+                        }
+                    });
                 }
                 _ => {}
             }
@@ -1455,10 +1692,12 @@ async fn setup_client_pc(
     *h.control_dc.lock().await = Some(ctrl_dc.clone());
     *h.file_dc.lock().await = Some(file_dc.clone());
 
-    // Send auth_hello when control DataChannel opens
+    // Send auth_hello (and retry briefly until AuthChallenge arrives) when control DC opens
+    let got_auth_challenge = Arc::new(AtomicBool::new(false));
     {
         let h_open = h.clone();
         let cfg_open = cfg.clone();
+        let got_chal_open = got_auth_challenge.clone();
         let auth_mode = if password.trim().is_empty() {
             "prompt".to_string()
         } else {
@@ -1467,13 +1706,25 @@ async fn setup_client_pc(
         ctrl_dc.on_open(Box::new(move || {
             let h_c = h_open.clone();
             let cfg_c = cfg_open.clone();
+            let got_chal = got_chal_open.clone();
             let mode_c = auth_mode.clone();
             Box::pin(async move {
-                h_c.send_control(ControlPacket::AuthHello {
+                h_c.dc_open_notify.notify_waiters();
+                let hello = ControlPacket::AuthHello {
                     device_id: cfg_c.my_device_id.clone(),
                     device_name: cfg_c.my_device_name.clone(),
                     pub_key_spki_b64: cfg_c.identity.pub_key_spki_b64.clone(),
                     auth_mode: mode_c,
+                };
+                h_c.send_control(hello.clone());
+                tokio::spawn(async move {
+                    for _ in 0..8 {
+                        tokio::time::sleep(Duration::from_millis(1000)).await;
+                        if got_chal.load(Ordering::SeqCst) || h_c.closed.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        h_c.send_control(hello.clone());
+                    }
                 });
             })
         }));
@@ -1488,6 +1739,7 @@ async fn setup_client_pc(
         let at_msg = active_transfers.clone();
         let ui_msg = ui_tx.clone();
         let ctx_msg = egui_ctx.clone();
+        let got_chal_msg = got_auth_challenge.clone();
         ctrl_dc.on_message(Box::new(move |msg: DataChannelMessage| {
             let h_c = h_msg.clone();
             let pc_c = pc_msg.clone();
@@ -1496,6 +1748,7 @@ async fn setup_client_pc(
             let at_c = at_msg.clone();
             let ui_c = ui_msg.clone();
             let ctx_c = ctx_msg.clone();
+            let got_chal = got_chal_msg.clone();
             Box::pin(async move {
                 if !msg.is_string {
                     return;
@@ -1513,6 +1766,7 @@ async fn setup_client_pc(
                         iterations,
                         ..
                     } => {
+                        got_chal.store(true, Ordering::SeqCst);
                         let Ok(nonce_bytes) = b64_decode(&nonce_b64) else {
                             return;
                         };
@@ -1523,10 +1777,20 @@ async fn setup_client_pc(
                         };
                         let hmac_b64 = if !pass_c.is_empty() {
                             if let (Some(salt_s), Some(iters)) = (salt_b64, iterations) {
-                                b64_decode(&salt_s).ok().and_then(|salt| {
-                                    let verifier = derive_password_verifier(&pass_c, &salt, iters);
-                                    compute_challenge_hmac(&verifier, &nonce_bytes).ok()
-                                })
+                                if let Ok(salt) = b64_decode(&salt_s) {
+                                    let pass_owned = pass_c.clone();
+                                    let nonce_owned = nonce_bytes.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let verifier =
+                                            derive_password_verifier(&pass_owned, &salt, iters);
+                                        compute_challenge_hmac(&verifier, &nonce_owned).ok()
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
@@ -1555,6 +1819,9 @@ async fn setup_client_pc(
                                 screens: screens.unwrap_or_default(),
                             });
                             ctx_c.request_repaint();
+                            if let Some(sig) = h_c.signaling.lock().await.take() {
+                                sig.close().await;
+                            }
                         } else {
                             let msg = reason.unwrap_or_else(|| "Access denied".to_string());
                             let _ = ui_c.send(UiEvent::ClientAuthFailed(msg.clone()));
@@ -1563,16 +1830,38 @@ async fn setup_client_pc(
                         }
                     }
                     ControlPacket::RenegotiateOffer { sdp } => {
-                        if let Ok(desc) = RTCSessionDescription::offer(sdp) {
-                            if pc_c.set_remote_description(desc).await.is_ok() {
-                                if let Ok(ans) = pc_c.create_answer(None).await {
-                                    let ans_sdp = ans.sdp.clone();
-                                    if pc_c.set_local_description(ans).await.is_ok() {
+                        match RTCSessionDescription::offer(sdp) {
+                            Ok(desc) => {
+                                if let Err(e) = pc_c.set_remote_description(desc).await {
+                                    let _ = ui_c.send(UiEvent::ClientState(format!(
+                                        "Renegotiate remote error: {e}"
+                                    )));
+                                    return;
+                                }
+                                match pc_c.create_answer(None).await {
+                                    Ok(ans) => {
+                                        let ans_sdp = ans.sdp.clone();
+                                        if let Err(e) = pc_c.set_local_description(ans).await {
+                                            let _ = ui_c.send(UiEvent::ClientState(format!(
+                                                "Renegotiate local error: {e}"
+                                            )));
+                                            return;
+                                        }
                                         h_c.send_control(ControlPacket::RenegotiateAnswer {
                                             sdp: ans_sdp,
                                         });
                                     }
+                                    Err(e) => {
+                                        let _ = ui_c.send(UiEvent::ClientState(format!(
+                                            "Renegotiate answer error: {e}"
+                                        )));
+                                    }
                                 }
+                            }
+                            Err(e) => {
+                                let _ = ui_c.send(UiEvent::ClientState(format!(
+                                    "Renegotiate offer parse error: {e}"
+                                )));
                             }
                         }
                     }
@@ -1719,4 +2008,158 @@ fn pump_outgoing_file(
             egui_ctx.request_repaint();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{create_password_record, generate_identity_keypair};
+    use crate::protocol::DEFAULT_RELAYS;
+
+    #[tokio::test]
+    async fn end_to_end_webrtc_p2p_auth_and_renegotiation() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let host_id = format!("{}", 100_000_000 + (rand::random::<u32>() % 899_999_999));
+        let client_id = format!("{}", 100_000_000 + (rand::random::<u32>() % 899_999_999));
+        let relays: Vec<String> = DEFAULT_RELAYS.iter().map(|s| (*s).to_string()).collect();
+
+        let host_cfg = SessionConfig {
+            my_device_id: host_id.clone(),
+            my_device_name: "TestHost".to_string(),
+            lang: "ru".to_string(),
+            identity: generate_identity_keypair().unwrap(),
+            relays: relays.clone(),
+            turn_config: None,
+            password_record: Some(create_password_record("directdesk-test-pass")),
+            trusted_pub_keys: HashSet::new(),
+        };
+        let client_cfg = SessionConfig {
+            my_device_id: client_id,
+            my_device_name: "TestClient".to_string(),
+            lang: "ru".to_string(),
+            identity: generate_identity_keypair().unwrap(),
+            relays,
+            turn_config: None,
+            password_record: None,
+            trusted_pub_keys: HashSet::new(),
+        };
+
+        let (host_tx, mut host_rx) = mpsc::unbounded_channel();
+        let (client_tx, mut client_rx) = mpsc::unbounded_channel();
+        let latest_frame: SharedLatestFrame = Arc::new(StdMutex::new(None));
+        let ctx = eframe::egui::Context::default();
+
+        let host_h = start_host_session(host_cfg, host_tx, ctx.clone()).unwrap();
+        let client_h = start_client_session(
+            client_cfg,
+            host_id,
+            "directdesk-test-pass".to_string(),
+            StreamResolutionPreset::P720,
+            true,
+            latest_frame.clone(),
+            client_tx,
+            ctx,
+        )
+        .unwrap();
+
+        let mut host_authed = false;
+        let mut client_authed = false;
+        let mut error_note: Option<String> = None;
+
+        let res = tokio::time::timeout(Duration::from_secs(12), async {
+            while !(host_authed && client_authed) {
+                tokio::select! {
+                    Some(ev) = host_rx.recv() => {
+                        match ev {
+                            UiEvent::HostState(s) => {
+                                eprintln!("[TEST HostState] {s}");
+                                if s.contains("error") || s.contains("Error") {
+                                    error_note = Some(format!("host error: {s}"));
+                                    break;
+                                }
+                            }
+                            UiEvent::HostAuthPrompt(p) => {
+                                eprintln!("[TEST HostAuthPrompt] unexpected prompt from {}", p.device_name);
+                            }
+                            UiEvent::HostAuthenticated { peer_name } => {
+                                eprintln!("[TEST HostAuthenticated] {peer_name}");
+                                assert_eq!(peer_name, "TestClient");
+                                host_authed = true;
+                            }
+                            UiEvent::HostClosed => {
+                                eprintln!("[TEST HostClosed]");
+                                error_note = Some("host closed unexpectedly".to_string());
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(ev) = client_rx.recv() => {
+                        match ev {
+                            UiEvent::ClientState(s) => {
+                                eprintln!("[TEST ClientState] {s}");
+                                if s.contains("error") || s.contains("Error") {
+                                    error_note = Some(format!("client error: {s}"));
+                                    break;
+                                }
+                            }
+                            UiEvent::ClientAuthenticated { device_name, .. } => {
+                                eprintln!("[TEST ClientAuthenticated] {device_name:?}");
+                                assert_eq!(device_name.as_deref(), Some("TestHost"));
+                                client_authed = true;
+                            }
+                            UiEvent::ClientAuthFailed(r) => {
+                                eprintln!("[TEST ClientAuthFailed] {r}");
+                                error_note = Some(format!("auth failed: {r}"));
+                                break;
+                            }
+                            UiEvent::ClientClosed(r) => {
+                                eprintln!("[TEST ClientClosed] {r:?}");
+                                error_note = Some(format!("client closed unexpectedly: {r:?}"));
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+
+        assert!(error_note.is_none(), "{error_note:?}");
+        assert!(res.is_ok(), "End-to-end WebRTC P2P + Auth timed out");
+        assert!(host_authed && client_authed);
+
+        // Allow media renegotiation & video/audio RTP track setup to complete without error
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            while let Ok(ev) = client_rx.try_recv() {
+                if let UiEvent::ClientState(s) = ev {
+                    assert!(
+                        !s.contains("error") && !s.contains("Error"),
+                        "Client renegotiation failed: {s}"
+                    );
+                } else if let UiEvent::ClientClosed(r) = ev {
+                    panic!("Client closed during media renegotiation: {r:?}");
+                }
+            }
+            while let Ok(ev) = host_rx.try_recv() {
+                if let UiEvent::HostState(s) = ev {
+                    assert!(
+                        !s.contains("error") && !s.contains("Error"),
+                        "Host media renegotiation failed: {s}"
+                    );
+                } else if let UiEvent::HostClosed = ev {
+                    panic!("Host closed during media renegotiation");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        host_h.close(Some("test done".to_string()));
+        client_h.close(Some("test done".to_string()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

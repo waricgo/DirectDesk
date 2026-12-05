@@ -152,6 +152,15 @@ pub fn load_or_init_config() -> AppConfig {
         cfg.identity = generate_identity_keypair().ok();
         dirty = true;
     }
+    if cfg.relays.iter().any(|r| r.contains("nostr.oxtr.dev")) {
+        cfg.relays.retain(|r| !r.contains("nostr.oxtr.dev"));
+        for &r in &["wss://relay.damus.io", "wss://relay.snort.social"] {
+            if !cfg.relays.iter().any(|x| x == r) {
+                cfg.relays.push(r.to_string());
+            }
+        }
+        dirty = true;
+    }
     if cfg.relays.is_empty() {
         cfg.relays = DEFAULT_RELAYS.iter().map(|s| (*s).to_string()).collect();
         dirty = true;

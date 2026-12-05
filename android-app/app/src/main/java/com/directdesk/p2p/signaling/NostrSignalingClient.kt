@@ -161,11 +161,9 @@ class NostrSignalingClient(
                     return
                 }
                 sockets[url] = webSocket
-                val since = (System.currentTimeMillis() / 1000L) - 30L
                 val filter = JSONObject().apply {
                     put("kinds", JSONArray().apply { put(NOSTR_EPHEMERAL_KIND) })
                     put("#t", JSONArray().apply { put(roomTag) })
-                    put("since", since)
                 }
                 val reqMsg = JSONArray().apply {
                     put("REQ")

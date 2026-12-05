@@ -1,16 +1,18 @@
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_RELAYS: &[&str] = &[
-    "wss://offchain.pub",
+    "wss://relay.damus.io",
     "wss://nos.lol",
     "wss://relay.primal.net",
+    "wss://relay.snort.social",
+    "wss://offchain.pub",
     "wss://nostr.mom",
-    "wss://nostr.oxtr.dev",
 ];
 
 pub const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun:stun.l.google.com:19302",
     "stun:stun1.l.google.com:19302",
+    "stun:stun2.l.google.com:19302",
     "stun:stun.cloudflare.com:3478",
 ];
 

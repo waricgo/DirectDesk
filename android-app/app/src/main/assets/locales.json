@@ -227,7 +227,13 @@
       "permGranted": "Разрешено",
       "permMissing": "Требуется доступ",
       "btnGrantAccess": "Выдать доступ",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Ожидание подключения (Nostr P2P)...",
+      "stateReadyRelays": "Готов к приёму (релеи: {open}/{total})",
+      "stateIncomingP2P": "Входящий P2P-запрос...",
+      "statePeerFound": "Устройство найдено, установка WebRTC P2P...",
+      "stateConnected": "Прямое P2P-соединение установлено",
+      "stateConnectionLost": "Соединение потеряно"
     },
     "en": {
       "badgeServerless": "Serverless • E2EE",
@@ -354,7 +360,13 @@
       "permGranted": "Granted",
       "permMissing": "Permission needed",
       "btnGrantAccess": "Grant Access",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Waiting for connection (Nostr P2P)...",
+      "stateReadyRelays": "Ready (relays: {open}/{total})",
+      "stateIncomingP2P": "Incoming P2P request...",
+      "statePeerFound": "Device found, establishing WebRTC P2P...",
+      "stateConnected": "Direct P2P connection active",
+      "stateConnectionLost": "Connection lost"
     },
     "uk": {
       "badgeServerless": "Без серверів • E2EE",
@@ -481,7 +493,13 @@
       "permGranted": "Дозволено",
       "permMissing": "Потрібен дозвіл",
       "btnGrantAccess": "Надати доступ",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Очікування підключення (Nostr P2P)...",
+      "stateReadyRelays": "Готовий до прийому (релеї: {open}/{total})",
+      "stateIncomingP2P": "Вхідний P2P-запит...",
+      "statePeerFound": "Пристрій знайдено, встановлення WebRTC P2P...",
+      "stateConnected": "Пряме P2P-з'єднання активне",
+      "stateConnectionLost": "З'єднання втрачено"
     },
     "id": {
       "badgeServerless": "Tanpa server • E2EE",
@@ -608,7 +626,13 @@
       "permGranted": "Diizinkan",
       "permMissing": "Butuh izin",
       "btnGrantAccess": "Beri Izin",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Menunggu koneksi (Nostr P2P)...",
+      "stateReadyRelays": "Siap (relay: {open}/{total})",
+      "stateIncomingP2P": "Permintaan P2P masuk...",
+      "statePeerFound": "Perangkat ditemukan, menghubungkan WebRTC P2P...",
+      "stateConnected": "Koneksi langsung P2P aktif",
+      "stateConnectionLost": "Koneksi terputus"
     },
     "kk": {
       "badgeServerless": "Серверсіз • E2EE",
@@ -735,7 +759,13 @@
       "permGranted": "Рұқсат берілді",
       "permMissing": "Рұқсат қажет",
       "btnGrantAccess": "Рұқсат беру",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Қосылымды күту (Nostr P2P)...",
+      "stateReadyRelays": "Дайын (релелер: {open}/{total})",
+      "stateIncomingP2P": "Кіріс P2P сұрауы...",
+      "statePeerFound": "Құрылғы табылды, WebRTC P2P орнатылуда...",
+      "stateConnected": "Тікелей P2P қосылымы белсенді",
+      "stateConnectionLost": "Қосылым үзілді"
     },
     "es": {
       "badgeServerless": "Sin servidores • E2EE",
@@ -862,7 +892,13 @@
       "permGranted": "Concedido",
       "permMissing": "Falta permiso",
       "btnGrantAccess": "Conceder",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Esperando conexión (Nostr P2P)...",
+      "stateReadyRelays": "Listo (relés: {open}/{total})",
+      "stateIncomingP2P": "Solicitud P2P entrante...",
+      "statePeerFound": "Dispositivo encontrado, estableciendo WebRTC P2P...",
+      "stateConnected": "Conexión directa P2P activa",
+      "stateConnectionLost": "Conexión perdida"
     },
     "fr": {
       "badgeServerless": "Sans serveur • E2EE",
@@ -989,7 +1025,13 @@
       "permGranted": "Autorisé",
       "permMissing": "Accès requis",
       "btnGrantAccess": "Autoriser",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "En attente de connexion (Nostr P2P)...",
+      "stateReadyRelays": "Prêt (relais : {open}/{total})",
+      "stateIncomingP2P": "Demande P2P entrante...",
+      "statePeerFound": "Appareil trouvé, établissement WebRTC P2P...",
+      "stateConnected": "Connexion P2P directe active",
+      "stateConnectionLost": "Connexion perdue"
     },
     "de": {
       "badgeServerless": "Serverlos • E2EE",
@@ -1116,7 +1158,13 @@
       "permGranted": "Erlaubt",
       "permMissing": "Zugriff fehlt",
       "btnGrantAccess": "Freigeben",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Warte auf Verbindung (Nostr P2P)...",
+      "stateReadyRelays": "Bereit (Relays: {open}/{total})",
+      "stateIncomingP2P": "Eingehende P2P-Anfrage...",
+      "statePeerFound": "Gerät gefunden, WebRTC P2P wird aufgebaut...",
+      "stateConnected": "Direkte P2P-Verbindung aktiv",
+      "stateConnectionLost": "Verbindung verloren"
     },
     "it": {
       "badgeServerless": "Senza server • E2EE",
@@ -1243,7 +1291,13 @@
       "permGranted": "Consentito",
       "permMissing": "Accesso richiesto",
       "btnGrantAccess": "Consenti",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "In attesa di connessione (Nostr P2P)...",
+      "stateReadyRelays": "Pronto (relay: {open}/{total})",
+      "stateIncomingP2P": "Richiesta P2P in entrata...",
+      "statePeerFound": "Dispositivo trovato, connessione WebRTC P2P...",
+      "stateConnected": "Connessione P2P diretta attiva",
+      "stateConnectionLost": "Connessione persa"
     },
     "pt": {
       "badgeServerless": "Sem servidor • E2EE",
@@ -1370,7 +1424,13 @@
       "permGranted": "Permitido",
       "permMissing": "Permissão necessária",
       "btnGrantAccess": "Permitir",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Aguardando conexão (Nostr P2P)...",
+      "stateReadyRelays": "Pronto (relays: {open}/{total})",
+      "stateIncomingP2P": "Solicitação P2P recebida...",
+      "statePeerFound": "Dispositivo encontrado, estabelecendo WebRTC P2P...",
+      "stateConnected": "Conexão P2P direta ativa",
+      "stateConnectionLost": "Conexão perdida"
     },
     "pl": {
       "badgeServerless": "Bez serwerów • E2EE",
@@ -1497,7 +1557,13 @@
       "permGranted": "Przyznano",
       "permMissing": "Wymagany dostęp",
       "btnGrantAccess": "Przyznaj",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Oczekiwanie na połączenie (Nostr P2P)...",
+      "stateReadyRelays": "Gotowy (przekaźniki: {open}/{total})",
+      "stateIncomingP2P": "Przychodzące żądanie P2P...",
+      "statePeerFound": "Znaleziono urządzenie, nawiązywanie WebRTC P2P...",
+      "stateConnected": "Bezpośrednie połączenie P2P aktywne",
+      "stateConnectionLost": "Utracono połączenie"
     },
     "tr": {
       "badgeServerless": "Sunucusuz • E2EE",
@@ -1624,7 +1690,13 @@
       "permGranted": "İzin Verildi",
       "permMissing": "İzin Gerekli",
       "btnGrantAccess": "İzin Ver",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Bağlantı bekleniyor (Nostr P2P)...",
+      "stateReadyRelays": "Hazır (röleler: {open}/{total})",
+      "stateIncomingP2P": "Gelen P2P isteği...",
+      "statePeerFound": "Cihaz bulundu, WebRTC P2P kuruluyor...",
+      "stateConnected": "Doğrudan P2P bağlantısı etkin",
+      "stateConnectionLost": "Bağlantı kesildi"
     },
     "ar": {
       "badgeServerless": "بدون خوادم • E2EE",
@@ -1751,7 +1823,13 @@
       "permGranted": "مسموح",
       "permMissing": "مطلوب إذن",
       "btnGrantAccess": "منح الإذن",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Waiting for connection (Nostr P2P)...",
+      "stateReadyRelays": "Ready (relays: {open}/{total})",
+      "stateIncomingP2P": "Incoming P2P request...",
+      "statePeerFound": "Device found, establishing WebRTC P2P...",
+      "stateConnected": "Direct P2P connection active",
+      "stateConnectionLost": "Connection lost"
     },
     "zh": {
       "badgeServerless": "无服务器 • 端到端加密",
@@ -1878,7 +1956,13 @@
       "permGranted": "已授权",
       "permMissing": "需要权限",
       "btnGrantAccess": "授予权限",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Waiting for connection (Nostr P2P)...",
+      "stateReadyRelays": "Ready (relays: {open}/{total})",
+      "stateIncomingP2P": "Incoming P2P request...",
+      "statePeerFound": "Device found, establishing WebRTC P2P...",
+      "stateConnected": "Direct P2P connection active",
+      "stateConnectionLost": "Connection lost"
     },
     "ja": {
       "badgeServerless": "サーバーレス • E2EE",
@@ -2005,7 +2089,13 @@
       "permGranted": "許可済み",
       "permMissing": "権限が必要",
       "btnGrantAccess": "許可する",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Waiting for connection (Nostr P2P)...",
+      "stateReadyRelays": "Ready (relays: {open}/{total})",
+      "stateIncomingP2P": "Incoming P2P request...",
+      "statePeerFound": "Device found, establishing WebRTC P2P...",
+      "stateConnected": "Direct P2P connection active",
+      "stateConnectionLost": "Connection lost"
     },
     "ko": {
       "badgeServerless": "서버리스 • E2EE",
@@ -2132,7 +2222,13 @@
       "permGranted": "허용됨",
       "permMissing": "권한 필요",
       "btnGrantAccess": "권한 허용",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Waiting for connection (Nostr P2P)...",
+      "stateReadyRelays": "Ready (relays: {open}/{total})",
+      "stateIncomingP2P": "Incoming P2P request...",
+      "statePeerFound": "Device found, establishing WebRTC P2P...",
+      "stateConnected": "Direct P2P connection active",
+      "stateConnectionLost": "Connection lost"
     },
     "hi": {
       "badgeServerless": "सर्वरलेस • E2EE",
@@ -2259,7 +2355,13 @@
       "permGranted": "अनुमत",
       "permMissing": "अनुमति आवश्यक",
       "btnGrantAccess": "अनुमति दें",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Waiting for connection (Nostr P2P)...",
+      "stateReadyRelays": "Ready (relays: {open}/{total})",
+      "stateIncomingP2P": "Incoming P2P request...",
+      "statePeerFound": "Device found, establishing WebRTC P2P...",
+      "stateConnected": "Direct P2P connection active",
+      "stateConnectionLost": "Connection lost"
     },
     "vi": {
       "badgeServerless": "Không máy chủ • E2EE",
@@ -2386,7 +2488,13 @@
       "permGranted": "Đã cấp quyền",
       "permMissing": "Cần cấp quyền",
       "btnGrantAccess": "Cấp quyền",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Waiting for connection (Nostr P2P)...",
+      "stateReadyRelays": "Ready (relays: {open}/{total})",
+      "stateIncomingP2P": "Incoming P2P request...",
+      "statePeerFound": "Device found, establishing WebRTC P2P...",
+      "stateConnected": "Direct P2P connection active",
+      "stateConnectionLost": "Connection lost"
     },
     "nl": {
       "badgeServerless": "Serverloos • E2EE",
@@ -2513,7 +2621,13 @@
       "permGranted": "Toegestaan",
       "permMissing": "Toestemming vereist",
       "btnGrantAccess": "Toestaan",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Waiting for connection (Nostr P2P)...",
+      "stateReadyRelays": "Ready (relays: {open}/{total})",
+      "stateIncomingP2P": "Incoming P2P request...",
+      "statePeerFound": "Device found, establishing WebRTC P2P...",
+      "stateConnected": "Direct P2P connection active",
+      "stateConnectionLost": "Connection lost"
     },
     "cs": {
       "badgeServerless": "Bez serverů • E2EE",
@@ -2640,7 +2754,13 @@
       "permGranted": "Povoleno",
       "permMissing": "Vyžaduje přístup",
       "btnGrantAccess": "Povolit",
-      "btnSwapCmdCtrl": "⌘ ↔ Ctrl"
+      "btnSwapCmdCtrl": "⌘ ↔ Ctrl",
+      "stateWaitingHost": "Waiting for connection (Nostr P2P)...",
+      "stateReadyRelays": "Ready (relays: {open}/{total})",
+      "stateIncomingP2P": "Incoming P2P request...",
+      "statePeerFound": "Device found, establishing WebRTC P2P...",
+      "stateConnected": "Direct P2P connection active",
+      "stateConnectionLost": "Connection lost"
     }
   }
 }
