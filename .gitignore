@@ -17,12 +17,10 @@ dist/
 *.aab
 .toolchain/
 
-# Node.js / Electron
-node_modules/
-desktop-windows/dist/
-desktop-windows/dist-electron/
-desktop-windows/release/
-npm-debug.log*
+# Rust / Cargo
+desktop-rust/target/
+target/
+Cargo.lock
 
 # Android / Gradle / IDE
 .gradle/

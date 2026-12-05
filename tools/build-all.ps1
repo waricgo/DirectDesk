@@ -7,19 +7,23 @@ $ToolchainDir = Join-Path $env:LOCALAPPDATA "DirectDeskBuild\toolchain"
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 New-Item -ItemType Directory -Force -Path $ToolchainDir | Out-Null
 
-Write-Host "=== [1/4] Testing & Building Windows Application (.exe) ===" -ForegroundColor Cyan
-$WinBuildDir = Join-Path $env:LOCALAPPDATA "DirectDeskBuild\src\desktop-windows"
-if (-not (Test-Path $WinBuildDir)) {
-  $WinBuildDir = Join-Path $RootDir "desktop-windows"
+Write-Host "=== [1/4] Testing & Building Pure Rust Windows Application (.exe) ===" -ForegroundColor Cyan
+$RustBuildDir = Join-Path $env:LOCALAPPDATA "DirectDeskBuild\src\desktop-rust"
+if (-not (Test-Path $RustBuildDir)) {
+  $RustBuildDir = Join-Path $RootDir "desktop-rust"
 }
 
-Push-Location $WinBuildDir
+$env:RUSTUP_HOME = Join-Path $ToolchainDir "rustup"
+$env:CARGO_HOME = Join-Path $ToolchainDir "cargo"
+$env:PATH = "$(Join-Path $ToolchainDir 'cargo\bin');$(Join-Path $ToolchainDir 'w64devkit\bin');$env:PATH"
+
+Push-Location $RustBuildDir
 try {
-  npm test
-  if ($LASTEXITCODE -ne 0) { throw "Windows unit tests failed" }
-  npm run build
-  if ($LASTEXITCODE -ne 0) { throw "Windows Electron build failed" }
-  Copy-Item -Force "release\DirectDesk-Windows-Portable.exe" (Join-Path $DistDir "DirectDesk-Windows-Portable.exe")
+  cargo test
+  if ($LASTEXITCODE -ne 0) { throw "Windows Rust unit tests failed" }
+  cargo build --release --target x86_64-pc-windows-gnu
+  if ($LASTEXITCODE -ne 0) { throw "Windows Rust release build failed" }
+  Copy-Item -Force "target\x86_64-pc-windows-gnu\release\directdesk.exe" (Join-Path $DistDir "DirectDesk-Windows-Portable.exe")
 } finally {
   Pop-Location
 }
