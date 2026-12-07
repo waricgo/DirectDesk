@@ -35,6 +35,12 @@ class UniversalHardwareEncoderFactory(
         return null
     }
 
+    private fun isH264HighProfileSupported(caps: MediaCodecInfo.CodecCapabilities): Boolean {
+        return caps.profileLevels?.any {
+            it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+        } == true
+    }
+
     override fun createEncoder(input: VideoCodecInfo): VideoEncoder? {
         val type = try {
             VideoCodecMimeType.valueOf(input.name.uppercase())
@@ -60,9 +66,9 @@ class UniversalHardwareEncoderFactory(
                 surfaceColor,
                 yuvColor,
                 input.params,
-                20, // periodic keyframe interval (seconds)
-                0,  // force keyframe interval ms (0 = disabled)
-                BaseBitrateAdjuster(),
+                2,    // 2s periodic IDR keyframe for crisp screen recovery
+                3000, // 3s safety-net forced IDR for vendor drivers
+                DynamicBitrateAdjuster(),
                 sharedContext,
             )
         } catch (_: Exception) {
@@ -72,29 +78,41 @@ class UniversalHardwareEncoderFactory(
 
     override fun getSupportedCodecs(): Array<VideoCodecInfo> {
         val supported = mutableListOf<VideoCodecInfo>()
-        // Prioritize H.264 first so Amlogic / TV boxes immediately negotiate hardware H.264
+        // Prioritize H.264 High Profile (then Constrained Baseline) so desktops get crisp text & UI
         val orderedTypes = listOf(
             VideoCodecMimeType.H264,
             VideoCodecMimeType.VP8,
             VideoCodecMimeType.VP9,
         )
         for (type in orderedTypes) {
-            if (findHardwareCodec(type) != null) {
-                if (type == VideoCodecMimeType.H264) {
+            val info = findHardwareCodec(type) ?: continue
+            if (type == VideoCodecMimeType.H264) {
+                val supportsHigh = try {
+                    isH264HighProfileSupported(info.getCapabilitiesForType(type.mimeType()))
+                } catch (_: Exception) {
+                    false
+                }
+                if (supportsHigh) {
                     supported.add(
                         VideoCodecInfo(
                             type.name,
-                            MediaCodecUtils.getCodecProperties(type, false),
-                        ),
-                    )
-                } else {
-                    supported.add(
-                        VideoCodecInfo(
-                            type.name,
-                            MediaCodecUtils.getCodecProperties(type, false),
+                            MediaCodecUtils.getCodecProperties(type, true),
                         ),
                     )
                 }
+                supported.add(
+                    VideoCodecInfo(
+                        type.name,
+                        MediaCodecUtils.getCodecProperties(type, false),
+                    ),
+                )
+            } else {
+                supported.add(
+                    VideoCodecInfo(
+                        type.name,
+                        MediaCodecUtils.getCodecProperties(type, false),
+                    ),
+                )
             }
         }
         return supported.toTypedArray()

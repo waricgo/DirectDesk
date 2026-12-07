@@ -23,6 +23,7 @@ mod nostr;
 mod opus_codec;
 mod platform;
 mod protocol;
+mod rtp_h264;
 mod updater;
 mod viewport;
 mod webrtc_session;

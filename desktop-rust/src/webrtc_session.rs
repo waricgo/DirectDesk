@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use uuid::Uuid;
-use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::interceptor_registry::{configure_rtcp_reports, configure_twcc_receiver_only};
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
@@ -17,6 +17,9 @@ use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::interceptor::nack::{
+    generator::Generator as NackGenerator, responder::Responder as NackResponder,
+};
 use webrtc::interceptor::registry::Registry;
 use webrtc::media::Sample;
 use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -24,13 +27,12 @@ use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
-use webrtc::rtp::codecs::h264::H264Packet;
-use webrtc::rtp::packetizer::Depacketizer;
+use webrtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
 use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RTPCodecType,
 };
 use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
-use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
+use webrtc::rtp_transceiver::{RTCPFeedback, RTCRtpTransceiverInit};
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
 
@@ -58,6 +60,7 @@ use crate::protocol::{
     ControlPacket, PlatformKind, ScreenInfo, SignalingPayload, StreamResolutionPreset,
     DEFAULT_STUN_SERVERS,
 };
+use crate::rtp_h264::{H264RtpReassembler, RtpVideoPacket};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthDecision {
@@ -125,8 +128,27 @@ pub type SharedLatestFrame = Arc<StdMutex<Option<DecodedRgbaFrame>>>;
 fn build_webrtc_api() -> Result<webrtc::api::API, String> {
     let mut m = MediaEngine::default();
 
-    // Register H.264 profiles exclusively for video so Android/Windows always negotiate H.264
+    // Register H.264 profiles with full NACK/PLI/REMB feedback for crisp zero-smear decoding
+    let video_rtcp_feedback = vec![
+        RTCPFeedback {
+            typ: "goog-remb".to_owned(),
+            parameter: "".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "ccm".to_owned(),
+            parameter: "fir".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: "".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: "pli".to_owned(),
+        },
+    ];
     let h264_profiles = [
+        (100, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032"),
         (102, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"),
         (104, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"),
         (106, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f"),
@@ -141,7 +163,7 @@ fn build_webrtc_api() -> Result<webrtc::api::API, String> {
                     clock_rate: 90000,
                     channels: 0,
                     sdp_fmtp_line: fmtp.to_owned(),
-                    rtcp_feedback: vec![],
+                    rtcp_feedback: video_rtcp_feedback.clone(),
                 },
                 payload_type: pt,
                 ..Default::default()
@@ -189,8 +211,17 @@ fn build_webrtc_api() -> Result<webrtc::api::API, String> {
     }
 
     let mut registry = Registry::new();
-    registry = register_default_interceptors(registry, &mut m)
-        .map_err(|e| format!("register interceptors failed: {e}"))?;
+    // Custom tuned NACK: skip 2-packet Wi-Fi jitter to avoid false bitrate drops,
+    // and request genuine missing packets every 20ms instead of stock 100ms
+    registry.add(Box::new(NackResponder::builder()));
+    registry.add(Box::new(
+        NackGenerator::builder()
+            .with_skip_last_n(2)
+            .with_interval(Duration::from_millis(20)),
+    ));
+    registry = configure_rtcp_reports(registry);
+    registry = configure_twcc_receiver_only(registry, &mut m)
+        .map_err(|e| format!("configure TWCC interceptor failed: {e}"))?;
 
     let mut setting = SettingEngine::default();
     setting.set_ice_timeouts(
@@ -1593,31 +1624,57 @@ async fn setup_client_pc(
             }
             let ssrc = track.ssrc();
 
-            // Request keyframe immediately + periodic PLI while waiting for first frame
+            // Request initial IDR + announce high receiver bandwidth headroom (16 Mbps REMB)
             let pc_w2 = pc_w.clone();
             let closed_pli = closed_c.clone();
             tokio::spawn(async move {
-                for delay_ms in [150u64, 600, 1500, 3000] {
+                for delay_ms in [100u64, 500, 1200] {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if closed_pli.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Some(pc_ref) = pc_w2.upgrade() {
+                        let _ = pc_ref
+                            .write_rtcp(&[
+                                Box::new(PictureLossIndication {
+                                    sender_ssrc: 0,
+                                    media_ssrc: ssrc,
+                                }),
+                                Box::new(ReceiverEstimatedMaximumBitrate {
+                                    sender_ssrc: 0,
+                                    bitrate: 16_000_000.0,
+                                    ssrcs: vec![ssrc],
+                                }),
+                            ])
+                            .await;
+                    }
+                }
+                while !closed_pli.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                     if closed_pli.load(Ordering::SeqCst) {
                         break;
                     }
                     if let Some(pc_ref) = pc_w2.upgrade() {
                         let _ = pc_ref
-                            .write_rtcp(&[Box::new(PictureLossIndication {
+                            .write_rtcp(&[Box::new(ReceiverEstimatedMaximumBitrate {
                                 sender_ssrc: 0,
-                                media_ssrc: ssrc,
+                                bitrate: 16_000_000.0,
+                                ssrcs: vec![ssrc],
                             })])
                             .await;
+                    } else {
+                        break;
                     }
                 }
             });
 
             // Dedicated OS thread for H.264 decoding
-            let (au_tx, mut au_rx) = tokio::sync::mpsc::channel::<(Vec<u8>, i64)>(4);
+            let (au_tx, mut au_rx) = tokio::sync::mpsc::channel::<(Vec<u8>, i64)>(32);
+            let decoder_need_kf = Arc::new(AtomicBool::new(false));
             let lf_dec = lf.clone();
             let f_cnt_dec = f_cnt.clone();
             let ctx_dec = ctx.clone();
+            let kf_dec = decoder_need_kf.clone();
             std::thread::spawn(move || {
                 let Ok(mut decoder) = H264Decoder::new() else {
                     return;
@@ -1634,43 +1691,67 @@ async fn setup_client_pc(
                         Ok(None) => {}
                         Err(_) => {
                             decoder.flush();
+                            kf_dec.store(true, Ordering::SeqCst);
                         }
                     }
                 }
             });
 
-            let mut depkt = H264Packet::default();
-            let mut au_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
-            let mut cur_ts: Option<u32> = None;
+            let mut reassembler = H264RtpReassembler::new();
+            let mut reorder_tick = tokio::time::interval(Duration::from_millis(15));
             let start = Instant::now();
+            let mut last_pli_sent = Instant::now() - Duration::from_secs(5);
 
             while !closed_c.load(Ordering::SeqCst) {
-                match track.read_rtp().await {
-                    Ok((rtp_pkt, _)) => {
-                        b_cnt.fetch_add(rtp_pkt.payload.len() as u64, Ordering::Relaxed);
-                        let pkt_ts = rtp_pkt.header.timestamp;
-                        if let Some(prev_ts) = cur_ts {
-                            if prev_ts != pkt_ts && !au_buf.is_empty() {
-                                let ts_100ns = (start.elapsed().as_nanos() / 100) as i64;
-                                let frame_data = std::mem::take(&mut au_buf);
-                                let _ = au_tx.try_send((frame_data, ts_100ns));
+                let out = tokio::select! {
+                    rtp_res = track.read_rtp() => {
+                        match rtp_res {
+                            Ok((rtp_pkt, _)) => {
+                                b_cnt.fetch_add(rtp_pkt.payload.len() as u64, Ordering::Relaxed);
+                                reassembler.push_packet(
+                                    RtpVideoPacket {
+                                        seq: rtp_pkt.header.sequence_number,
+                                        timestamp: rtp_pkt.header.timestamp,
+                                        marker: rtp_pkt.header.marker,
+                                        payload: rtp_pkt.payload,
+                                    },
+                                    Instant::now(),
+                                )
                             }
-                        }
-                        cur_ts = Some(pkt_ts);
-
-                        if let Ok(nal_bytes) = depkt.depacketize(&rtp_pkt.payload) {
-                            if !nal_bytes.is_empty() {
-                                au_buf.extend_from_slice(&nal_bytes);
-                            }
-                        }
-
-                        if rtp_pkt.header.marker && !au_buf.is_empty() {
-                            let ts_100ns = (start.elapsed().as_nanos() / 100) as i64;
-                            let frame_data = std::mem::take(&mut au_buf);
-                            let _ = au_tx.try_send((frame_data, ts_100ns));
+                            Err(_) => break,
                         }
                     }
-                    Err(_) => break,
+                    _ = reorder_tick.tick() => {
+                        reassembler.poll_timeouts(Instant::now())
+                    }
+                };
+
+                let mut need_pli = out.request_pli;
+                if decoder_need_kf.swap(false, Ordering::SeqCst) {
+                    reassembler.mark_decoder_error();
+                    need_pli = true;
+                }
+
+                for frame_data in out.frames {
+                    let ts_100ns = (start.elapsed().as_nanos() / 100) as i64;
+                    if au_tx.try_send((frame_data, ts_100ns)).is_err() {
+                        // Never skip individual P-frames mid-GOP: gate until clean IDR keyframe
+                        reassembler.mark_decoder_error();
+                        need_pli = true;
+                        break;
+                    }
+                }
+
+                if need_pli && last_pli_sent.elapsed() >= Duration::from_millis(250) {
+                    last_pli_sent = Instant::now();
+                    if let Some(pc_ref) = pc_w.upgrade() {
+                        let _ = pc_ref
+                            .write_rtcp(&[Box::new(PictureLossIndication {
+                                sender_ssrc: 0,
+                                media_ssrc: ssrc,
+                            })])
+                            .await;
+                    }
                 }
             }
         })

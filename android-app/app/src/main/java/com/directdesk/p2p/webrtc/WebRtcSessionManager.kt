@@ -692,11 +692,15 @@ class WebRtcSessionManager(
         val longEdge = maxOf(nativeScreenW, nativeScreenH).coerceAtLeast(1)
         val shortEdge = minOf(nativeScreenW, nativeScreenH).coerceAtLeast(1)
         val (scale, bitrateBps) = when (preset) {
-            "720p" -> minOf(1.0, 1280.0 / longEdge, 720.0 / shortEdge) to 4_000_000
-            "1080p" -> minOf(1.0, 1920.0 / longEdge, 1080.0 / shortEdge) to 8_000_000
-            "1440p" -> minOf(1.0, 2560.0 / longEdge, 1440.0 / shortEdge) to 10_000_000
-            "original" -> 1.0 to 12_000_000
-            else -> (if (longEdge > 1280) 1280.0 / longEdge else 1.0) to 6_000_000
+            "720p" -> minOf(1.0, 720.0 / shortEdge, 1600.0 / longEdge) to 6_000_000
+            "1080p" -> minOf(1.0, 1080.0 / shortEdge, 2400.0 / longEdge) to 12_000_000
+            "1440p" -> minOf(1.0, 1440.0 / shortEdge, 3200.0 / longEdge) to 16_000_000
+            "original" -> 1.0 to 20_000_000
+            else -> if (isAndroidTv()) {
+                minOf(1.0, 720.0 / shortEdge, 1280.0 / longEdge) to 6_000_000
+            } else {
+                minOf(1.0, 1080.0 / shortEdge, 2400.0 / longEdge) to 10_000_000
+            }
         }
         // Align to 16px multiples (required by Amlogic / Rockchip hardware H.264 encoders)
         val capW = (((nativeScreenW * scale).toInt() / 16) * 16).coerceAtLeast(320)
@@ -711,12 +715,8 @@ class WebRtcSessionManager(
             screenCapturer?.changeCaptureFormat(capW, capH, maxFps)
             val sender = localVideoSender ?: return
             val params = sender.parameters
-            params.degradationPreference = if (preset == "original") {
-                RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
-            } else {
-                RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
-            }
-            val minBitrate = (bitrateBps / 4).coerceAtLeast(1_000_000)
+            params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+            val minBitrate = (bitrateBps / 3).coerceAtLeast(2_000_000)
             for (enc in params.encodings) {
                 enc.minBitrateBps = minBitrate
                 enc.maxBitrateBps = bitrateBps
@@ -761,9 +761,10 @@ class WebRtcSessionManager(
         localVideoSender = sender
         try {
             val params = sender.parameters
-            params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
+            params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+            val minBitrate = (bitrateBps / 3).coerceAtLeast(2_000_000)
             for (enc in params.encodings) {
-                enc.minBitrateBps = 1_500_000
+                enc.minBitrateBps = minBitrate
                 enc.maxBitrateBps = bitrateBps
                 enc.maxFramerate = 60
             }
@@ -771,9 +772,10 @@ class WebRtcSessionManager(
         } catch (_: Exception) {
         }
 
+        val maxKbps = (bitrateBps / 1000).coerceAtLeast(2000)
         pc.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(sdp: SessionDescription) {
-                val tuned = SessionDescription(sdp.type, preferH264InSdp(sdp.description))
+                val tuned = SessionDescription(sdp.type, preferH264InSdp(sdp.description, maxKbps))
                 pc.setLocalDescription(SimpleSdpObserver(), tuned)
                 sendControl(
                     JSONObject().apply {
@@ -785,25 +787,57 @@ class WebRtcSessionManager(
         }, MediaConstraints())
     }
 
-    private fun preferH264InSdp(sdp: String): String {
+    private fun preferH264InSdp(sdp: String, maxBitrateKbps: Int): String {
         val lines = sdp.split("\r\n").toMutableList()
         val mVideoIdx = lines.indexOfFirst { it.startsWith("m=video ") }
         if (mVideoIdx < 0) return sdp
 
+        val videoSectionEnd = lines.withIndex()
+            .firstOrNull { (idx, l) -> idx > mVideoIdx && l.startsWith("m=") }
+            ?.index ?: lines.size
+
         val h264Pts = mutableListOf<String>()
         val ptRegex = Regex("^a=rtpmap:(\\d+) H264/", RegexOption.IGNORE_CASE)
-        for (line in lines) {
-            val m = ptRegex.find(line)
+        for (i in mVideoIdx until videoSectionEnd) {
+            val m = ptRegex.find(lines[i])
             if (m != null) h264Pts.add(m.groupValues[1])
         }
         if (h264Pts.isEmpty()) return sdp
 
         val parts = lines[mVideoIdx].split(" ")
-        if (parts.size <= 3) return sdp
-        val header = parts.take(3)
-        val payloads = parts.drop(3)
-        val reordered = h264Pts.filter { it in payloads } + payloads.filter { it !in h264Pts }
-        lines[mVideoIdx] = (header + reordered).joinToString(" ")
+        if (parts.size > 3) {
+            val header = parts.take(3)
+            val payloads = parts.drop(3)
+            val reordered = h264Pts.filter { it in payloads } + payloads.filter { it !in h264Pts }
+            lines[mVideoIdx] = (header + reordered).joinToString(" ")
+        }
+
+        // Set high start/min/max bitrates on all H.264 fmtp lines so Wi-Fi/LAN starts crisp immediately
+        val startKbps = maxBitrateKbps.coerceAtMost(6000)
+        val bweParams = "x-google-min-bitrate=2000;x-google-start-bitrate=$startKbps;x-google-max-bitrate=$maxBitrateKbps"
+        for (i in mVideoIdx until videoSectionEnd) {
+            val line = lines[i]
+            if (line.startsWith("a=fmtp:")) {
+                val pt = line.substringAfter("a=fmtp:").substringBefore(" ")
+                if (pt in h264Pts && !line.contains("x-google-start-bitrate")) {
+                    lines[i] = "$line;$bweParams"
+                }
+            }
+        }
+
+        // Remove any existing b=AS: inside m=video section and inject target b=AS after c=IN
+        var removedCount = 0
+        for (i in (videoSectionEnd - 1) downTo (mVideoIdx + 1)) {
+            if (lines[i].startsWith("b=AS:")) {
+                lines.removeAt(i)
+                removedCount++
+            }
+        }
+        val adjustedEnd = videoSectionEnd - removedCount
+        val cLineIdx = ((mVideoIdx + 1) until adjustedEnd).firstOrNull { lines[it].startsWith("c=") }
+        val insertAt = if (cLineIdx != null) cLineIdx + 1 else mVideoIdx + 1
+        lines.add(insertAt, "b=AS:$maxBitrateKbps")
+
         return lines.joinToString("\r\n")
     }
 
