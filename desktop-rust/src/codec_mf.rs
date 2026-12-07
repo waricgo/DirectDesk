@@ -499,7 +499,7 @@ impl MfH264Decoder {
 
     fn drain_outputs(&mut self) -> Result<Option<DecodedRgbaFrame>, String> {
         unsafe {
-            let mut latest: Option<DecodedRgbaFrame> = None;
+            let mut latest_sample: Option<(IMFSample, usize, usize, u32, u32)> = None;
             for _ in 0..8 {
                 let mut out_sample_opt: Option<IMFSample> = None;
                 if !self.mft_provides_samples {
@@ -524,28 +524,14 @@ impl MfH264Decoder {
                 let _out_events = ManuallyDrop::into_inner(buf_item.pEvents);
                 match res {
                     Ok(()) => {
-                        if let Some(sample_out) = out_sample.as_ref() {
-                            if let Ok(buf) = sample_out.ConvertToContiguousBuffer() {
-                                let mut p: *mut u8 = std::ptr::null_mut();
-                                let mut cur_len = 0u32;
-                                if buf.Lock(&mut p, None, Some(&mut cur_len)).is_ok() {
-                                    let slice =
-                                        std::slice::from_raw_parts(p, cur_len as usize);
-                                    let rgba = nv12_to_rgba(
-                                        slice,
-                                        self.stride,
-                                        self.coded_h as usize,
-                                        self.display_w as usize,
-                                        self.display_h as usize,
-                                    );
-                                    latest = Some(DecodedRgbaFrame {
-                                        width: self.display_w,
-                                        height: self.display_h,
-                                        rgba,
-                                    });
-                                    let _ = buf.Unlock();
-                                }
-                            }
+                        if let Some(sample_out) = out_sample {
+                            latest_sample = Some((
+                                sample_out,
+                                self.stride,
+                                self.coded_h as usize,
+                                self.display_w,
+                                self.display_h,
+                            ));
                         }
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
@@ -555,9 +541,42 @@ impl MfH264Decoder {
                     Err(e) => return Err(format!("Decoder ProcessOutput failed: {e}")),
                 }
             }
-            Ok(latest)
+
+            if let Some((sample_out, stride, coded_h, disp_w, disp_h)) = latest_sample {
+                if let Ok(buf) = sample_out.ConvertToContiguousBuffer() {
+                    let mut p: *mut u8 = std::ptr::null_mut();
+                    let mut cur_len = 0u32;
+                    if buf.Lock(&mut p, None, Some(&mut cur_len)).is_ok() {
+                        let slice = std::slice::from_raw_parts(p, cur_len as usize);
+                        let rgba = nv12_to_rgba(
+                            slice,
+                            stride,
+                            coded_h,
+                            disp_w as usize,
+                            disp_h as usize,
+                        );
+                        let _ = buf.Unlock();
+                        return Ok(Some(DecodedRgbaFrame {
+                            width: disp_w,
+                            height: disp_h,
+                            rgba,
+                        }));
+                    }
+                }
+            }
+            Ok(None)
         }
     }
+}
+
+#[inline(always)]
+fn write_yuv_to_rgba_pixel(dst: &mut [u8], y_byte: u8, r_uv: i32, g_uv: i32, b_uv: i32) {
+    let yv = (y_byte as i32 - 16).max(0);
+    let c = 298 * yv;
+    dst[0] = ((c + r_uv) >> 8).clamp(0, 255) as u8;
+    dst[1] = ((c + g_uv) >> 8).clamp(0, 255) as u8;
+    dst[2] = ((c + b_uv) >> 8).clamp(0, 255) as u8;
+    dst[3] = 255;
 }
 
 pub fn nv12_to_rgba(
@@ -568,34 +587,79 @@ pub fn nv12_to_rgba(
     disp_h: usize,
 ) -> Vec<u8> {
     let mut rgba = vec![255u8; disp_w * disp_h * 4];
+    if disp_w == 0 || disp_h == 0 || stride < disp_w || stride < 2 {
+        return rgba;
+    }
     let uv_offset = stride * coded_h;
+    let uv_rows = disp_h.div_ceil(2);
     if nv12.len() < uv_offset + stride * (disp_h / 2) {
         return rgba;
     }
     let y_plane = &nv12[..uv_offset];
     let uv_plane = &nv12[uv_offset..];
+    let max_uv_idx = stride - 2;
+    let row_bytes = disp_w * 4;
+    let even_w = disp_w & !1;
+    let even_h = disp_h & !1;
 
-    for y in 0..disp_h {
-        let y_row = &y_plane[y * stride..];
-        let uv_row = &uv_plane[(y / 2) * stride..];
-        let dst_row = &mut rgba[y * disp_w * 4..(y + 1) * disp_w * 4];
+    // Process 2x2 luma blocks per chroma pair for 4x fewer UV lookups
+    for y in (0..even_h).step_by(2) {
+        let uv_row_idx = (y / 2).min(uv_rows.saturating_sub(1));
+        let uv_start = uv_row_idx * stride;
+        if uv_start + stride > uv_plane.len() {
+            break;
+        }
+        let y_row0 = &y_plane[y * stride..y * stride + disp_w];
+        let y_row1 = &y_plane[(y + 1) * stride..(y + 1) * stride + disp_w];
+        let uv_row = &uv_plane[uv_start..uv_start + stride];
+        let (dst_top_all, dst_bot_all) =
+            rgba[y * row_bytes..(y + 2) * row_bytes].split_at_mut(row_bytes);
 
-        for x in 0..disp_w {
-            let yv = (y_row[x] as i32 - 16).max(0);
-            let uv_idx = (x & !1).min(stride.saturating_sub(2));
-            let u = uv_row[uv_idx] as i32 - 128;
-            let v = uv_row[uv_idx + 1] as i32 - 128;
-
-            let c = 298 * yv;
-            let r = ((c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+        let mut x = 0usize;
+        while x < even_w {
+            let u = uv_row[x] as i32 - 128;
+            let v = uv_row[x + 1] as i32 - 128;
+            let r_uv = 409 * v + 128;
+            let g_uv = -100 * u - 208 * v + 128;
+            let b_uv = 516 * u + 128;
 
             let o = x * 4;
-            dst_row[o] = r;
-            dst_row[o + 1] = g;
-            dst_row[o + 2] = b;
-            dst_row[o + 3] = 255;
+            write_yuv_to_rgba_pixel(&mut dst_top_all[o..o + 4], y_row0[x], r_uv, g_uv, b_uv);
+            write_yuv_to_rgba_pixel(&mut dst_top_all[o + 4..o + 8], y_row0[x + 1], r_uv, g_uv, b_uv);
+            write_yuv_to_rgba_pixel(&mut dst_bot_all[o..o + 4], y_row1[x], r_uv, g_uv, b_uv);
+            write_yuv_to_rgba_pixel(&mut dst_bot_all[o + 4..o + 8], y_row1[x + 1], r_uv, g_uv, b_uv);
+            x += 2;
+        }
+
+        if even_w < disp_w {
+            let uv_idx = even_w.min(max_uv_idx);
+            let u = uv_row[uv_idx] as i32 - 128;
+            let v = uv_row[uv_idx + 1] as i32 - 128;
+            let r_uv = 409 * v + 128;
+            let g_uv = -100 * u - 208 * v + 128;
+            let b_uv = 516 * u + 128;
+            let o = even_w * 4;
+            write_yuv_to_rgba_pixel(&mut dst_top_all[o..o + 4], y_row0[even_w], r_uv, g_uv, b_uv);
+            write_yuv_to_rgba_pixel(&mut dst_bot_all[o..o + 4], y_row1[even_w], r_uv, g_uv, b_uv);
+        }
+    }
+
+    if even_h < disp_h {
+        let uv_start = (even_h / 2) * stride;
+        if uv_start + stride <= uv_plane.len() {
+            let y_row = &y_plane[even_h * stride..even_h * stride + disp_w];
+            let uv_row = &uv_plane[uv_start..uv_start + stride];
+            let dst_row = &mut rgba[even_h * row_bytes..(even_h + 1) * row_bytes];
+            for x in 0..disp_w {
+                let uv_idx = (x & !1).min(max_uv_idx);
+                let u = uv_row[uv_idx] as i32 - 128;
+                let v = uv_row[uv_idx + 1] as i32 - 128;
+                let r_uv = 409 * v + 128;
+                let g_uv = -100 * u - 208 * v + 128;
+                let b_uv = 516 * u + 128;
+                let o = x * 4;
+                write_yuv_to_rgba_pixel(&mut dst_row[o..o + 4], y_row[x], r_uv, g_uv, b_uv);
+            }
         }
     }
     rgba
@@ -646,5 +710,30 @@ mod tests {
         // Verify dominant blue channel was preserved across H.264 encode/decode
         let center_idx = (((h / 2) * w + (w / 2)) * 4) as usize;
         assert!(frame.rgba[center_idx + 2] > 150);
+    }
+
+    #[test]
+    fn test_nv12_to_rgba_accuracy_and_odd_dims() {
+        // Pure neutral white-ish Y=235, U=128, V=128 -> R=255, G=255, B=255, A=255
+        let stride = 8usize;
+        let coded_h = 6usize;
+        let mut nv12 = vec![0u8; stride * coded_h + stride * (coded_h / 2)];
+        nv12[..stride * coded_h].fill(235);
+        nv12[stride * coded_h..].fill(128);
+
+        let even = nv12_to_rgba(&nv12, stride, coded_h, 8, 6);
+        assert_eq!(even.len(), 8 * 6 * 4);
+        assert!(even.chunks_exact(4).all(|px| px == [255, 255, 255, 255]));
+
+        // Saturated red chroma Y=81, U=90, V=240 on odd 7x5 dimensions
+        nv12[..stride * coded_h].fill(81);
+        for chunk in nv12[stride * coded_h..].chunks_exact_mut(2) {
+            chunk[0] = 90;
+            chunk[1] = 240;
+        }
+        let odd = nv12_to_rgba(&nv12, stride, coded_h, 7, 5);
+        assert_eq!(odd.len(), 7 * 5 * 4);
+        let last_px = &odd[(7 * 5 - 1) * 4..];
+        assert!(last_px[0] > 230 && last_px[1] < 25 && last_px[2] < 25 && last_px[3] == 255);
     }
 }

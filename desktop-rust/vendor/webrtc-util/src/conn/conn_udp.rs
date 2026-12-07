@@ -2,12 +2,15 @@ use tokio::net::UdpSocket;
 
 use super::*;
 
-/// Disable Windows `SIO_UDP_CONNRESET` (10054 / `WSAECONNRESET`) on UDP sockets
-/// so ICMP Port Unreachable from unreachable LAN/NAT peers never kills the ICE recv loop.
+/// Disable Windows `SIO_UDP_CONNRESET` (10054 / `WSAECONNRESET`) and enlarge UDP socket
+/// buffers so bursts of high-bitrate 1080p video packets over Wi-Fi do not drop in the OS kernel.
 #[cfg(windows)]
 pub(crate) fn configure_udp_socket(sock: &UdpSocket) {
     use std::os::windows::io::AsRawSocket;
     const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
 
     #[link(name = "ws2_32")]
     extern "system" {
@@ -21,6 +24,14 @@ pub(crate) fn configure_udp_socket(sock: &UdpSocket) {
             lpcbBytesReturned: *mut u32,
             lpOverlapped: *mut std::ffi::c_void,
             lpCompletionRoutine: *mut std::ffi::c_void,
+        ) -> i32;
+
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const std::ffi::c_char,
+            optlen: i32,
         ) -> i32;
     }
 
@@ -39,11 +50,46 @@ pub(crate) fn configure_udp_socket(sock: &UdpSocket) {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         );
+
+        for optname in [SO_RCVBUF, SO_SNDBUF] {
+            for size in [4 * 1024 * 1024_i32, 1024 * 1024_i32] {
+                if setsockopt(
+                    raw,
+                    SOL_SOCKET,
+                    optname,
+                    &size as *const i32 as *const std::ffi::c_char,
+                    std::mem::size_of::<i32>() as i32,
+                ) == 0
+                {
+                    break;
+                }
+            }
+        }
     }
 }
 
 #[cfg(not(windows))]
-pub(crate) fn configure_udp_socket(_sock: &UdpSocket) {}
+pub(crate) fn configure_udp_socket(sock: &UdpSocket) {
+    use std::os::unix::io::AsRawFd;
+    let fd = sock.as_raw_fd();
+    unsafe {
+        for optname in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+            for size in [4 * 1024 * 1024_i32, 1024 * 1024_i32] {
+                let val: libc::c_int = size as libc::c_int;
+                if libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    optname,
+                    &val as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                ) == 0
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
 
 fn is_transient_udp_recv_error(err: &std::io::Error) -> bool {
     matches!(

@@ -692,14 +692,14 @@ class WebRtcSessionManager(
         val longEdge = maxOf(nativeScreenW, nativeScreenH).coerceAtLeast(1)
         val shortEdge = minOf(nativeScreenW, nativeScreenH).coerceAtLeast(1)
         val (scale, bitrateBps) = when (preset) {
-            "720p" -> minOf(1.0, 720.0 / shortEdge, 1600.0 / longEdge) to 6_000_000
-            "1080p" -> minOf(1.0, 1080.0 / shortEdge, 2400.0 / longEdge) to 12_000_000
-            "1440p" -> minOf(1.0, 1440.0 / shortEdge, 3200.0 / longEdge) to 16_000_000
-            "original" -> 1.0 to 20_000_000
+            "720p" -> minOf(1.0, 720.0 / shortEdge, 1600.0 / longEdge) to 4_500_000
+            "1080p" -> minOf(1.0, 1080.0 / shortEdge, 2400.0 / longEdge) to 10_000_000
+            "1440p" -> minOf(1.0, 1440.0 / shortEdge, 3200.0 / longEdge) to 12_000_000
+            "original" -> 1.0 to 12_000_000
             else -> if (isAndroidTv()) {
-                minOf(1.0, 720.0 / shortEdge, 1280.0 / longEdge) to 6_000_000
+                minOf(1.0, 720.0 / shortEdge, 1280.0 / longEdge) to 5_000_000
             } else {
-                minOf(1.0, 1080.0 / shortEdge, 2400.0 / longEdge) to 10_000_000
+                minOf(1.0, 1080.0 / shortEdge, 2400.0 / longEdge) to 8_000_000
             }
         }
         // Align to 16px multiples (required by Amlogic / Rockchip hardware H.264 encoders)
@@ -716,7 +716,7 @@ class WebRtcSessionManager(
             val sender = localVideoSender ?: return
             val params = sender.parameters
             params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
-            val minBitrate = (bitrateBps / 3).coerceAtLeast(2_000_000)
+            val minBitrate = (bitrateBps / 4).coerceAtLeast(1_500_000)
             for (enc in params.encodings) {
                 enc.minBitrateBps = minBitrate
                 enc.maxBitrateBps = bitrateBps
@@ -762,7 +762,7 @@ class WebRtcSessionManager(
         try {
             val params = sender.parameters
             params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
-            val minBitrate = (bitrateBps / 3).coerceAtLeast(2_000_000)
+            val minBitrate = (bitrateBps / 4).coerceAtLeast(1_500_000)
             for (enc in params.encodings) {
                 enc.minBitrateBps = minBitrate
                 enc.maxBitrateBps = bitrateBps
@@ -812,9 +812,9 @@ class WebRtcSessionManager(
             lines[mVideoIdx] = (header + reordered).joinToString(" ")
         }
 
-        // Set high start/min/max bitrates on all H.264 fmtp lines so Wi-Fi/LAN starts crisp immediately
-        val startKbps = maxBitrateKbps.coerceAtMost(6000)
-        val bweParams = "x-google-min-bitrate=2000;x-google-start-bitrate=$startKbps;x-google-max-bitrate=$maxBitrateKbps"
+        // Set steady start/min/max bitrates on all H.264 fmtp lines without saturating Wi-Fi
+        val startKbps = maxBitrateKbps.coerceAtMost(4500)
+        val bweParams = "x-google-min-bitrate=1500;x-google-start-bitrate=$startKbps;x-google-max-bitrate=$maxBitrateKbps"
         for (i in mVideoIdx until videoSectionEnd) {
             val line = lines[i]
             if (line.startsWith("a=fmtp:")) {

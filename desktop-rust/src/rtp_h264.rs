@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-const MAX_REORDER_WAIT: Duration = Duration::from_millis(35);
-const MAX_REORDER_PACKETS: usize = 48;
+const MAX_REORDER_WAIT: Duration = Duration::from_millis(80);
+const MAX_REORDER_PACKETS: usize = 512;
 const ANNEX_B_START_CODE: &[u8] = &[0, 0, 0, 1];
 
 #[derive(Debug, Clone)]
@@ -90,6 +90,10 @@ impl H264RtpReassembler {
     pub fn mark_decoder_error(&mut self) {
         self.awaiting_keyframe = true;
         self.clear_active_au(true);
+    }
+
+    pub fn is_awaiting_keyframe(&self) -> bool {
+        self.awaiting_keyframe
     }
 
     pub fn push_packet(&mut self, pkt: RtpVideoPacket, now: Instant) -> ReassembleOutput {
@@ -603,8 +607,8 @@ mod tests {
         );
         assert!(o1.frames.is_empty());
 
-        // Advance past MAX_REORDER_WAIT (35ms)
-        let o_gap = r.poll_timeouts(t0 + Duration::from_millis(40));
+        // Advance past MAX_REORDER_WAIT (80ms)
+        let o_gap = r.poll_timeouts(t0 + Duration::from_millis(90));
         assert!(o_gap.request_pli);
         assert!(o_gap.frames.is_empty());
 
@@ -679,5 +683,64 @@ mod tests {
         );
         assert!(!o_wrap.request_pli);
         assert_eq!(o_wrap.frames.len(), 3);
+    }
+
+    #[test]
+    fn reorders_large_120_packet_idr_burst_without_overflow() {
+        let mut r = H264RtpReassembler::new();
+        let t0 = Instant::now();
+
+        let o_sps = r.push_packet(
+            RtpVideoPacket {
+                seq: 99,
+                timestamp: 5000,
+                marker: false,
+                payload: stap_a(&[&[0x67, 0x42, 0xe0, 0x1f], &[0x68, 0xce, 0x3c, 0x80]]),
+            },
+            t0,
+        );
+        assert!(o_sps.frames.is_empty());
+
+        let o_start = r.push_packet(
+            RtpVideoPacket {
+                seq: 100,
+                timestamp: 5000,
+                marker: false,
+                payload: fua(0x60, 5, true, false, &[0x10; 1200]),
+            },
+            t0,
+        );
+        assert!(!o_start.request_pli);
+
+        // seq 101 is delayed over Wi-Fi while seq 102..=219 arrive immediately in a burst
+        for seq in 102u16..=219 {
+            let is_end = seq == 219;
+            let o = r.push_packet(
+                RtpVideoPacket {
+                    seq,
+                    timestamp: 5000,
+                    marker: is_end,
+                    payload: fua(0x60, 5, false, is_end, &[0x20; 1200]),
+                },
+                t0 + Duration::from_millis(2),
+            );
+            assert!(!o.request_pli, "120-packet IDR burst must not overflow");
+            assert!(o.frames.is_empty());
+        }
+
+        // seq 101 arrives 30ms later via NACK / Wi-Fi jitter recovery
+        let o_recovered = r.push_packet(
+            RtpVideoPacket {
+                seq: 101,
+                timestamp: 5000,
+                marker: false,
+                payload: fua(0x60, 5, false, false, &[0x15; 1200]),
+            },
+            t0 + Duration::from_millis(30),
+        );
+        assert!(!o_recovered.request_pli);
+        assert_eq!(o_recovered.frames.len(), 1);
+        let (has_idr, has_sps, has_pps, _) = inspect_annex_b(&o_recovered.frames[0]);
+        assert!(has_idr && has_sps && has_pps);
     }
 }

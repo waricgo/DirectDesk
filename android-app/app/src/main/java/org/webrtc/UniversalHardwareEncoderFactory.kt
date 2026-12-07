@@ -59,6 +59,12 @@ class UniversalHardwareEncoderFactory(
                 caps,
             ) ?: return null
 
+            val bitrateAdjuster = if (info.name.startsWith("OMX.Exynos.", ignoreCase = true)) {
+                DynamicBitrateAdjuster()
+            } else {
+                BaseBitrateAdjuster()
+            }
+
             HardwareVideoEncoder(
                 MediaCodecWrapperFactoryImpl(),
                 info.name,
@@ -66,9 +72,9 @@ class UniversalHardwareEncoderFactory(
                 surfaceColor,
                 yuvColor,
                 input.params,
-                2,    // 2s periodic IDR keyframe for crisp screen recovery
-                3000, // 3s safety-net forced IDR for vendor drivers
-                DynamicBitrateAdjuster(),
+                5,      // 5s periodic IDR reduces Wi-Fi IDR burst spikes while RTCP PLI recovers packet loss
+                10_000, // 10s safety-net forced IDR for vendor drivers
+                bitrateAdjuster,
                 sharedContext,
             )
         } catch (_: Exception) {

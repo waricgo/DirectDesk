@@ -2,13 +2,25 @@ package com.directdesk.p2p.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Context
 import android.graphics.Path
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.DisplayMetrics
 import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import java.util.ArrayDeque
 
 class RemoteAssistService : AccessibilityService() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val gestureQueue = ArrayDeque<Pair<GestureDescription, Long>>()
+    private var gestureInFlight = false
+    private var watchdogRunnable: Runnable? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -25,17 +37,95 @@ class RemoteAssistService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        watchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        watchdogRunnable = null
+        gestureQueue.clear()
+        gestureInFlight = false
         if (instance === this) instance = null
     }
 
-    fun performTap(xNorm: Double, yNorm: Double, durationMs: Long = 60L) {
+    private fun getRealDisplaySize(): Pair<Int, Int> {
+        try {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            if (wm != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val bounds = wm.maximumWindowMetrics.bounds
+                    return bounds.width().coerceAtLeast(1) to bounds.height().coerceAtLeast(1)
+                } else {
+                    val dm = DisplayMetrics()
+                    @Suppress("DEPRECATION")
+                    wm.defaultDisplay.getRealMetrics(dm)
+                    return dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+                }
+            }
+        } catch (_: Exception) {
+        }
         val dm = resources.displayMetrics
-        val x = (xNorm.coerceIn(0.0, 1.0) * dm.widthPixels).toFloat()
-        val y = (yNorm.coerceIn(0.0, 1.0) * dm.heightPixels).toFloat()
+        return dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+    }
+
+    private fun enqueueGesture(gesture: GestureDescription, durationMs: Long) {
+        mainHandler.post {
+            while (gestureQueue.size >= 8) {
+                gestureQueue.removeFirst()
+            }
+            gestureQueue.addLast(gesture to durationMs)
+            drainGestureQueue()
+        }
+    }
+
+    private fun drainGestureQueue() {
+        if (gestureInFlight) return
+        val next = gestureQueue.pollFirst() ?: return
+        val (gesture, durMs) = next
+        gestureInFlight = true
+
+        val watchdog = Runnable {
+            watchdogRunnable = null
+            gestureInFlight = false
+            drainGestureQueue()
+        }
+        watchdogRunnable = watchdog
+        mainHandler.postDelayed(watchdog, durMs + 450L)
+
+        val accepted = dispatchGesture(
+            gesture,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    finishGesture(watchdog)
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    finishGesture(watchdog)
+                }
+            },
+            mainHandler,
+        )
+        if (!accepted) {
+            finishGesture(watchdog)
+        }
+    }
+
+    private fun finishGesture(watchdog: Runnable) {
+        if (watchdogRunnable === watchdog) {
+            mainHandler.removeCallbacks(watchdog)
+            watchdogRunnable = null
+        }
+        gestureInFlight = false
+        drainGestureQueue()
+    }
+
+    fun performTap(xNorm: Double, yNorm: Double, durationMs: Long = 85L) {
+        val (realW, realH) = getRealDisplaySize()
+        val maxX = (realW - 2).coerceAtLeast(1).toFloat()
+        val maxY = (realH - 2).coerceAtLeast(1).toFloat()
+        val x = (xNorm.coerceIn(0.0, 1.0) * realW).toFloat().coerceIn(1f, maxX)
+        val y = (yNorm.coerceIn(0.0, 1.0) * realH).toFloat().coerceIn(1f, maxY)
+        val dur = durationMs.coerceIn(60L, 1200L)
         val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(30L, 1200L))
+        val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, null, null)
+        enqueueGesture(gesture, dur)
     }
 
     fun performSwipe(
@@ -43,20 +133,23 @@ class RemoteAssistService : AccessibilityService() {
         y1Norm: Double,
         x2Norm: Double,
         y2Norm: Double,
-        durationMs: Long = 260L,
+        durationMs: Long = 220L,
     ) {
-        val dm = resources.displayMetrics
-        val x1 = (x1Norm.coerceIn(0.0, 1.0) * dm.widthPixels).toFloat()
-        val y1 = (y1Norm.coerceIn(0.0, 1.0) * dm.heightPixels).toFloat()
-        val x2 = (x2Norm.coerceIn(0.0, 1.0) * dm.widthPixels).toFloat()
-        val y2 = (y2Norm.coerceIn(0.0, 1.0) * dm.heightPixels).toFloat()
+        val (realW, realH) = getRealDisplaySize()
+        val maxX = (realW - 2).coerceAtLeast(1).toFloat()
+        val maxY = (realH - 2).coerceAtLeast(1).toFloat()
+        val x1 = (x1Norm.coerceIn(0.0, 1.0) * realW).toFloat().coerceIn(1f, maxX)
+        val y1 = (y1Norm.coerceIn(0.0, 1.0) * realH).toFloat().coerceIn(1f, maxY)
+        val x2 = (x2Norm.coerceIn(0.0, 1.0) * realW).toFloat().coerceIn(1f, maxX)
+        val y2 = (y2Norm.coerceIn(0.0, 1.0) * realH).toFloat().coerceIn(1f, maxY)
+        val dur = durationMs.coerceIn(80L, 1500L)
         val path = Path().apply {
             moveTo(x1, y1)
             lineTo(x2, y2)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(100L, 1500L))
+        val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, null, null)
+        enqueueGesture(gesture, dur)
     }
 
     fun performNavAction(action: String) {
@@ -99,7 +192,7 @@ class RemoteAssistService : AccessibilityService() {
         if (focused != null) {
             focused.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         } else {
-            performTap(0.5, 0.5, 60)
+            performTap(0.5, 0.5, 85L)
         }
     }
 

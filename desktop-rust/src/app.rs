@@ -86,7 +86,8 @@ pub struct DirectDeskApp {
     latest_frame: SharedLatestFrame,
     video_tex: Option<TextureHandle>,
     video_dims: (u32, u32),
-    touch_start: Option<(f64, f64, Instant)>,
+    touch_start: Option<(Pos2, f64, f64, Instant)>,
+    remote_mouse_down: bool,
     android_text: String,
     muted_audio: bool,
 
@@ -186,6 +187,7 @@ impl DirectDeskApp {
             video_tex: None,
             video_dims: (0, 0),
             touch_start: None,
+            remote_mouse_down: false,
             android_text: String::new(),
             muted_audio: false,
             zoom_override: None,
@@ -299,6 +301,8 @@ impl DirectDeskApp {
         self.video_tex = None;
         self.video_dims = (0, 0);
         self.viewer_info = None;
+        self.touch_start = None;
+        self.remote_mouse_down = false;
         self.stats = SessionStats::default();
         self.scroll_offset = Vec2::ZERO;
         self.client_state = Some(self.t("stateSearching"));
@@ -480,12 +484,16 @@ impl DirectDeskApp {
                     self.show_toast(reason);
                     self.client_state = None;
                     self.viewer_info = None;
+                    self.touch_start = None;
+                    self.remote_mouse_down = false;
                 }
                 UiEvent::ClientStats(st) => {
                     self.stats = st;
                 }
                 UiEvent::ClientClosed(reason) => {
                     self.viewer_info = None;
+                    self.touch_start = None;
+                    self.remote_mouse_down = false;
                     self.client_state = None;
                     self.client_handle = None;
                     self.video_tex = None;
@@ -861,6 +869,8 @@ impl DirectDeskApp {
                             h.close(Some(self.t("btnDisconnect")));
                         }
                         self.viewer_info = None;
+                        self.touch_start = None;
+                        self.remote_mouse_down = false;
                         self.client_state = None;
                     }
                 });
@@ -1100,12 +1110,19 @@ impl DirectDeskApp {
                         (x, y)
                     };
 
-                    if img_hovered && !self.hand_mode {
+                    if !self.hand_mode
+                        && (img_hovered
+                            || self.touch_start.is_some()
+                            || (!is_android && self.remote_mouse_down))
+                    {
                         let events = ui.input(|i| i.events.clone());
                         let mods = ui.input(|i| i.modifiers);
                         for ev in events {
                             match ev {
                                 egui::Event::PointerMoved(p) => {
+                                    if !img_hovered {
+                                        continue;
+                                    }
                                     if !is_android {
                                         let (x_norm, y_norm) = norm_of(p);
                                         h.send_control(ControlPacket::MouseMove {
@@ -1129,36 +1146,34 @@ impl DirectDeskApp {
                                     }
                                     let (x_norm, y_norm) = norm_of(pos);
                                     if is_android {
-                                        if pressed {
-                                            self.touch_start = Some((x_norm, y_norm, Instant::now()));
-                                        } else if let Some((sx, sy, ts)) = self.touch_start.take() {
-                                            let dist = ((x_norm - sx).powi(2)
-                                                + (y_norm - sy).powi(2))
-                                            .sqrt();
-                                            let elapsed = ts.elapsed().as_millis() as u64;
-                                            if dist > 0.025 {
-                                                h.send_control(ControlPacket::TouchGesture {
-                                                    action: "swipe".to_string(),
-                                                    points: vec![
-                                                        TouchPoint { x_norm: sx, y_norm: sy },
-                                                        TouchPoint { x_norm, y_norm },
-                                                    ],
-                                                    duration_ms: elapsed.clamp(180, 800),
-                                                });
-                                            } else {
-                                                h.send_control(ControlPacket::TouchGesture {
-                                                    action: if elapsed > 550 {
-                                                        "long_press"
-                                                    } else {
-                                                        "tap"
-                                                    }
-                                                    .to_string(),
-                                                    points: vec![TouchPoint { x_norm, y_norm }],
-                                                    duration_ms: if elapsed > 550 { 650 } else { 60 },
-                                                });
-                                            }
+                                        if button != PointerButton::Primary {
+                                            continue;
                                         }
-                                    } else {
+                                        if pressed {
+                                            if img_hovered && img_rect.contains(pos) {
+                                                self.touch_start =
+                                                    Some((pos, x_norm, y_norm, Instant::now()));
+                                            }
+                                        } else if let Some((start_pos, sx, sy, ts)) =
+                                            self.touch_start.take()
+                                        {
+                                            let pkt = classify_android_gesture(
+                                                start_pos,
+                                                pos,
+                                                sx,
+                                                sy,
+                                                x_norm,
+                                                y_norm,
+                                                ts.elapsed().as_millis() as u64,
+                                            );
+                                            h.send_control(pkt);
+                                        }
+                                    } else if (pressed && img_hovered && img_rect.contains(pos))
+                                        || (!pressed && (img_hovered || self.remote_mouse_down))
+                                    {
+                                        if button == PointerButton::Primary {
+                                            self.remote_mouse_down = pressed;
+                                        }
                                         let btn_str = match button {
                                             PointerButton::Secondary => "right",
                                             PointerButton::Middle => "middle",
@@ -1173,6 +1188,9 @@ impl DirectDeskApp {
                                     }
                                 }
                                 egui::Event::MouseWheel { delta, .. } => {
+                                    if !img_hovered {
+                                        continue;
+                                    }
                                     if mods.ctrl {
                                         self.adjust_zoom(
                                             if delta.y > 0.0 { 0.15 } else { -0.15 },
@@ -1202,6 +1220,9 @@ impl DirectDeskApp {
                                     }
                                 }
                                 egui::Event::Text(txt) => {
+                                    if !img_hovered {
+                                        continue;
+                                    }
                                     if !mods.ctrl && !mods.alt && !mods.mac_cmd && !txt.is_empty() {
                                         h.send_control(ControlPacket::TextInput { text: txt });
                                     }
@@ -1212,6 +1233,9 @@ impl DirectDeskApp {
                                     modifiers,
                                     ..
                                 } => {
+                                    if !img_hovered {
+                                        continue;
+                                    }
                                     if is_android {
                                         if !pressed {
                                             continue;
@@ -2335,4 +2359,126 @@ fn egui_key_to_dom_code(k: Key) -> Option<&'static str> {
         Key::Quote => "Quote",
         _ => return None,
     })
+}
+
+fn classify_android_gesture(
+    start_pos: Pos2,
+    end_pos: Pos2,
+    sx: f64,
+    sy: f64,
+    ex: f64,
+    ey: f64,
+    elapsed_ms: u64,
+) -> ControlPacket {
+    let px_dist = (end_pos - start_pos).length();
+    let norm_dist = ((ex - sx).powi(2) + (ey - sy).powi(2)).sqrt();
+    if px_dist > 12.0 && norm_dist > 0.015 {
+        ControlPacket::TouchGesture {
+            action: "swipe".to_string(),
+            points: vec![
+                TouchPoint {
+                    x_norm: sx,
+                    y_norm: sy,
+                },
+                TouchPoint {
+                    x_norm: ex,
+                    y_norm: ey,
+                },
+            ],
+            duration_ms: elapsed_ms.clamp(120, 600),
+        }
+    } else {
+        let is_long = elapsed_ms > 550;
+        ControlPacket::TouchGesture {
+            action: if is_long { "long_press" } else { "tap" }.to_string(),
+            points: vec![TouchPoint {
+                x_norm: sx,
+                y_norm: sy,
+            }],
+            duration_ms: if is_long { 650 } else { 85 },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_tremor_classifies_as_tap() {
+        let pkt = classify_android_gesture(
+            Pos2::new(200.0, 400.0),
+            Pos2::new(206.0, 403.0),
+            0.5,
+            0.5,
+            0.52,
+            0.505,
+            45,
+        );
+        match pkt {
+            ControlPacket::TouchGesture {
+                action,
+                points,
+                duration_ms,
+            } => {
+                assert_eq!(action, "tap");
+                assert_eq!(points.len(), 1);
+                assert!((points[0].x_norm - 0.5).abs() < 1e-6);
+                assert_eq!(duration_ms, 85);
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hold_classifies_as_long_press() {
+        let pkt = classify_android_gesture(
+            Pos2::new(150.0, 300.0),
+            Pos2::new(151.0, 301.0),
+            0.4,
+            0.6,
+            0.402,
+            0.601,
+            700,
+        );
+        match pkt {
+            ControlPacket::TouchGesture {
+                action,
+                points,
+                duration_ms,
+            } => {
+                assert_eq!(action, "long_press");
+                assert_eq!(points.len(), 1);
+                assert_eq!(duration_ms, 650);
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drag_into_black_margin_classifies_as_clamped_swipe() {
+        let pkt = classify_android_gesture(
+            Pos2::new(300.0, 400.0),
+            Pos2::new(620.0, 400.0),
+            0.5,
+            0.5,
+            1.0,
+            0.5,
+            90,
+        );
+        match pkt {
+            ControlPacket::TouchGesture {
+                action,
+                points,
+                duration_ms,
+            } => {
+                assert_eq!(action, "swipe");
+                assert_eq!(points.len(), 2);
+                assert!((points[0].x_norm - 0.5).abs() < 1e-6);
+                assert!((points[1].x_norm - 1.0).abs() < 1e-6);
+                assert_eq!(duration_ms, 120);
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+    }
 }

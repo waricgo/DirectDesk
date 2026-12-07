@@ -148,12 +148,13 @@ fn build_webrtc_api() -> Result<webrtc::api::API, String> {
         },
     ];
     let h264_profiles = [
-        (100, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032"),
+        (100, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f"),
         (102, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"),
-        (104, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"),
-        (106, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f"),
-        (108, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f"),
-        (110, "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f"),
+        (104, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032"),
+        (106, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"),
+        (108, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f"),
+        (110, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f"),
+        (112, "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f"),
     ];
     for (pt, fmtp) in h264_profiles {
         m.register_codec(
@@ -1698,7 +1699,7 @@ async fn setup_client_pc(
             });
 
             let mut reassembler = H264RtpReassembler::new();
-            let mut reorder_tick = tokio::time::interval(Duration::from_millis(15));
+            let mut reorder_tick = tokio::time::interval(Duration::from_millis(10));
             let start = Instant::now();
             let mut last_pli_sent = Instant::now() - Duration::from_secs(5);
 
@@ -1742,7 +1743,11 @@ async fn setup_client_pc(
                     }
                 }
 
-                if need_pli && last_pli_sent.elapsed() >= Duration::from_millis(250) {
+                let should_send_pli = (need_pli
+                    && last_pli_sent.elapsed() >= Duration::from_millis(150))
+                    || (reassembler.is_awaiting_keyframe()
+                        && last_pli_sent.elapsed() >= Duration::from_millis(450));
+                if should_send_pli {
                     last_pli_sent = Instant::now();
                     if let Some(pc_ref) = pc_w.upgrade() {
                         let _ = pc_ref
