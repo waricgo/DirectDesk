@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use uuid::Uuid;
-use webrtc::api::interceptor_registry::{configure_rtcp_reports, configure_twcc_receiver_only};
+use webrtc::api::interceptor_registry::configure_rtcp_reports;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
@@ -227,8 +227,6 @@ fn build_webrtc_api() -> Result<webrtc::api::API, String> {
             .with_interval(Duration::from_millis(10)),
     ));
     registry = configure_rtcp_reports(registry);
-    registry = configure_twcc_receiver_only(registry, &mut m)
-        .map_err(|e| format!("configure TWCC interceptor failed: {e}"))?;
 
     let mut setting = SettingEngine::default();
     setting.set_ice_timeouts(
@@ -1635,7 +1633,7 @@ async fn setup_client_pc(
             let pc_w2 = pc_w.clone();
             let closed_pli = closed_c.clone();
             tokio::spawn(async move {
-                for delay_ms in [100u64, 500, 1200] {
+                for delay_ms in [50u64, 250, 700] {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     if closed_pli.load(Ordering::SeqCst) {
                         return;
@@ -1657,7 +1655,7 @@ async fn setup_client_pc(
                     }
                 }
                 while !closed_pli.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                     if closed_pli.load(Ordering::SeqCst) {
                         break;
                     }

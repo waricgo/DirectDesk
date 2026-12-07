@@ -458,6 +458,7 @@ impl MfH264Decoder {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn decode_annex_b(
         &mut self,
         annex_b: &[u8],
@@ -603,6 +604,7 @@ fn write_yuv_to_rgba_pixel(dst: &mut [u8], y_byte: u8, r_uv: i32, g_uv: i32, b_u
     dst[3] = 255;
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn nv12_to_rgba(
     nv12: &[u8],
     stride: usize,

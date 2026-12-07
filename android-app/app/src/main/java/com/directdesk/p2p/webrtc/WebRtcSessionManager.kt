@@ -8,8 +8,11 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.media.AudioManager
 import android.media.projection.MediaProjection
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import com.directdesk.p2p.crypto.AuthRateLimiter
@@ -94,6 +97,8 @@ class WebRtcSessionManager(
     private var localVideoSender: RtpSender? = null
     private var nativeScreenW: Int = 1280
     private var nativeScreenH: Int = 720
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     private var remotePeerSessionId: String? = null
     private val pendingIce = mutableListOf<IceCandidate>()
@@ -119,6 +124,9 @@ class WebRtcSessionManager(
                 PeerConnectionFactory.initialize(
                     PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
                         .setEnableInternalTracer(false)
+                        .setFieldTrials(
+                            "WebRTC-Bwe-IgnoreDelayBasedBwe/Enabled/WebRTC-Pacer-DynamicPadding/Disabled/",
+                        )
                         .createInitializationOptions(),
                 )
                 factoryInitialized = true
@@ -708,6 +716,54 @@ class WebRtcSessionManager(
         return Triple(capW, capH, bitrateBps)
     }
 
+    private fun acquireLowLatencyLocks() {
+        try {
+            if (wifiLock == null) {
+                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                if (wm != null) {
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wm.createWifiLock(mode, "DirectDesk:LowLatencyWifi").apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            if (wakeLock == null) {
+                val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (pm != null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DirectDesk:Streaming").apply {
+                        setReferenceCounted(false)
+                        acquire(4 * 60 * 60 * 1000L)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseLowLatencyLocks() {
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {
+        } finally {
+            wifiLock = null
+        }
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {
+        } finally {
+            wakeLock = null
+        }
+    }
+
     private fun applyStreamConfig(preset: String, maxFps: Int) {
         try {
             val (capW, capH, bitrateBps) = computeCaptureConfig(preset)
@@ -716,7 +772,7 @@ class WebRtcSessionManager(
             val sender = localVideoSender ?: return
             val params = sender.parameters
             params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
-            val minBitrate = (bitrateBps / 4).coerceAtLeast(1_500_000)
+            val minBitrate = (bitrateBps / 3).coerceAtLeast(2_000_000)
             for (enc in params.encodings) {
                 enc.minBitrateBps = minBitrate
                 enc.maxBitrateBps = bitrateBps
@@ -731,6 +787,8 @@ class WebRtcSessionManager(
         val pc = peerConnection ?: return
         val f = factory ?: return
         val intent = mediaProjectionIntent ?: return
+
+        acquireLowLatencyLocks()
 
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val dm = DisplayMetrics()
@@ -762,7 +820,7 @@ class WebRtcSessionManager(
         try {
             val params = sender.parameters
             params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
-            val minBitrate = (bitrateBps / 4).coerceAtLeast(1_500_000)
+            val minBitrate = (bitrateBps / 3).coerceAtLeast(2_000_000)
             for (enc in params.encodings) {
                 enc.minBitrateBps = minBitrate
                 enc.maxBitrateBps = bitrateBps
@@ -789,6 +847,11 @@ class WebRtcSessionManager(
 
     private fun preferH264InSdp(sdp: String, maxBitrateKbps: Int): String {
         val lines = sdp.split("\r\n").toMutableList()
+        // Strip TWCC so Android relies on our 16 Mbps REMB + RTCP RR loss BWE instead of delay-based panic
+        lines.removeAll { l ->
+            l.contains("transport-cc", ignoreCase = true) ||
+                l.contains("draft-holmer-rmcat-transport-wide-cc", ignoreCase = true)
+        }
         val mVideoIdx = lines.indexOfFirst { it.startsWith("m=video ") }
         if (mVideoIdx < 0) return sdp
 
@@ -812,9 +875,9 @@ class WebRtcSessionManager(
             lines[mVideoIdx] = (header + reordered).joinToString(" ")
         }
 
-        // Set steady start/min/max bitrates on all H.264 fmtp lines without saturating Wi-Fi
-        val startKbps = maxBitrateKbps.coerceAtMost(4500)
-        val bweParams = "x-google-min-bitrate=1500;x-google-start-bitrate=$startKbps;x-google-max-bitrate=$maxBitrateKbps"
+        // Set steady high start/min/max bitrates so motion after idle never probes from ~300 kbps
+        val startKbps = maxBitrateKbps.coerceAtMost(8000)
+        val bweParams = "x-google-min-bitrate=2000;x-google-start-bitrate=$startKbps;x-google-max-bitrate=$maxBitrateKbps"
         for (i in mVideoIdx until videoSectionEnd) {
             val line = lines[i]
             if (line.startsWith("a=fmtp:")) {
@@ -875,6 +938,7 @@ class WebRtcSessionManager(
             localVideoTrack?.dispose()
             videoSource?.dispose()
             surfaceTextureHelper?.dispose()
+            releaseLowLatencyLocks()
             controlChannel?.close()
             fileChannel?.close()
             peerConnection?.close()
