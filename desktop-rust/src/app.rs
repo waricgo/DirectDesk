@@ -35,8 +35,8 @@ use crate::viewport::{
     DEFAULT_EDGE_DEADZONE, MAX_ZOOM, MIN_ZOOM,
 };
 use crate::webrtc_session::{
-    start_client_session, start_host_session, AuthDecision, IncomingAuthPrompt, PeerSessionHandle,
-    SessionConfig, SessionStats, SharedLatestFrame, UiEvent,
+    start_client_session, start_host_session, AuthDecision, IncomingAuthPrompt, LatestFrameSlot,
+    PeerSessionHandle, SessionConfig, SessionStats, SharedLatestFrame, UiEvent,
 };
 
 const BG_DARK: Color32 = Color32::from_rgb(11, 16, 27);
@@ -183,7 +183,7 @@ impl DirectDeskApp {
             client_state: None,
             viewer_info: None,
             stats: SessionStats::default(),
-            latest_frame: Arc::new(StdMutex::new(None)),
+            latest_frame: Arc::new(StdMutex::new(LatestFrameSlot::default())),
             video_tex: None,
             video_dims: (0, 0),
             touch_start: None,
@@ -296,7 +296,7 @@ impl DirectDeskApp {
             old.close(None);
         }
         if let Ok(mut g) = self.latest_frame.lock() {
-            *g = None;
+            g.latest = None;
         }
         self.video_tex = None;
         self.video_dims = (0, 0);
@@ -528,12 +528,17 @@ impl DirectDeskApp {
             }
         }
 
-        // Upload newest decoded RGBA frame to GPU texture (single-slot, zero lag)
+        // Upload newest decoded RGBA frame to GPU texture (single-slot, zero lag, recycled buffer)
         if self.viewer_info.is_some() {
-            let next_frame = self.latest_frame.lock().ok().and_then(|mut g| g.take());
+            let next_frame = self
+                .latest_frame
+                .lock()
+                .ok()
+                .and_then(|mut g| g.latest.take());
             if let Some(frame) = next_frame {
                 self.video_dims = (frame.width, frame.height);
-                let img = ColorImage::from_rgba_unmultiplied(
+                // All pixels have alpha = 255, so premultiplied upload skips per-pixel alpha math
+                let img = ColorImage::from_rgba_premultiplied(
                     [frame.width as usize, frame.height as usize],
                     &frame.rgba,
                 );
@@ -542,6 +547,11 @@ impl DirectDeskApp {
                 } else {
                     self.video_tex =
                         Some(ctx.load_texture("remote_screen", img, TextureOptions::LINEAR));
+                }
+                if let Ok(mut g) = self.latest_frame.lock() {
+                    if g.recycle.is_none() {
+                        g.recycle = Some(frame.rgba);
+                    }
                 }
             }
         }

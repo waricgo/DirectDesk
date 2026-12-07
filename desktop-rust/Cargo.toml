@@ -1,6 +1,6 @@
 [package]
 name = "directdesk"
-version = "2.1.3-alpha"
+version = "2.1.4-alpha"
 edition = "2021"
 description = "DirectDesk serverless P2P remote desktop & Android TV client (Pure Rust)"
 

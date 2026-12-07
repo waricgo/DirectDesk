@@ -123,7 +123,13 @@ pub struct SessionConfig {
     pub trusted_pub_keys: HashSet<String>,
 }
 
-pub type SharedLatestFrame = Arc<StdMutex<Option<DecodedRgbaFrame>>>;
+#[derive(Default)]
+pub struct LatestFrameSlot {
+    pub latest: Option<DecodedRgbaFrame>,
+    pub recycle: Option<Vec<u8>>,
+}
+
+pub type SharedLatestFrame = Arc<StdMutex<LatestFrameSlot>>;
 
 fn build_webrtc_api() -> Result<webrtc::api::API, String> {
     let mut m = MediaEngine::default();
@@ -148,11 +154,11 @@ fn build_webrtc_api() -> Result<webrtc::api::API, String> {
         },
     ];
     let h264_profiles = [
-        (100, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f"),
-        (102, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"),
-        (104, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032"),
-        (106, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"),
-        (108, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f"),
+        (100, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"),
+        (102, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f"),
+        (104, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"),
+        (106, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f"),
+        (108, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032"),
         (110, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f"),
         (112, "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f"),
     ];
@@ -213,12 +219,12 @@ fn build_webrtc_api() -> Result<webrtc::api::API, String> {
 
     let mut registry = Registry::new();
     // Custom tuned NACK: skip 2-packet Wi-Fi jitter to avoid false bitrate drops,
-    // and request genuine missing packets every 20ms instead of stock 100ms
+    // and request genuine missing packets every 10ms over low-latency LAN/Wi-Fi
     registry.add(Box::new(NackResponder::builder()));
     registry.add(Box::new(
         NackGenerator::builder()
             .with_skip_last_n(2)
-            .with_interval(Duration::from_millis(20)),
+            .with_interval(Duration::from_millis(10)),
     ));
     registry = configure_rtcp_reports(registry);
     registry = configure_twcc_receiver_only(registry, &mut m)
@@ -1669,8 +1675,8 @@ async fn setup_client_pc(
                 }
             });
 
-            // Dedicated OS thread for H.264 decoding
-            let (au_tx, mut au_rx) = tokio::sync::mpsc::channel::<(Vec<u8>, i64)>(32);
+            // Dedicated OS thread for zero-backlog H.264 decoding with batch catch-up & recycled buffers
+            let (au_tx, mut au_rx) = tokio::sync::mpsc::channel::<(Vec<u8>, i64)>(12);
             let decoder_need_kf = Arc::new(AtomicBool::new(false));
             let lf_dec = lf.clone();
             let f_cnt_dec = f_cnt.clone();
@@ -1680,26 +1686,59 @@ async fn setup_client_pc(
                 let Ok(mut decoder) = H264Decoder::new() else {
                     return;
                 };
-                while let Some((annex_b, ts_100ns)) = au_rx.blocking_recv() {
-                    match decoder.decode_annex_b(&annex_b, ts_100ns) {
-                        Ok(Some(frame)) => {
-                            if let Ok(mut guard) = lf_dec.lock() {
-                                *guard = Some(frame);
-                            }
-                            f_cnt_dec.fetch_add(1, Ordering::Relaxed);
-                            ctx_dec.request_repaint();
+                let mut batch: Vec<(Vec<u8>, i64)> = Vec::with_capacity(12);
+                while let Some(first) = au_rx.blocking_recv() {
+                    batch.clear();
+                    batch.push(first);
+                    while batch.len() < 12 {
+                        match au_rx.try_recv() {
+                            Ok(item) => batch.push(item),
+                            Err(_) => break,
                         }
-                        Ok(None) => {}
-                        Err(_) => {
-                            decoder.flush();
-                            kf_dec.store(true, Ordering::SeqCst);
+                    }
+                    let last_idx = batch.len() - 1;
+                    let mut recycle_buf = lf_dec.lock().ok().and_then(|mut g| g.recycle.take());
+                    for (idx, (annex_b, ts_100ns)) in batch.drain(..).enumerate() {
+                        let is_last = idx == last_idx;
+                        match decoder.decode_annex_b_into(
+                            &annex_b,
+                            ts_100ns,
+                            is_last,
+                            &mut recycle_buf,
+                        ) {
+                            Ok(Some(frame)) => {
+                                if let Ok(mut guard) = lf_dec.lock() {
+                                    if let Some(prev) = guard.latest.replace(frame) {
+                                        guard.recycle = Some(prev.rgba);
+                                    }
+                                }
+                                f_cnt_dec.fetch_add(1, Ordering::Relaxed);
+                                ctx_dec.request_repaint();
+                            }
+                            Ok(None) => {
+                                if !is_last {
+                                    f_cnt_dec.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Err(_) => {
+                                decoder.flush();
+                                kf_dec.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(unused) = recycle_buf {
+                        if let Ok(mut guard) = lf_dec.lock() {
+                            if guard.recycle.is_none() {
+                                guard.recycle = Some(unused);
+                            }
                         }
                     }
                 }
             });
 
             let mut reassembler = H264RtpReassembler::new();
-            let mut reorder_tick = tokio::time::interval(Duration::from_millis(10));
+            let mut reorder_tick = tokio::time::interval(Duration::from_millis(5));
             let start = Instant::now();
             let mut last_pli_sent = Instant::now() - Duration::from_secs(5);
 
@@ -2134,7 +2173,7 @@ mod tests {
 
         let (host_tx, mut host_rx) = mpsc::unbounded_channel();
         let (client_tx, mut client_rx) = mpsc::unbounded_channel();
-        let latest_frame: SharedLatestFrame = Arc::new(StdMutex::new(None));
+        let latest_frame: SharedLatestFrame = Arc::new(StdMutex::new(LatestFrameSlot::default()));
         let ctx = eframe::egui::Context::default();
 
         let host_h = start_host_session(host_cfg, host_tx, ctx.clone()).unwrap();

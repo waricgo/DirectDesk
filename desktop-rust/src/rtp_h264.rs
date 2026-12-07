@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-const MAX_REORDER_WAIT: Duration = Duration::from_millis(80);
+const MAX_REORDER_WAIT: Duration = Duration::from_millis(45);
 const MAX_REORDER_PACKETS: usize = 512;
 const ANNEX_B_START_CODE: &[u8] = &[0, 0, 0, 1];
 
@@ -607,8 +607,8 @@ mod tests {
         );
         assert!(o1.frames.is_empty());
 
-        // Advance past MAX_REORDER_WAIT (80ms)
-        let o_gap = r.poll_timeouts(t0 + Duration::from_millis(90));
+        // Advance past MAX_REORDER_WAIT (45ms)
+        let o_gap = r.poll_timeouts(t0 + Duration::from_millis(55));
         assert!(o_gap.request_pli);
         assert!(o_gap.frames.is_empty());
 

@@ -346,9 +346,13 @@ impl MfH264Decoder {
                 CoCreateInstance(&CLSID_CMS_H264_DECODER_MFT, None, CLSCTX_INPROC_SERVER)
                     .map_err(|e| format!("CoCreateInstance H264Decoder failed: {e}"))?;
 
-            // Enable low-latency 0-frame-reorder mode BEFORE setting media types
+            // Enable low-latency 0-frame-reorder mode BEFORE setting media types.
+            // CMSH264DecoderMFT requires CODECAPI_AVLowLatencyMode via ICodecAPI as VT_UI4 = 1.
             if let Ok(attrs) = mft.GetAttributes() {
                 let _ = attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1);
+            }
+            if let Ok(api) = mft.cast::<ICodecAPI>() {
+                let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(1u32));
             }
 
             let in_type: IMFMediaType =
@@ -459,6 +463,16 @@ impl MfH264Decoder {
         annex_b: &[u8],
         timestamp_100ns: i64,
     ) -> Result<Option<DecodedRgbaFrame>, String> {
+        self.decode_annex_b_into(annex_b, timestamp_100ns, true, &mut None)
+    }
+
+    pub fn decode_annex_b_into(
+        &mut self,
+        annex_b: &[u8],
+        timestamp_100ns: i64,
+        convert_rgba: bool,
+        recycle: &mut Option<Vec<u8>>,
+    ) -> Result<Option<DecodedRgbaFrame>, String> {
         if annex_b.is_empty() {
             return Ok(None);
         }
@@ -483,21 +497,25 @@ impl MfH264Decoder {
 
             if let Err(e) = self.mft.ProcessInput(0, &sample, 0) {
                 if e.code() == MF_E_NOTACCEPTING {
-                    latest = self.drain_outputs()?;
+                    latest = self.drain_outputs_into(convert_rgba, recycle)?;
                     let _ = self.mft.ProcessInput(0, &sample, 0);
                 } else {
                     return Err(format!("Decoder ProcessInput failed: {e}"));
                 }
             }
 
-            if let Some(frame) = self.drain_outputs()? {
+            if let Some(frame) = self.drain_outputs_into(convert_rgba, recycle)? {
                 latest = Some(frame);
             }
             Ok(latest)
         }
     }
 
-    fn drain_outputs(&mut self) -> Result<Option<DecodedRgbaFrame>, String> {
+    fn drain_outputs_into(
+        &mut self,
+        convert_rgba: bool,
+        recycle: &mut Option<Vec<u8>>,
+    ) -> Result<Option<DecodedRgbaFrame>, String> {
         unsafe {
             let mut latest_sample: Option<(IMFSample, usize, usize, u32, u32)> = None;
             for _ in 0..8 {
@@ -542,18 +560,24 @@ impl MfH264Decoder {
                 }
             }
 
+            if !convert_rgba {
+                return Ok(None);
+            }
+
             if let Some((sample_out, stride, coded_h, disp_w, disp_h)) = latest_sample {
                 if let Ok(buf) = sample_out.ConvertToContiguousBuffer() {
                     let mut p: *mut u8 = std::ptr::null_mut();
                     let mut cur_len = 0u32;
                     if buf.Lock(&mut p, None, Some(&mut cur_len)).is_ok() {
                         let slice = std::slice::from_raw_parts(p, cur_len as usize);
-                        let rgba = nv12_to_rgba(
+                        let mut rgba = recycle.take().unwrap_or_default();
+                        nv12_to_rgba_into(
                             slice,
                             stride,
                             coded_h,
                             disp_w as usize,
                             disp_h as usize,
+                            &mut rgba,
                         );
                         let _ = buf.Unlock();
                         return Ok(Some(DecodedRgbaFrame {
@@ -586,14 +610,30 @@ pub fn nv12_to_rgba(
     disp_w: usize,
     disp_h: usize,
 ) -> Vec<u8> {
-    let mut rgba = vec![255u8; disp_w * disp_h * 4];
+    let mut rgba = Vec::new();
+    nv12_to_rgba_into(nv12, stride, coded_h, disp_w, disp_h, &mut rgba);
+    rgba
+}
+
+pub fn nv12_to_rgba_into(
+    nv12: &[u8],
+    stride: usize,
+    coded_h: usize,
+    disp_w: usize,
+    disp_h: usize,
+    rgba: &mut Vec<u8>,
+) {
+    let needed = disp_w * disp_h * 4;
+    if rgba.len() != needed {
+        rgba.resize(needed, 255);
+    }
     if disp_w == 0 || disp_h == 0 || stride < disp_w || stride < 2 {
-        return rgba;
+        return;
     }
     let uv_offset = stride * coded_h;
     let uv_rows = disp_h.div_ceil(2);
     if nv12.len() < uv_offset + stride * (disp_h / 2) {
-        return rgba;
+        return;
     }
     let y_plane = &nv12[..uv_offset];
     let uv_plane = &nv12[uv_offset..];
@@ -662,7 +702,6 @@ pub fn nv12_to_rgba(
             }
         }
     }
-    rgba
 }
 
 #[cfg(test)]
@@ -735,5 +774,43 @@ mod tests {
         assert_eq!(odd.len(), 7 * 5 * 4);
         let last_px = &odd[(7 * 5 - 1) * 4..];
         assert!(last_px[0] > 230 && last_px[1] < 25 && last_px[2] < 25 && last_px[3] == 255);
+    }
+
+    #[test]
+    fn test_mf_h264_zero_frame_reorder_latency() {
+        let w = 640u32;
+        let h = 368u32;
+        let mut enc = MfH264Encoder::new(w, h, 30, 2_000_000).expect("create MF H264 encoder");
+        let mut dec = MfH264Decoder::new().expect("create MF H264 decoder");
+
+        let mut nv12 = vec![128u8; (w * h * 3 / 2) as usize];
+        nv12[..(w * h) as usize].fill(64);
+
+        let idr = enc.encode_nv12(&nv12, 0, true).expect("encode idr");
+        let mut recycle = Some(Vec::with_capacity((w * h * 4) as usize));
+        let f0 = dec
+            .decode_annex_b_into(&idr, 0, true, &mut recycle)
+            .expect("decode idr")
+            .expect("frame 0 (IDR) must decode immediately with 0-frame DPB delay");
+        assert_eq!(f0.width, w);
+        recycle = Some(f0.rgba);
+
+        // Drain-only catchup step (convert_rgba=false) returns None and preserves DPB references
+        nv12[..(w * h) as usize].fill(140);
+        let p1 = enc.encode_nv12(&nv12, 333_333, false).expect("encode p1");
+        let skipped = dec
+            .decode_annex_b_into(&p1, 333_333, false, &mut recycle)
+            .expect("decode p1 catchup");
+        assert!(skipped.is_none());
+
+        // Following frame converts using the recycled allocation immediately
+        nv12[..(w * h) as usize].fill(200);
+        let p2 = enc.encode_nv12(&nv12, 666_666, false).expect("encode p2");
+        let f2 = dec
+            .decode_annex_b_into(&p2, 666_666, true, &mut recycle)
+            .expect("decode p2")
+            .expect("frame 2 (P-frame) must decode immediately 1-in-1-out");
+        assert_eq!(f2.width, w);
+        assert_eq!(f2.height, h);
     }
 }

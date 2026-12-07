@@ -84,7 +84,7 @@ class UniversalHardwareEncoderFactory(
 
     override fun getSupportedCodecs(): Array<VideoCodecInfo> {
         val supported = mutableListOf<VideoCodecInfo>()
-        // Prioritize H.264 High Profile (then Constrained Baseline) so desktops get crisp text & UI
+        // Prioritize H.264 Constrained Baseline (42e01f: 0 DPB reorder delay) before High Profile
         val orderedTypes = listOf(
             VideoCodecMimeType.H264,
             VideoCodecMimeType.VP8,
@@ -93,6 +93,12 @@ class UniversalHardwareEncoderFactory(
         for (type in orderedTypes) {
             val info = findHardwareCodec(type) ?: continue
             if (type == VideoCodecMimeType.H264) {
+                supported.add(
+                    VideoCodecInfo(
+                        type.name,
+                        MediaCodecUtils.getCodecProperties(type, false),
+                    ),
+                )
                 val supportsHigh = try {
                     isH264HighProfileSupported(info.getCapabilitiesForType(type.mimeType()))
                 } catch (_: Exception) {
@@ -106,12 +112,6 @@ class UniversalHardwareEncoderFactory(
                         ),
                     )
                 }
-                supported.add(
-                    VideoCodecInfo(
-                        type.name,
-                        MediaCodecUtils.getCodecProperties(type, false),
-                    ),
-                )
             } else {
                 supported.add(
                     VideoCodecInfo(

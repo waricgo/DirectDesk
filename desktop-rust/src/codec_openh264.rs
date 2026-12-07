@@ -99,22 +99,41 @@ impl H264Decoder {
     pub fn decode_annex_b(
         &mut self,
         annex_b: &[u8],
-        _timestamp_100ns: i64,
+        timestamp_100ns: i64,
     ) -> Result<Option<DecodedRgbaFrame>, String> {
-        let mut latest: Option<DecodedRgbaFrame> = None;
+        self.decode_annex_b_into(annex_b, timestamp_100ns, true, &mut None)
+    }
+
+    pub fn decode_annex_b_into(
+        &mut self,
+        annex_b: &[u8],
+        _timestamp_100ns: i64,
+        convert_rgba: bool,
+        recycle: &mut Option<Vec<u8>>,
+    ) -> Result<Option<DecodedRgbaFrame>, String> {
+        let mut latest_frame: Option<DecodedRgbaFrame> = None;
         for nal in nal_units(annex_b) {
             if let Ok(Some(yuv)) = self.inner.decode(nal) {
+                if !convert_rgba {
+                    continue;
+                }
                 let (w, h) = yuv.dimensions();
-                let mut rgba = vec![0u8; yuv.rgba8_len()];
+                let needed = yuv.rgba8_len();
+                let mut rgba = recycle.take().unwrap_or_default();
+                if rgba.len() != needed {
+                    rgba.resize(needed, 0);
+                }
                 yuv.write_rgba8(&mut rgba);
-                latest = Some(DecodedRgbaFrame {
+                if let Some(prev) = latest_frame.replace(DecodedRgbaFrame {
                     width: w as u32,
                     height: h as u32,
                     rgba,
-                });
+                }) {
+                    *recycle = Some(prev.rgba);
+                }
             }
         }
-        Ok(latest)
+        Ok(latest_frame)
     }
 
     pub fn flush(&mut self) {
