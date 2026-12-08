@@ -29,3 +29,9 @@ Cargo.lock
 *.iml
 .DS_Store
 Thumbs.db
+
+# Local screen recordings & captures
+*.mp4
+*.mkv
+*.avi
+*.mov

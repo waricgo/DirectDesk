@@ -1,33 +1,102 @@
-# DirectDesk — Бессерверный P2P удалённый доступ (Windows + macOS + Linux + Android / TV)
+# DirectDesk
 
-Полностью автономное кроссплатформенное приложение удалённого рабочего стола и удалённой поддержки устройств на **чистом Rust** и **Kotlin/Android** без собственных серверов:
+**Serverless P2P Remote Desktop & Android / Android TV Support — Pure Rust + Kotlin**
 
-- **0 собственных серверов**: поиск устройств по 9-значному коду через распределённый пул публичных Nostr-релеев (`kind: 25950`, сообщения только в памяти без сохранения на диск, сквозное шифрование `ECDH P-256 + HKDF + AES-256-GCM`).
-- **Нативный P2P-канал WebRTC (DTLS-SRTP) на всех платформах**:
-  - **Windows** (`DirectDesk-Windows-Portable.exe`): DXGI Desktop Duplication + аппаратный H.264 через Media Foundation + системный звук WASAPI Loopback / Opus 48 кГц стерео + `SendInput` + глобальный стоп `Ctrl+Alt+Shift+Esc`.
-  - **macOS Universal** (`DirectDesk-macOS-Universal.dmg` — Apple Silicon `arm64` + Intel `x86_64`): CoreGraphics 10-bit/Retina-safe захват + встроенный OpenH264 + `CGEvent` ввод + системный звук при наличии BlackHole/Loopback + быстрый переключатель `⌘ ↔ Ctrl` и проверка прав macOS.
-  - **Linux x86_64** (`DirectDesk-Linux-x86_64.AppImage`): полноценная поддержка **X11** (`x11rb` RandR + XTest) и **Wayland** (XDG `RemoteDesktop` + `ScreenCast` Portal с запоминанием `restore_token` + PipeWire) + OpenH264 + системный звук `parec` / Opus.
-  - **Android / Android TV** (`DirectDesk-Android-Universal.apk`): MediaProjection H.264 + `AccessibilityService` ввод / пульт Android TV.
-- **Продуманный просмотр**: режимы `Вписать`, `По высоте`, `1:1`, `Умный экран`, полосы прокрутки, `✋ Рука` / средняя кнопка / `Space + ЛКМ`, кнопки быстрого перехода `1/3 · 2/3 · 3/3` (NVIDIA Surround / Ultrawide), span на несколько мониторов, смена разрешения на лету (`Auto`, `720p`, `1080p`, `1440p`, `Оригинал`), общий буфер обмена, передача файлов (SHA-256), 20 языков и встроенное автообновление по ОС.
-- **Защита доступа**:
-  - постоянный ключ устройства `ECDSA P-256` и белый список «Доверенных устройств»;
-  - постоянный пароль на базе `PBKDF2-HMAC-SHA256` (600 000 итераций) + `HMAC Challenge-Response` внутри зашифрованного канала;
-  - автоматическая блокировка перебора после 5 неверных попыток на 5 минут.
+[![Release](https://img.shields.io/github/v/release/waricgo/DirectDesk?include_prereleases&style=flat-square)](https://github.com/waricgo/DirectDesk/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20%2F%20TV-brightgreen?style=flat-square)](#downloads)
 
-## Релизные сборки (`GitHub Releases` / `dist/`)
+> **[Читать на русском (README.ru.md)](README.ru.md)**
 
-- `DirectDesk-Windows-Portable.exe` — автономный бинарник для Windows x64 (без установки и внешних DLL).
-- `DirectDesk-macOS-Universal.dmg` — единый `.dmg` для macOS (Apple Silicon `arm64` + Intel `x86_64`, macOS 11+).
-- `DirectDesk-Linux-x86_64.AppImage` — портативный AppImage для дистрибутивов Linux x86_64 (X11 и Wayland).
-- `DirectDesk-Android-Universal.apk` — единый APK для Android и Android TV (`armeabi-v7a`, `arm64-v8a`, `x86_64`).
+DirectDesk is a lightweight, zero-server, end-to-end encrypted peer-to-peer remote desktop and device assistance application. Connect across **Windows**, **macOS**, **Linux (X11 & Wayland)**, and **Android / Android TV** using a simple **9-digit device code** — no accounts, no cloud subscriptions, and no central relay servers.
 
-## Быстрая настройка
+---
 
-1. **Windows / Linux / macOS**: запустите DirectDesk — сразу покажется 9-значный код. На macOS при первом запуске выдайте разрешения **Запись экрана** и **Accessibility** по кнопкам на главном экране. На Wayland при первом подключении выберите экран в системном окне портала — дальнейшие сессии восстановятся через сохранённый токен.
-2. **Android / Android TV**: установите `DirectDesk-Android-Universal.apk`, включите **Спецвозможности** для DirectDesk, задайте постоянный пароль и нажмите **«Включить приём подключений»** *(опционально `tools\tv-setup-helper.bat` для автоприёма на Android TV)*.
-3. **Подключение**: введите 9-значный код удалённого устройства и пароль (или подтвердите запрос на удалённом экране). Между Windows/Linux и macOS в тулбаре доступна кнопка `⌘ ↔ Ctrl` для автоматической подмены горячих клавиш.
+## Highlights
 
-## Экстренное отключение
+- **Zero Central Servers**: Peer discovery uses ephemeral in-memory Nostr relays (`NIP-01 kind: 25950`) with end-to-end encrypted signaling (`ECDH P-256 + HKDF-SHA256 + AES-256-GCM`). Custom Nostr relays and TURN servers can be configured in Settings.
+- **Direct P2P WebRTC (DTLS-SRTP)**: Ultra-low-latency H.264 video (up to 60 FPS) + 48 kHz stereo Opus system audio + ordered input, clipboard sync, and SHA-256 verified P2P file transfer.
+- **Native Pure Rust Desktop Client**: Single portable binary (~8–13 MB) with zero external runtime dependencies.
+- **Smart Multi-Monitor & Ultrawide Viewer**:
+  - `Fit`, `Fit Height`, `1:1` + smooth zoom (`25%–300%`), and `Smart Screen` (Edge-Pan / Follow-Mouse).
+  - Automatic `1/3 · 2/3 · 3/3` segment jumps for ultrawide / NVIDIA Surround displays, multi-monitor window span, Hand-Pan (`Space + Drag` / Middle click), and live quality presets (`Auto`, `720p`, `1080p`, `1440p`, `Original`).
+- **20 Languages & Verified Auto-Updater**: Instant runtime language switching (including RTL Arabic) and built-in SHA-256 verified updates across all desktop OSes and Android.
+- **Defense-in-Depth Security**: Persistent `ECDSA P-256` device identity, trusted-peer allowlist, optional `PBKDF2-HMAC-SHA256` (600,000 iterations) permanent password with HMAC challenge-response, 5-attempt / 5-minute lockout, and instant kill switch (`Ctrl + Alt + Shift + Esc`).
 
-- **На Windows / macOS / Linux**: кнопка **«Завершить сеанс»** на зелёном баннере или комбинация `Ctrl + Alt + Shift + Esc`.
-- **На Android / Android TV**: кнопка **«Завершить»** в шторке уведомлений или **«Остановить приём»** в приложении.
+---
+
+## Downloads
+
+Download the latest binaries and verify checksums (`SHA256SUMS.txt`) from **[GitHub Releases](https://github.com/waricgo/DirectDesk/releases)**:
+
+| Platform | Asset | Notes |
+| --- | --- | --- |
+| **Windows (x64)** | `DirectDesk-Windows-Portable.exe` | Portable single `.exe` (DXGI Desktop Duplication, Media Foundation H.264, WASAPI Loopback audio, zero external DLLs) |
+| **macOS (Universal)** | `DirectDesk-macOS-Universal.dmg` | Apple Silicon (`arm64`) + Intel (`x86_64`), macOS 11+ (CoreGraphics, OpenH264, `CGEvent`, `⌘ ↔ Ctrl` toggle) |
+| **Linux (x86_64)** | `DirectDesk-Linux-x86_64.AppImage` | Portable AppImage supporting both **X11** (`x11rb` RandR/XTest) and **Wayland** (`ashpd` XDG RemoteDesktop + ScreenCast Portal + PipeWire) + `parec` audio |
+| **Android / Android TV** | `DirectDesk-Android-Universal.apk` | Universal ABI (`arm64-v8a`, `armeabi-v7a`, `x86_64`), MediaProjection H.264, Accessibility touch/D-Pad control, Leanback TV UI |
+
+---
+
+## Quick Start
+
+### Windows
+1. Download and run `DirectDesk-Windows-Portable.exe`.
+2. Share your **9-digit code** (or enter a remote device's 9-digit code to connect).
+
+### Linux (`AppImage` — X11 & Wayland)
+```bash
+chmod +x DirectDesk-Linux-x86_64.AppImage
+./DirectDesk-Linux-x86_64.AppImage
+```
+- **No FUSE2 installed (e.g. Ubuntu 22.04 / 24.04 / Arch)?** Run without installing FUSE:
+  ```bash
+  ./DirectDesk-Linux-x86_64.AppImage --appimage-extract-and-run
+  ```
+- **Wayland**: On the first incoming session, approve screen/input sharing in the system XDG Desktop Portal dialog (DirectDesk saves the `restore_token` so future sessions reconnect automatically). Ensure `pipewire` and `gstreamer` (`gst-launch-1.0` + `pipewiresrc`) are installed for Wayland host capture.
+- **Audio**: System audio capture on Linux uses `parec @DEFAULT_MONITOR@` (PulseAudio / PipeWire-Pulse).
+
+### macOS
+1. Open `DirectDesk-macOS-Universal.dmg` and drag **DirectDesk** to Applications.
+2. On first launch, grant **Screen Recording** and **Accessibility** permissions using the quick-open buttons on the home screen.
+3. For cross-OS sessions (macOS ↔ Windows/Linux), toggle **`⌘ ↔ Ctrl`** in the viewer toolbar.
+
+### Android / Android TV
+1. Install `DirectDesk-Android-Universal.apk`.
+2. Enable **Accessibility Service** for DirectDesk (for remote touch / D-Pad control), optionally set a permanent password, and tap **Start Hosting**.
+3. For unattended Android TV boxes, see `tools/tv-setup-helper.bat`.
+
+---
+
+## Emergency Disconnect
+
+- **Windows / macOS / Linux**: Click **End Session** on the green host banner or press **`Ctrl + Alt + Shift + Esc`** globally.
+- **Android / Android TV**: Tap **Stop** in the active notification or **Stop Hosting** in the app.
+
+---
+
+## Building from Source
+
+### Desktop (`desktop-rust/`)
+Requires Rust stable (`1.80+`) and static `libopus` (`tools/build-opus.sh` on macOS/Linux, or MinGW64 CMake on Windows — see [.github/workflows/release.yml](.github/workflows/release.yml) for exact CI build steps):
+```bash
+cd desktop-rust
+cargo test
+cargo build --release
+```
+
+### Android (`android-app/`)
+Requires JDK 17, Android SDK (API 34), and Gradle 8.7:
+```bash
+cd android-app
+gradle testDebugUnitTest assembleRelease
+```
+
+---
+
+## Security, Privacy & Legal
+
+- **Authorized Use Only**: DirectDesk is intended strictly for authorized remote access and personal device assistance with explicit owner consent. See [SECURITY.md](SECURITY.md) for our cryptographic architecture, privacy guarantee (zero telemetry / zero central servers), and vulnerability reporting policy.
+- **License**: Released under the **[MIT License](LICENSE)**.
+- **Third-Party Notices**: See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for attributions and license notices (`webrtc-util`, `libopus`, `OpenH264`, `libwebrtc`, Rust & Android dependencies).
+- **Contributing**: Pull requests and platform feedback are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).

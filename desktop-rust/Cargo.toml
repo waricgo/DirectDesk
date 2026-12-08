@@ -2,6 +2,10 @@
 name = "directdesk"
 version = "2.1.5-alpha"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/waricgo/DirectDesk"
+homepage = "https://github.com/waricgo/DirectDesk"
+readme = "../README.md"
 description = "DirectDesk serverless P2P remote desktop & Android TV client (Pure Rust)"
 
 [dependencies]
