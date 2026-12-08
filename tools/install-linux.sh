@@ -1,11 +1,11 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
 # DirectDesk Linux Installer (.deb for Ubuntu/Debian, .AppImage fallback for other distros)
-# Usage:
+# Works with both `sh` (dash) and `bash`:
+#   sh DirectDesk-Linux-Install.sh
 #   bash DirectDesk-Linux-Install.sh
-#   bash DirectDesk-Linux-Install.sh --portable
-#   curl -fsSL https://raw.githubusercontent.com/waricgo/DirectDesk/main/tools/install-linux.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/waricgo/DirectDesk/main/tools/install-linux.sh | sh
 
 REPO="waricgo/DirectDesk"
 API_URL="https://api.github.com/repos/${REPO}/releases"
@@ -31,12 +31,12 @@ if [ "$ARCH" != "x86_64" ] && [ "$ARCH" != "amd64" ]; then
 fi
 
 fetch_to_file() {
-  local url="$1"
-  local dest="$2"
+  _url="$1"
+  _dest="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fL --retry 3 --retry-delay 2 -A "DirectDesk-Installer" -o "$dest" "$url"
+    curl -fL --retry 3 --retry-delay 2 -A "DirectDesk-Installer" -o "$_dest" "$_url"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dest" "$url"
+    wget -qO "$_dest" "$_url"
   else
     echo "Error: curl or wget is required." >&2
     exit 1
@@ -44,6 +44,7 @@ fetch_to_file() {
 }
 
 TMP_DIR="$(mktemp -d)"
+chmod 755 "$TMP_DIR"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 USE_DEB=0
@@ -86,7 +87,6 @@ if [ -n "$RELEASE_INFO" ]; then
   ASSET_URL="$(printf '%s\n' "$RELEASE_INFO" | sed -n '2p')"
   SHA_URL="$(printf '%s\n' "$RELEASE_INFO" | sed -n '3p')"
 else
-  # Pure POSIX fallback if python3 is unavailable
   ASSET_URL="$(grep -oE "\"browser_download_url\"[[:space:]]*:[[:space:]]*\"[^\"]*/${TARGET_ASSET}\"" "$RELEASES_JSON" | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/')"
   if [ -z "$ASSET_URL" ]; then
     echo "Error: Could not find ${TARGET_ASSET} in GitHub Releases." >&2
@@ -99,19 +99,22 @@ fi
 echo "==> Downloading ${TARGET_ASSET} (${TAG_NAME})..."
 PKG_PATH="${TMP_DIR}/${TARGET_ASSET}"
 fetch_to_file "$ASSET_URL" "$PKG_PATH"
+chmod 644 "$PKG_PATH"
 
-if [ -n "${SHA_URL:-}" ] && command -v sha256sum >/dev/null 2>&1; then
-  echo "==> Verifying SHA-256 checksum..."
-  SHA_FILE="${TMP_DIR}/SHA256SUMS.txt"
-  if fetch_to_file "$SHA_URL" "$SHA_FILE" 2>/dev/null; then
-    EXPECTED_SHA="$(grep -i "${TARGET_ASSET}" "$SHA_FILE" | awk '{print tolower($1)}' | head -n 1 || true)"
-    if [ -n "$EXPECTED_SHA" ]; then
-      ACTUAL_SHA="$(sha256sum "$PKG_PATH" | awk '{print tolower($1)}')"
-      if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-        echo "Error: SHA-256 mismatch! Expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}" >&2
-        exit 1
+if [ -n "$SHA_URL" ]; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    echo "==> Verifying SHA-256 checksum..."
+    SHA_FILE="${TMP_DIR}/SHA256SUMS.txt"
+    if fetch_to_file "$SHA_URL" "$SHA_FILE" 2>/dev/null; then
+      EXPECTED_SHA="$(grep -i "$TARGET_ASSET" "$SHA_FILE" | head -n 1 | awk '{print $1}' | tr 'A-Z' 'a-z' || true)"
+      if [ -n "$EXPECTED_SHA" ]; then
+        ACTUAL_SHA="$(sha256sum "$PKG_PATH" | awk '{print $1}' | tr 'A-Z' 'a-z')"
+        if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+          echo "Error: SHA-256 mismatch! Expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}" >&2
+          exit 1
+        fi
+        echo "    SHA-256 OK (${ACTUAL_SHA})"
       fi
-      echo "    SHA-256 OK (${ACTUAL_SHA})"
     fi
   fi
 fi
@@ -121,6 +124,9 @@ if [ "$USE_DEB" -eq 1 ]; then
   if [ "$(id -u)" -eq 0 ]; then
     apt-get update -qq || true
     apt-get install -y "$PKG_PATH"
+  elif [ -r /dev/tty ]; then
+    sudo apt-get update -qq </dev/tty || true
+    sudo apt-get install -y "$PKG_PATH" </dev/tty
   else
     sudo apt-get update -qq || true
     sudo apt-get install -y "$PKG_PATH"
@@ -145,7 +151,9 @@ Categories=Network;RemoteAccess;Utility;
 StartupWMClass=DirectDesk
 Terminal=false
 EOF
-  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" || true
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$APP_DIR" || true
+  fi
 
   echo ""
   echo "DirectDesk ${TAG_NAME} installed to ${BIN_DIR}/directdesk"
