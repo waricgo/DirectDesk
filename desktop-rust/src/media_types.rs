@@ -27,11 +27,13 @@ impl MonitorDescriptor {
     }
 }
 
+#[derive(Clone)]
 pub struct CapturedBgra {
     pub width: u32,
     pub height: u32,
     pub stride: usize,
     pub data: Vec<u8>,
+    pub is_duplicate: bool,
 }
 
 #[derive(Debug, Clone)]

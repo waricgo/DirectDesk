@@ -184,6 +184,10 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
 #[allow(dead_code)]
 pub fn update_wayland_restore_token(token: &str) -> Result<(), String> {
     let mut cfg = load_or_init_config();
-    cfg.wayland_restore_token = Some(token.to_string());
+    cfg.wayland_restore_token = if token.trim().is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    };
     save_config(&cfg)
 }

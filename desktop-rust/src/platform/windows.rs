@@ -48,4 +48,10 @@ pub fn request_screen_permission() {}
 pub fn request_input_permission() {}
 
 #[allow(dead_code)]
-pub fn on_host_session_ended() {}
+pub fn on_host_session_ended() {
+    set_selected_display_id(None);
+}
+
+pub fn take_last_capture_error() -> Option<String> {
+    None
+}

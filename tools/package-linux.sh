@@ -111,7 +111,7 @@ Architecture: amd64
 Installed-Size: ${INSTALLED_KB}
 Maintainer: DirectDesk Contributors <https://github.com/waricgo/DirectDesk>
 Depends: libc6 (>= 2.31), libgcc-s1, libgl1, libegl1, libx11-6, libxrandr2, libxi6, libxcursor1, libxkbcommon0, libwayland-client0, libasound2 | libasound2t64
-Recommends: pipewire, gstreamer1.0-pipewire, gstreamer1.0-tools, pulseaudio-utils, xdg-desktop-portal
+Recommends: pipewire, gstreamer1.0-pipewire, gstreamer1.0-tools, gstreamer1.0-plugins-base, pulseaudio-utils, xdg-desktop-portal
 Homepage: https://github.com/waricgo/DirectDesk
 Description: Serverless P2P remote desktop & Android TV client
  DirectDesk is a lightweight peer-to-peer remote desktop and device support

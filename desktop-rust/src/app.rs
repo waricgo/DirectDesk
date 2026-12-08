@@ -108,6 +108,7 @@ pub struct DirectDeskApp {
     // Notifications & file transfer
     file_status: Option<(String, Instant)>,
     toast: Option<(String, Instant)>,
+    file_dialog_open: Arc<AtomicBool>,
 
     // Settings / Password / Update modals
     show_settings: bool,
@@ -204,6 +205,7 @@ impl DirectDeskApp {
             cached_perms: check_permissions(),
             file_status: None,
             toast: None,
+            file_dialog_open: Arc::new(AtomicBool::new(false)),
             show_settings: false,
             new_password: String::new(),
             turn_url,
@@ -491,6 +493,13 @@ impl DirectDeskApp {
                     self.stats = st;
                 }
                 UiEvent::ClientClosed(reason) => {
+                    if self.is_fullscreen {
+                        self.is_fullscreen = false;
+                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                    }
+                    if let Ok(mut g) = self.latest_frame.lock() {
+                        g.latest = None;
+                    }
                     self.viewer_info = None;
                     self.touch_start = None;
                     self.remote_mouse_down = false;
@@ -849,16 +858,30 @@ impl DirectDeskApp {
                     }
 
                     if styled_small_button(ui, &self.t("btnSendFile"), false, false).clicked() {
-                        if let Some(path) = rfd::FileDialog::new().pick_file() {
-                            if let Ok(bytes) = std::fs::read(&path) {
-                                let name = path
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("file.bin")
-                                    .to_string();
-                                if let Some(h) = &self.client_handle {
-                                    h.send_file(name, bytes);
-                                }
+                        if let Some(h) = self.client_handle.clone() {
+                            if self
+                                .file_dialog_open
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                            {
+                                let open_flag = self.file_dialog_open.clone();
+                                std::thread::spawn(move || {
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        move || {
+                                            if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                                if let Ok(bytes) = std::fs::read(&path) {
+                                                    let name = path
+                                                        .file_name()
+                                                        .and_then(|s| s.to_str())
+                                                        .unwrap_or("file.bin")
+                                                        .to_string();
+                                                    h.send_file(name, bytes);
+                                                }
+                                            }
+                                        },
+                                    ));
+                                    open_flag.store(false, Ordering::SeqCst);
+                                });
                             }
                         }
                     }
@@ -878,6 +901,12 @@ impl DirectDeskApp {
                         if let Some(h) = self.client_handle.take() {
                             h.close(Some(self.t("btnDisconnect")));
                         }
+                        if let Ok(mut g) = self.latest_frame.lock() {
+                            g.latest = None;
+                        }
+                        self.video_tex = None;
+                        self.video_dims = (0, 0);
+                        self.hand_mode = false;
                         self.viewer_info = None;
                         self.touch_start = None;
                         self.remote_mouse_down = false;
@@ -2033,11 +2062,22 @@ impl DirectDeskApp {
 
 impl eframe::App for DirectDeskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let _rt_guard = self.rt.enter();
         self.drain_events(ctx);
         if self.viewer_info.is_some() || self.client_state.is_some() {
             self.render_viewer(ctx);
         } else {
             self.render_dashboard(ctx);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _rt_guard = self.rt.enter();
+        if let Some(h) = self.client_handle.take() {
+            h.close(None);
+        }
+        if let Some(h) = self.host_handle.take() {
+            h.close(None);
         }
     }
 }

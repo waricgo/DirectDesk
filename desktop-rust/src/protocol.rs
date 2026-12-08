@@ -85,18 +85,19 @@ impl StreamResolutionPreset {
     pub fn max_height(self) -> Option<u32> {
         match self {
             Self::P720 => Some(720),
-            Self::P1080 => Some(1080),
-            Self::P1440 | Self::Auto => Some(1440),
+            Self::Auto | Self::P1080 => Some(1080),
+            Self::P1440 => Some(1440),
             Self::Original => None,
         }
     }
 
     pub fn target_bitrate_bps(self) -> u32 {
         match self {
-            Self::P720 => 4_000_000,
-            Self::P1080 | Self::Auto => 8_000_000,
-            Self::P1440 => 12_000_000,
-            Self::Original => 16_000_000,
+            Self::P720 => 2_500_000,
+            Self::Auto => 4_500_000,
+            Self::P1080 => 6_500_000,
+            Self::P1440 => 10_000_000,
+            Self::Original => 14_000_000,
         }
     }
 }

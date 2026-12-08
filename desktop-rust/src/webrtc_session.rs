@@ -21,20 +21,23 @@ use webrtc::interceptor::nack::{
     generator::Generator as NackGenerator, responder::Responder as NackResponder,
 };
 use webrtc::interceptor::registry::Registry;
-use webrtc::media::Sample;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use webrtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
+use webrtc::rtp::codecs::h264::H264Payloader;
+use webrtc::rtp::packetizer::{new_packetizer, Packetizer};
+use webrtc::rtp::sequence::new_random_sequencer;
 use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RTPCodecType,
 };
 use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 use webrtc::rtp_transceiver::{RTCPFeedback, RTCRtpTransceiverInit};
+use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
-use webrtc::track::track_local::TrackLocal;
+use webrtc::track::track_local::{TrackLocal, TrackLocalWriter};
 
 use crate::config::{TrustedPeer, TurnConfig};
 use crate::crypto::{
@@ -53,7 +56,8 @@ use crate::platform::{
     current_platform, enumerate_monitors, get_selected_monitor, inject_key_event,
     inject_mouse_button, inject_mouse_move, inject_mouse_wheel, inject_text,
     on_host_session_ended, run_host_audio_loop, set_control_authorized, set_selected_display_id,
-    spawn_client_audio_player, write_clipboard_text, H264Decoder, H264Encoder, ScreenCapturer,
+    spawn_client_audio_player, take_last_capture_error, write_clipboard_text, H264Decoder,
+    H264Encoder, ScreenCapturer,
 };
 use crate::nostr::{NostrSignalingClient, SignalingEvent, SignalingRole};
 use crate::protocol::{
@@ -334,6 +338,7 @@ impl HostCaptureControl {
 
 #[derive(Clone)]
 pub struct PeerSessionHandle {
+    rt: tokio::runtime::Handle,
     control_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
     ctrl_tx: mpsc::UnboundedSender<ControlPacket>,
     dc_open_notify: Arc<Notify>,
@@ -350,6 +355,7 @@ pub struct PeerSessionHandle {
 
 impl PeerSessionHandle {
     fn new(
+        rt: tokio::runtime::Handle,
         sig: NostrSignalingClient,
         ui_tx: mpsc::UnboundedSender<UiEvent>,
         role: SignalingRole,
@@ -364,7 +370,7 @@ impl PeerSessionHandle {
         let dc_w = control_dc.clone();
         let notify_w = dc_open_notify.clone();
         let closed_w = closed.clone();
-        tokio::spawn(async move {
+        rt.spawn(async move {
             while let Some(pkt) = ctrl_rx.recv().await {
                 if closed_w.load(Ordering::SeqCst) {
                     break;
@@ -394,6 +400,7 @@ impl PeerSessionHandle {
         });
 
         Self {
+            rt,
             control_dc,
             ctrl_tx,
             dc_open_notify,
@@ -426,7 +433,7 @@ impl PeerSessionHandle {
 
     pub fn send_file(&self, name: String, data: Vec<u8>) {
         let this = self.clone();
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             let transfer_id = Uuid::new_v4().to_string();
             let sha256 = sha256_hex(&data);
             let size = data.len() as u64;
@@ -459,12 +466,13 @@ impl PeerSessionHandle {
             on_host_session_ended();
         }
         let this = self.clone();
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             if let Some(dc) = this.control_dc.lock().await.take() {
                 if let Ok(txt) = serde_json::to_string(&ControlPacket::SessionBye {
                     reason: reason.clone(),
                 }) {
                     let _ = dc.send_text(txt).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
                 }
                 let _ = dc.close().await;
             }
@@ -497,13 +505,21 @@ pub fn start_host_session(
     let (sig, mut sig_rx) =
         NostrSignalingClient::start(SignalingRole::Host, &cfg.my_device_id, cfg.relays.clone())?;
 
-    let handle = PeerSessionHandle::new(sig.clone(), ui_tx.clone(), SignalingRole::Host, false);
+    let rt = crate::platform::tokio_handle()
+        .ok_or_else(|| "Tokio runtime unavailable".to_string())?;
+    let handle = PeerSessionHandle::new(
+        rt.clone(),
+        sig.clone(),
+        ui_tx.clone(),
+        SignalingRole::Host,
+        false,
+    );
 
     let _ = ui_tx.send(UiEvent::HostState(tr(&cfg.lang, "stateWaitingHost")));
     egui_ctx.request_repaint();
 
     let h = handle.clone();
-    tokio::spawn(async move {
+    rt.spawn(async move {
         let rate_limiter = Arc::new(Mutex::new(AuthRateLimiter::new(5, 5 * 60 * 1000)));
         let host_state = Arc::new(Mutex::new(HostAuthState::default()));
         let active_transfers: Arc<Mutex<HashMap<String, FileReassembler>>> =
@@ -737,7 +753,7 @@ async fn ensure_host_pc(
                 RTCPeerConnectionState::Disconnected => {
                     // Allow brief transient ICE glitches to recover before dropping session
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(6)).await;
+                        tokio::time::sleep(Duration::from_secs(3)).await;
                         if h_c.closed.load(Ordering::SeqCst) {
                             return;
                         }
@@ -1125,7 +1141,7 @@ async fn start_host_media_tracks_and_renegotiate(
     h: &PeerSessionHandle,
     pc: &Arc<RTCPeerConnection>,
 ) -> Result<(), String> {
-    let track = Arc::new(TrackLocalStaticSample::new(
+    let track = Arc::new(TrackLocalStaticRTP::new(
         RTCRtpCodecCapability {
             mime_type: MIME_TYPE_H264.to_owned(),
             clock_rate: 90000,
@@ -1198,18 +1214,25 @@ async fn start_host_media_tracks_and_renegotiate(
         .map_err(|e| format!("set_local_description renegotiate failed: {e}"))?;
     h.send_control(ControlPacket::RenegotiateOffer { sdp });
 
-    // Dedicated OS thread for screen capture + H.264 low-latency encoding
+    // Dedicated OS thread for screen capture + H.264 low-latency encoding + smooth RTP pacing
     let ctrl = h.capture_ctrl.clone();
-    let rt_handle = tokio::runtime::Handle::current();
+    let rt_handle = h.rt.clone();
+    let ui_tx_cap = h.ui_tx.clone();
     std::thread::spawn(move || {
-        run_host_capture_encode_loop(ctrl, track, rt_handle);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = rt_handle.enter();
+            run_host_capture_encode_loop(ctrl, track, rt_handle.clone(), ui_tx_cap);
+        }));
     });
 
     // Dedicated OS thread for system loopback capture + 48 kHz stereo Opus encoding
     let stop_audio = h.closed.clone();
-    let rt_audio = tokio::runtime::Handle::current();
+    let rt_audio = h.rt.clone();
     std::thread::spawn(move || {
-        run_host_audio_loop(stop_audio, audio_track, rt_audio);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = rt_audio.enter();
+            run_host_audio_loop(stop_audio, audio_track, rt_audio.clone());
+        }));
     });
 
     Ok(())
@@ -1217,15 +1240,28 @@ async fn start_host_media_tracks_and_renegotiate(
 
 fn run_host_capture_encode_loop(
     ctrl: Arc<HostCaptureControl>,
-    track: Arc<TrackLocalStaticSample>,
+    track: Arc<TrackLocalStaticRTP>,
     rt: tokio::runtime::Handle,
+    ui_tx: mpsc::UnboundedSender<UiEvent>,
 ) {
     let mut capturer = ScreenCapturer::new(get_selected_monitor());
     let mut encoder: Option<H264Encoder> = None;
+    let mut packetizer = new_packetizer(
+        1200,
+        0,
+        0,
+        Box::new(H264Payloader::default()),
+        Box::new(new_random_sequencer()),
+        90_000,
+    );
     let mut active_preset = ctrl.preset();
     let mut active_fps = ctrl.max_fps.load(Ordering::SeqCst).clamp(15, 60);
+    let mut last_src_dims: (u32, u32) = (0, 0);
     let start_instant = Instant::now();
+    let mut last_encode_at: Option<Instant> = None;
+    let mut last_kf_at = Instant::now() - Duration::from_secs(10);
     let mut frame_idx = 0u64;
+    let mut reported_capture_err = false;
 
     while !ctrl.stop.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
@@ -1233,6 +1269,7 @@ fn run_host_capture_encode_loop(
         if ctrl.screen_changed.swap(false, Ordering::SeqCst) {
             capturer.switch_monitor(get_selected_monitor());
             encoder = None;
+            last_src_dims = (0, 0);
         }
 
         let desired_preset = ctrl.preset();
@@ -1245,9 +1282,42 @@ fn run_host_capture_encode_loop(
 
         let target_interval = Duration::from_micros(1_000_000 / (active_fps as u64).max(1));
         let Ok(bgra) = capturer.capture_bgra(16) else {
+            if !reported_capture_err {
+                if let Some(err) = take_last_capture_error() {
+                    let _ = ui_tx.send(UiEvent::HostState(format!("Capture error: {err}")));
+                    reported_capture_err = true;
+                }
+            }
             std::thread::sleep(Duration::from_millis(20));
             continue;
         };
+        reported_capture_err = false;
+
+        // Wait until the WebRTC video track is bound (and unpaused) before advancing sequence numbers
+        if rt.block_on(track.all_binding_paused()) {
+            std::thread::sleep(Duration::from_millis(15));
+            continue;
+        }
+
+        if (bgra.width, bgra.height) != last_src_dims {
+            encoder = None;
+            last_src_dims = (bgra.width, bgra.height);
+        }
+
+        // Throttle unchanged static-screen re-encodes to ~6.5 FPS while keeping dirty frames at 60 FPS
+        let force_kf_pending = frame_idx == 0
+            || ctrl.force_keyframe.load(Ordering::SeqCst)
+            || last_kf_at.elapsed() >= Duration::from_secs(5);
+        if bgra.is_duplicate
+            && !force_kf_pending
+            && encoder.is_some()
+            && last_encode_at
+                .map(|t| t.elapsed() < Duration::from_millis(150))
+                .unwrap_or(false)
+        {
+            std::thread::sleep(Duration::from_millis(8));
+            continue;
+        }
 
         // Ensure encoder matches current capture aspect & preset (with automatic fallback cap)
         if encoder.is_none() {
@@ -1287,17 +1357,71 @@ fn run_host_capture_encode_loop(
 
         let ts_100ns = (start_instant.elapsed().as_nanos() / 100) as i64;
         let force_kf = ctrl.force_keyframe.swap(false, Ordering::SeqCst)
-            || frame_idx % (active_fps as u64 * 2) == 0;
+            || frame_idx == 0
+            || last_kf_at.elapsed() >= Duration::from_secs(5);
+        let actual_duration = last_encode_at
+            .map(|t| t.elapsed().clamp(target_interval, Duration::from_millis(200)))
+            .unwrap_or(target_interval);
+        last_encode_at = Some(Instant::now());
+        if force_kf {
+            last_kf_at = Instant::now();
+        }
         frame_idx += 1;
 
         if let Ok(annex_b) = enc.encode_bgra(&bgra, ts_100ns, force_kf) {
             if !annex_b.is_empty() {
-                let sample = Sample {
-                    data: Bytes::from(annex_b),
-                    duration: target_interval,
-                    ..Default::default()
-                };
-                let _ = rt.block_on(track.write_sample(&sample));
+                let samples = (actual_duration.as_secs_f64() * 90_000.0).round() as u32;
+                if let Ok(packets) = packetizer.packetize(&Bytes::from(annex_b), samples) {
+                    if packets.len() <= 8 {
+                        for pkt in &packets {
+                            let _ = rt.block_on(track.write_rtp(pkt));
+                        }
+                    } else {
+                        // Smooth micro-batch RTP pacing (~32 Mbps, capped at 16ms/frame) prevents
+                        // home WAN router TX queue tail-drops on 100+ packet IDR keyframes.
+                        let total_bytes: usize =
+                            packets.iter().map(|p| p.payload.len() + 28).sum();
+                        let total_span_us =
+                            ((total_bytes as u64 * 8 * 1_000_000) / 32_000_000).min(16_000);
+                        let send_start = Instant::now();
+                        let total_pkts = packets.len();
+                        let mut sent = 0usize;
+                        for chunk in packets.chunks(4) {
+                            if ctrl.stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            for pkt in chunk {
+                                let _ = rt.block_on(track.write_rtp(pkt));
+                            }
+                            sent += chunk.len();
+                            if sent < total_pkts && total_span_us > 0 {
+                                let target_us =
+                                    (sent as u64 * total_span_us) / (total_pkts as u64);
+                                let target_dur = Duration::from_micros(target_us);
+                                #[cfg(target_os = "windows")]
+                                {
+                                    while send_start.elapsed() < target_dur {
+                                        if ctrl.stop.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        std::thread::yield_now();
+                                    }
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    while let Some(rem) =
+                                        target_dur.checked_sub(send_start.elapsed())
+                                    {
+                                        if ctrl.stop.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        std::thread::sleep(rem.min(Duration::from_micros(500)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1324,11 +1448,18 @@ pub fn start_client_session(
         cfg.relays.clone(),
     )?;
 
-    let handle =
-        PeerSessionHandle::new(sig.clone(), ui_tx.clone(), SignalingRole::Client, initial_muted);
+    let rt = crate::platform::tokio_handle()
+        .ok_or_else(|| "Tokio runtime unavailable".to_string())?;
+    let handle = PeerSessionHandle::new(
+        rt.clone(),
+        sig.clone(),
+        ui_tx.clone(),
+        SignalingRole::Client,
+        initial_muted,
+    );
 
     let h = handle.clone();
-    tokio::spawn(async move {
+    rt.spawn(async move {
         let remote_peer_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let pending_ice: Arc<Mutex<Vec<RTCIceCandidateInit>>> = Arc::new(Mutex::new(Vec::new()));
         let active_transfers: Arc<Mutex<HashMap<String, FileReassembler>>> =
@@ -1571,7 +1702,7 @@ async fn setup_client_pc(
                 }
                 RTCPeerConnectionState::Disconnected => {
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(6)).await;
+                        tokio::time::sleep(Duration::from_secs(3)).await;
                         if h_c.closed.load(Ordering::SeqCst) {
                             return;
                         }
@@ -1681,58 +1812,61 @@ async fn setup_client_pc(
             let ctx_dec = ctx.clone();
             let kf_dec = decoder_need_kf.clone();
             std::thread::spawn(move || {
-                let Ok(mut decoder) = H264Decoder::new() else {
-                    return;
-                };
-                let mut batch: Vec<(Vec<u8>, i64)> = Vec::with_capacity(12);
-                while let Some(first) = au_rx.blocking_recv() {
-                    batch.clear();
-                    batch.push(first);
-                    while batch.len() < 12 {
-                        match au_rx.try_recv() {
-                            Ok(item) => batch.push(item),
-                            Err(_) => break,
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let Ok(mut decoder) = H264Decoder::new() else {
+                        return;
+                    };
+                    let mut batch: Vec<(Vec<u8>, i64)> = Vec::with_capacity(12);
+                    while let Some(first) = au_rx.blocking_recv() {
+                        batch.clear();
+                        batch.push(first);
+                        while batch.len() < 12 {
+                            match au_rx.try_recv() {
+                                Ok(item) => batch.push(item),
+                                Err(_) => break,
+                            }
                         }
-                    }
-                    let last_idx = batch.len() - 1;
-                    let mut recycle_buf = lf_dec.lock().ok().and_then(|mut g| g.recycle.take());
-                    for (idx, (annex_b, ts_100ns)) in batch.drain(..).enumerate() {
-                        let is_last = idx == last_idx;
-                        match decoder.decode_annex_b_into(
-                            &annex_b,
-                            ts_100ns,
-                            is_last,
-                            &mut recycle_buf,
-                        ) {
-                            Ok(Some(frame)) => {
-                                if let Ok(mut guard) = lf_dec.lock() {
-                                    if let Some(prev) = guard.latest.replace(frame) {
-                                        guard.recycle = Some(prev.rgba);
+                        let last_idx = batch.len() - 1;
+                        let mut recycle_buf =
+                            lf_dec.lock().ok().and_then(|mut g| g.recycle.take());
+                        for (idx, (annex_b, ts_100ns)) in batch.drain(..).enumerate() {
+                            let is_last = idx == last_idx;
+                            match decoder.decode_annex_b_into(
+                                &annex_b,
+                                ts_100ns,
+                                is_last,
+                                &mut recycle_buf,
+                            ) {
+                                Ok(Some(frame)) => {
+                                    if let Ok(mut guard) = lf_dec.lock() {
+                                        if let Some(prev) = guard.latest.replace(frame) {
+                                            guard.recycle = Some(prev.rgba);
+                                        }
+                                    }
+                                    f_cnt_dec.fetch_add(1, Ordering::Relaxed);
+                                    ctx_dec.request_repaint();
+                                }
+                                Ok(None) => {
+                                    if !is_last {
+                                        f_cnt_dec.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
-                                f_cnt_dec.fetch_add(1, Ordering::Relaxed);
-                                ctx_dec.request_repaint();
-                            }
-                            Ok(None) => {
-                                if !is_last {
-                                    f_cnt_dec.fetch_add(1, Ordering::Relaxed);
+                                Err(_) => {
+                                    decoder.flush();
+                                    kf_dec.store(true, Ordering::SeqCst);
+                                    break;
                                 }
                             }
-                            Err(_) => {
-                                decoder.flush();
-                                kf_dec.store(true, Ordering::SeqCst);
-                                break;
+                        }
+                        if let Some(unused) = recycle_buf {
+                            if let Ok(mut guard) = lf_dec.lock() {
+                                if guard.recycle.is_none() {
+                                    guard.recycle = Some(unused);
+                                }
                             }
                         }
                     }
-                    if let Some(unused) = recycle_buf {
-                        if let Ok(mut guard) = lf_dec.lock() {
-                            if guard.recycle.is_none() {
-                                guard.recycle = Some(unused);
-                            }
-                        }
-                    }
-                }
+                }));
             });
 
             let mut reassembler = H264RtpReassembler::new();

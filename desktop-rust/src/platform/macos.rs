@@ -239,6 +239,7 @@ fn cgimage_to_bgra(cg_img: &core_graphics::image::CGImage, buf: &mut Vec<u8>) ->
         height: h as u32,
         stride,
         data: buf.clone(),
+        is_duplicate: false,
     }
 }
 
@@ -487,7 +488,13 @@ pub fn spawn_emergency_hotkey_listener(_flag: Arc<AtomicBool>) {
 }
 
 #[allow(dead_code)]
-pub fn on_host_session_ended() {}
+pub fn on_host_session_ended() {
+    set_selected_display_id(None);
+}
+
+pub fn take_last_capture_error() -> Option<String> {
+    None
+}
 
 #[cfg(test)]
 mod tests {

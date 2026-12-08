@@ -41,9 +41,11 @@ fn main() -> eframe::Result<()> {
         .build()
         .expect("tokio runtime");
     let rt_handle = rt.handle().clone();
+    platform::set_tokio_handle(rt_handle.clone());
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("directdesk")
             .with_title("DirectDesk — P2P Remote Desktop")
             .with_inner_size([1180.0, 780.0])
             .with_min_inner_size([860.0, 580.0])

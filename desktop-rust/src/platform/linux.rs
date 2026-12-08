@@ -5,7 +5,7 @@ use std::io::Read;
 use std::os::fd::IntoRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -29,13 +29,27 @@ static CONTROL_AUTHORIZED: AtomicBool = AtomicBool::new(false);
 static SELECTED_DISPLAY_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static CLIPBOARD_HOLDER: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
 static WAYLAND_STATE: OnceLock<Mutex<Option<WaylandHandle>>> = OnceLock::new();
+static LAST_CAPTURE_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 #[derive(Clone)]
 struct WaylandHandle {
     latest_frame: Arc<Mutex<Option<CapturedBgra>>>,
+    frame_seq: Arc<AtomicU64>,
     dimensions: Arc<Mutex<(u32, u32)>>,
     input_tx: mpsc::UnboundedSender<WaylandCmd>,
     shutdown: Arc<AtomicBool>,
+}
+
+fn set_last_capture_error(err: Option<String>) {
+    let lock = LAST_CAPTURE_ERROR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = err;
+    }
+}
+
+pub fn take_last_capture_error() -> Option<String> {
+    let lock = LAST_CAPTURE_ERROR.get_or_init(|| Mutex::new(None));
+    lock.lock().ok().and_then(|mut g| g.take())
 }
 
 enum WaylandCmd {
@@ -100,6 +114,8 @@ pub fn request_screen_permission() {}
 pub fn request_input_permission() {}
 
 pub fn on_host_session_ended() {
+    set_selected_display_id(None);
+    set_last_capture_error(None);
     if let Some(lock) = WAYLAND_STATE.get() {
         if let Ok(mut guard) = lock.lock() {
             if let Some(wh) = guard.take() {
@@ -240,6 +256,310 @@ pub fn compute_span_bounds() -> Option<(i32, i32, i32, i32)> {
     }
 }
 
+fn spawn_gst_pipewire_reader(
+    raw_fd: i32,
+    node_id: u32,
+    sw: u32,
+    sh: u32,
+    latest_frame: Arc<Mutex<Option<CapturedBgra>>>,
+    frame_seq: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut gst_cmd = Command::new("gst-launch-1.0");
+    gst_cmd
+        .args([
+            "-q",
+            "pipewiresrc",
+            &format!("fd={raw_fd}"),
+            &format!("path={node_id}"),
+            "do-timestamp=true",
+            "!",
+            "videoconvert",
+            "!",
+            "videoscale",
+            "!",
+            &format!("video/x-raw,format=BGRA,width={sw},height={sh}"),
+            "!",
+            "fdsink",
+            "fd=1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    unsafe {
+        gst_cmd.pre_exec(move || {
+            let flags = libc::fcntl(raw_fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+
+    let spawn_res = gst_cmd.spawn();
+    unsafe { libc::close(raw_fd) };
+    let mut child: Child =
+        spawn_res.map_err(|e| format!("spawn gst-launch-1.0 failed: {e}"))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "gst-launch stdout missing".to_string())?;
+    std::thread::spawn(move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let frame_bytes = (sw as usize) * (sh as usize) * 4;
+            let mut frame_buf = vec![0u8; frame_bytes];
+            while !shutdown.load(Ordering::SeqCst) {
+                if stdout.read_exact(&mut frame_buf).is_err() {
+                    break;
+                }
+                if let Ok(mut g) = latest_frame.lock() {
+                    *g = Some(CapturedBgra {
+                        width: sw,
+                        height: sh,
+                        stride: (sw as usize) * 4,
+                        data: frame_buf.clone(),
+                        is_duplicate: false,
+                    });
+                    frame_seq.fetch_add(1, Ordering::Release);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }));
+    });
+    Ok(())
+}
+
+async fn run_remote_desktop_portal_attempt(
+    saved_token: Option<&str>,
+    latest_frame: &Arc<Mutex<Option<CapturedBgra>>>,
+    frame_seq: &Arc<AtomicU64>,
+    dimensions: &Arc<Mutex<(u32, u32)>>,
+    shutdown: &Arc<AtomicBool>,
+    input_rx: &mut mpsc::UnboundedReceiver<WaylandCmd>,
+    init_tx: &std::sync::mpsc::SyncSender<Result<(), String>>,
+) -> Result<(), String> {
+    let rd = RemoteDesktop::new()
+        .await
+        .map_err(|e| format!("RemoteDesktop portal unavailable: {e}"))?;
+    let sc = Screencast::new()
+        .await
+        .map_err(|e| format!("Screencast portal unavailable: {e}"))?;
+
+    let session = rd
+        .create_session(Default::default())
+        .await
+        .map_err(|e| format!("create_session: {e}"))?;
+
+    let mut dev_opts = ashpd::desktop::remote_desktop::SelectDevicesOptions::default()
+        .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
+        .set_persist_mode(PersistMode::ExplicitlyRevoked);
+    if let Some(tok) = saved_token {
+        if !tok.trim().is_empty() {
+            dev_opts = dev_opts.set_restore_token(tok);
+        }
+    }
+    rd.select_devices(&session, dev_opts)
+        .await
+        .map_err(|e| format!("select_devices: {e}"))?
+        .response()
+        .map_err(|e| format!("select_devices resp: {e}"))?;
+
+    let mut sc_opts = ashpd::desktop::screencast::SelectSourcesOptions::default()
+        .set_sources(SourceType::MONITOR | SourceType::VIRTUAL)
+        .set_cursor_mode(CursorMode::EMBEDDED)
+        .set_multiple(false)
+        .set_persist_mode(PersistMode::ExplicitlyRevoked);
+    if let Some(tok) = saved_token {
+        if !tok.trim().is_empty() {
+            sc_opts = sc_opts.set_restore_token(tok);
+        }
+    }
+    sc.select_sources(&session, sc_opts)
+        .await
+        .map_err(|e| format!("select_sources: {e}"))?
+        .response()
+        .map_err(|e| format!("select_sources resp: {e}"))?;
+
+    let selected = rd
+        .start(&session, None, Default::default())
+        .await
+        .map_err(|e| format!("remote_desktop start: {e}"))?
+        .response()
+        .map_err(|e| format!("remote_desktop start resp: {e}"))?;
+
+    if let Some(new_tok) = selected.restore_token() {
+        let _ = update_wayland_restore_token(new_tok);
+    }
+
+    let stream = selected
+        .streams()
+        .first()
+        .ok_or_else(|| "No PipeWire stream returned by Wayland portal".to_string())?;
+    let node_id = stream.pipe_wire_node_id();
+    let (raw_w, raw_h) = stream
+        .size()
+        .map(|(w, h)| (w.max(320) as u32, h.max(240) as u32))
+        .unwrap_or((1920, 1080));
+    let sw = (raw_w + 1) & !1;
+    let sh = (raw_h + 1) & !1;
+    if let Ok(mut d) = dimensions.lock() {
+        *d = (sw, sh);
+    }
+
+    let pw_fd = sc
+        .open_pipe_wire_remote(&session, Default::default())
+        .await
+        .map_err(|e| format!("open_pipe_wire_remote: {e}"))?;
+    let raw_fd = pw_fd.into_raw_fd();
+
+    spawn_gst_pipewire_reader(
+        raw_fd,
+        node_id,
+        sw,
+        sh,
+        latest_frame.clone(),
+        frame_seq.clone(),
+        shutdown.clone(),
+    )?;
+
+    let _ = init_tx.send(Ok(()));
+
+    while !shutdown.load(Ordering::SeqCst) {
+        match tokio::time::timeout(Duration::from_millis(200), input_rx.recv()).await {
+            Ok(Some(cmd)) => match cmd {
+                WaylandCmd::MouseMove { x_norm, y_norm } => {
+                    let px = x_norm.clamp(0.0, 1.0) * (sw as f64);
+                    let py = y_norm.clamp(0.0, 1.0) * (sh as f64);
+                    let _ = rd
+                        .notify_pointer_motion_absolute(
+                            &session,
+                            node_id,
+                            px,
+                            py,
+                            Default::default(),
+                        )
+                        .await;
+                }
+                WaylandCmd::MouseButton { evdev_btn, down } => {
+                    let state = if down {
+                        KeyState::Pressed
+                    } else {
+                        KeyState::Released
+                    };
+                    let _ = rd
+                        .notify_pointer_button(&session, evdev_btn, state, Default::default())
+                        .await;
+                }
+                WaylandCmd::Wheel { axis, steps } => {
+                    let _ = rd
+                        .notify_pointer_axis_discrete(&session, axis, steps, Default::default())
+                        .await;
+                }
+                WaylandCmd::KeyCode { evdev_code, down } => {
+                    let state = if down {
+                        KeyState::Pressed
+                    } else {
+                        KeyState::Released
+                    };
+                    let _ = rd
+                        .notify_keyboard_keycode(&session, evdev_code, state, Default::default())
+                        .await;
+                }
+                WaylandCmd::KeySym { keysym, down } => {
+                    let state = if down {
+                        KeyState::Pressed
+                    } else {
+                        KeyState::Released
+                    };
+                    let _ = rd
+                        .notify_keyboard_keysym(&session, keysym, state, Default::default())
+                        .await;
+                }
+            },
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+
+    let _ = session.close().await;
+    Ok(())
+}
+
+async fn run_screencast_only_portal(
+    latest_frame: &Arc<Mutex<Option<CapturedBgra>>>,
+    frame_seq: &Arc<AtomicU64>,
+    dimensions: &Arc<Mutex<(u32, u32)>>,
+    shutdown: &Arc<AtomicBool>,
+    init_tx: &std::sync::mpsc::SyncSender<Result<(), String>>,
+) -> Result<(), String> {
+    let sc = Screencast::new()
+        .await
+        .map_err(|e| format!("Screencast portal unavailable: {e}"))?;
+    let session = sc
+        .create_session(Default::default())
+        .await
+        .map_err(|e| format!("screencast create_session: {e}"))?;
+
+    let sc_opts = ashpd::desktop::screencast::SelectSourcesOptions::default()
+        .set_sources(SourceType::MONITOR | SourceType::VIRTUAL)
+        .set_cursor_mode(CursorMode::EMBEDDED)
+        .set_multiple(false)
+        .set_persist_mode(PersistMode::DoNot);
+    sc.select_sources(&session, sc_opts)
+        .await
+        .map_err(|e| format!("screencast select_sources: {e}"))?
+        .response()
+        .map_err(|e| format!("screencast select_sources resp: {e}"))?;
+
+    let selected = sc
+        .start(&session, None, Default::default())
+        .await
+        .map_err(|e| format!("screencast start: {e}"))?
+        .response()
+        .map_err(|e| format!("screencast start resp: {e}"))?;
+
+    let stream = selected
+        .streams()
+        .first()
+        .ok_or_else(|| "No PipeWire stream returned by Screencast portal".to_string())?;
+    let node_id = stream.pipe_wire_node_id();
+    let (raw_w, raw_h) = stream
+        .size()
+        .map(|(w, h)| (w.max(320) as u32, h.max(240) as u32))
+        .unwrap_or((1920, 1080));
+    let sw = (raw_w + 1) & !1;
+    let sh = (raw_h + 1) & !1;
+    if let Ok(mut d) = dimensions.lock() {
+        *d = (sw, sh);
+    }
+
+    let pw_fd = sc
+        .open_pipe_wire_remote(&session, Default::default())
+        .await
+        .map_err(|e| format!("screencast open_pipe_wire_remote: {e}"))?;
+    let raw_fd = pw_fd.into_raw_fd();
+
+    spawn_gst_pipewire_reader(
+        raw_fd,
+        node_id,
+        sw,
+        sh,
+        latest_frame.clone(),
+        frame_seq.clone(),
+        shutdown.clone(),
+    )?;
+
+    let _ = init_tx.send(Ok(()));
+
+    while !shutdown.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let _ = session.close().await;
+    Ok(())
+}
+
 fn ensure_wayland_session_started() -> Result<WaylandHandle, String> {
     let lock = WAYLAND_STATE.get_or_init(|| Mutex::new(None));
     {
@@ -251,13 +571,32 @@ fn ensure_wayland_session_started() -> Result<WaylandHandle, String> {
         }
     }
 
+    let gst_ok = Command::new("gst-launch-1.0")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !gst_ok {
+        return Err(
+            "gst-launch-1.0 missing. Install: sudo apt install -y gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base"
+                .to_string(),
+        );
+    }
+
+    let h_rt = crate::platform::tokio_handle()
+        .ok_or_else(|| "Tokio runtime handle not initialized".to_string())?;
+
     let latest_frame: Arc<Mutex<Option<CapturedBgra>>> = Arc::new(Mutex::new(None));
+    let frame_seq = Arc::new(AtomicU64::new(0));
     let dimensions = Arc::new(Mutex::new((1920u32, 1080u32)));
     let shutdown = Arc::new(AtomicBool::new(false));
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<WaylandCmd>();
 
     let handle = WaylandHandle {
         latest_frame: latest_frame.clone(),
+        frame_seq: frame_seq.clone(),
         dimensions: dimensions.clone(),
         input_tx,
         shutdown: shutdown.clone(),
@@ -267,190 +606,53 @@ fn ensure_wayland_session_started() -> Result<WaylandHandle, String> {
         *guard = Some(handle.clone());
     }
 
-    let h_rt = tokio::runtime::Handle::current();
     let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
     h_rt.spawn(async move {
-        let setup_res: Result<(), String> = (|| {
-            Ok(())
-        })();
-        let _ = setup_res;
+        let saved_token = load_or_init_config()
+            .wayland_restore_token
+            .filter(|t| !t.trim().is_empty());
 
-        let portal_res: Result<(), String> = async {
-            let saved_token = load_or_init_config().wayland_restore_token;
-            let rd = RemoteDesktop::new()
-                .await
-                .map_err(|e| format!("RemoteDesktop portal unavailable: {e}"))?;
-            let sc = Screencast::new()
-                .await
-                .map_err(|e| format!("Screencast portal unavailable: {e}"))?;
-
-            let session = rd
-                .create_session(Default::default())
-                .await
-                .map_err(|e| format!("create_session: {e}"))?;
-
-            let mut dev_opts = ashpd::desktop::remote_desktop::SelectDevicesOptions::default()
-                .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
-                .set_persist_mode(PersistMode::ExplicitlyRevoked);
-            if let Some(tok) = saved_token.as_deref() {
-                dev_opts = dev_opts.set_restore_token(tok);
-            }
-            rd.select_devices(&session, dev_opts)
-                .await
-                .map_err(|e| format!("select_devices: {e}"))?
-                .response()
-                .map_err(|e| format!("select_devices resp: {e}"))?;
-
-            let mut sc_opts = ashpd::desktop::screencast::SelectSourcesOptions::default()
-                .set_sources(SourceType::MONITOR | SourceType::VIRTUAL)
-                .set_cursor_mode(CursorMode::EMBEDDED)
-                .set_multiple(false)
-                .set_persist_mode(PersistMode::ExplicitlyRevoked);
-            if let Some(tok) = saved_token.as_deref() {
-                sc_opts = sc_opts.set_restore_token(tok);
-            }
-            sc.select_sources(&session, sc_opts)
-                .await
-                .map_err(|e| format!("select_sources: {e}"))?
-                .response()
-                .map_err(|e| format!("select_sources resp: {e}"))?;
-
-            let selected = rd
-                .start(&session, None, Default::default())
-                .await
-                .map_err(|e| format!("remote_desktop start: {e}"))?
-                .response()
-                .map_err(|e| format!("remote_desktop start resp: {e}"))?;
-
-            if let Some(new_tok) = selected.restore_token() {
-                let _ = update_wayland_restore_token(new_tok);
-            }
-
-            let stream = selected
-                .streams()
-                .first()
-                .ok_or_else(|| "No PipeWire stream returned by Wayland portal".to_string())?;
-            let node_id = stream.pipe_wire_node_id();
-            let (sw, sh) = stream
-                .size()
-                .map(|(w, h)| (w.max(320) as u32, h.max(240) as u32))
-                .unwrap_or((1920, 1080));
-            if let Ok(mut d) = dimensions.lock() {
-                *d = (sw, sh);
-            }
-
-            let pw_fd = sc
-                .open_pipe_wire_remote(&session, Default::default())
-                .await
-                .map_err(|e| format!("open_pipe_wire_remote: {e}"))?;
-            let raw_fd = pw_fd.into_raw_fd();
-
-            // Spawn GStreamer pipewiresrc -> BGRA stdout pipe
-            let mut gst_cmd = Command::new("gst-launch-1.0");
-            gst_cmd
-                .args([
-                    "-q",
-                    "pipewiresrc",
-                    &format!("fd={raw_fd}"),
-                    &format!("path={node_id}"),
-                    "do-timestamp=true",
-                    "!",
-                    "videoconvert",
-                    "!",
-                    &format!("video/x-raw,format=BGRA,width={sw},height={sh}"),
-                    "!",
-                    "fdsink",
-                    "fd=1",
-                ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            unsafe {
-                gst_cmd.pre_exec(move || {
-                    let flags = libc::fcntl(raw_fd, libc::F_GETFD);
-                    if flags >= 0 {
-                        libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
-                    }
-                    Ok(())
-                });
-            }
-
-            let mut child: Child = gst_cmd
-                .spawn()
-                .map_err(|e| format!("spawn gst-launch-1.0 failed: {e}"))?;
-            unsafe { libc::close(raw_fd) };
-
-            let mut stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| "gst-launch stdout missing".to_string())?;
-            let lf_reader = latest_frame.clone();
-            let stop_reader = shutdown.clone();
-            std::thread::spawn(move || {
-                let frame_bytes = (sw as usize) * (sh as usize) * 4;
-                let mut frame_buf = vec![0u8; frame_bytes];
-                while !stop_reader.load(Ordering::SeqCst) {
-                    if stdout.read_exact(&mut frame_buf).is_err() {
-                        break;
-                    }
-                    if let Ok(mut g) = lf_reader.lock() {
-                        *g = Some(CapturedBgra {
-                            width: sw,
-                            height: sh,
-                            stride: (sw as usize) * 4,
-                            data: frame_buf.clone(),
-                        });
-                    }
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-            });
-
-            let _ = init_tx.send(Ok(()));
-
-            while !shutdown.load(Ordering::SeqCst) {
-                match tokio::time::timeout(Duration::from_millis(200), input_rx.recv()).await {
-                    Ok(Some(cmd)) => match cmd {
-                        WaylandCmd::MouseMove { x_norm, y_norm } => {
-                            let px = x_norm.clamp(0.0, 1.0) * (sw as f64);
-                            let py = y_norm.clamp(0.0, 1.0) * (sh as f64);
-                            let _ = rd
-                                .notify_pointer_motion_absolute(&session, node_id, px, py, Default::default())
-                                .await;
-                        }
-                        WaylandCmd::MouseButton { evdev_btn, down } => {
-                            let state = if down { KeyState::Pressed } else { KeyState::Released };
-                            let _ = rd
-                                .notify_pointer_button(&session, evdev_btn, state, Default::default())
-                                .await;
-                        }
-                        WaylandCmd::Wheel { axis, steps } => {
-                            let _ = rd
-                                .notify_pointer_axis_discrete(&session, axis, steps, Default::default())
-                                .await;
-                        }
-                        WaylandCmd::KeyCode { evdev_code, down } => {
-                            let state = if down { KeyState::Pressed } else { KeyState::Released };
-                            let _ = rd
-                                .notify_keyboard_keycode(&session, evdev_code, state, Default::default())
-                                .await;
-                        }
-                        WaylandCmd::KeySym { keysym, down } => {
-                            let state = if down { KeyState::Pressed } else { KeyState::Released };
-                            let _ = rd
-                                .notify_keyboard_keysym(&session, keysym, state, Default::default())
-                                .await;
-                        }
-                    },
-                    Ok(None) => break,
-                    Err(_) => {}
-                }
-            }
-
-            let _ = session.close().await;
-            Ok(())
-        }
+        let mut portal_res = run_remote_desktop_portal_attempt(
+            saved_token.as_deref(),
+            &latest_frame,
+            &frame_seq,
+            &dimensions,
+            &shutdown,
+            &mut input_rx,
+            &init_tx,
+        )
         .await;
+
+        // If a stale restore token was rejected by the portal, clear it and prompt cleanly once
+        if portal_res.is_err() && saved_token.is_some() && !shutdown.load(Ordering::SeqCst) {
+            let _ = update_wayland_restore_token("");
+            portal_res = run_remote_desktop_portal_attempt(
+                None,
+                &latest_frame,
+                &frame_seq,
+                &dimensions,
+                &shutdown,
+                &mut input_rx,
+                &init_tx,
+            )
+            .await;
+        }
+
+        // Fall back to Screencast-only portal if RemoteDesktop portal is unsupported on this compositor
+        if portal_res.is_err() && !shutdown.load(Ordering::SeqCst) {
+            if let Ok(()) = run_screencast_only_portal(
+                &latest_frame,
+                &frame_seq,
+                &dimensions,
+                &shutdown,
+                &init_tx,
+            )
+            .await
+            {
+                portal_res = Ok(());
+            }
+        }
 
         if let Err(err) = portal_res {
             shutdown.store(true, Ordering::SeqCst);
@@ -458,37 +660,64 @@ fn ensure_wayland_session_started() -> Result<WaylandHandle, String> {
         }
     });
 
-    match init_rx.recv_timeout(Duration::from_secs(30)) {
-        Ok(Ok(())) => Ok(handle),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err("Wayland portal authorization timed out".to_string()),
+    match init_rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(Ok(())) => {
+            set_last_capture_error(None);
+            Ok(handle)
+        }
+        Ok(Err(e)) => {
+            if let Ok(mut guard) = lock.lock() {
+                if let Some(wh) = guard.take() {
+                    wh.shutdown.store(true, Ordering::SeqCst);
+                }
+            }
+            Err(e)
+        }
+        Err(_) => {
+            if let Ok(mut guard) = lock.lock() {
+                if let Some(wh) = guard.take() {
+                    wh.shutdown.store(true, Ordering::SeqCst);
+                }
+            }
+            Err("Wayland portal authorization timed out (60s)".to_string())
+        }
     }
 }
 
 pub struct ScreenCapturer {
     monitor: MonitorDescriptor,
     wayland: Option<WaylandHandle>,
+    last_wayland_seq: u64,
     x11: Option<(RustConnection, xproto::Window)>,
 }
 
 impl ScreenCapturer {
     pub fn new(monitor: MonitorDescriptor) -> Self {
-        let wayland = if is_wayland_session() {
-            ensure_wayland_session_started().ok()
+        let (wayland, x11) = if is_wayland_session() {
+            match ensure_wayland_session_started() {
+                Ok(wh) => {
+                    set_last_capture_error(None);
+                    (Some(wh), None)
+                }
+                Err(err) => {
+                    set_last_capture_error(Some(err));
+                    (None, None)
+                }
+            }
         } else {
-            None
-        };
-        let x11 = if wayland.is_none() {
-            x11rb::connect(None).ok().map(|(c, sn)| {
+            let x11_conn = x11rb::connect(None).ok().map(|(c, sn)| {
                 let root = c.setup().roots[sn].root;
                 (c, root)
-            })
-        } else {
-            None
+            });
+            if x11_conn.is_none() {
+                set_last_capture_error(Some("Failed to connect to X11 display".to_string()));
+            }
+            (None, x11_conn)
         };
         Self {
             monitor,
             wayland,
+            last_wayland_seq: 0,
             x11,
         }
     }
@@ -500,13 +729,19 @@ impl ScreenCapturer {
     pub fn capture_bgra(&mut self, _timeout_ms: u32) -> Result<CapturedBgra, String> {
         if let Some(wh) = &self.wayland {
             if !wh.shutdown.load(Ordering::SeqCst) {
-                if let Ok(mut g) = wh.latest_frame.lock() {
-                    if let Some(frame) = g.take() {
-                        return Ok(frame);
+                let seq = wh.frame_seq.load(Ordering::Acquire);
+                if seq > 0 {
+                    if let Ok(g) = wh.latest_frame.lock() {
+                        if let Some(mut frame) = g.clone() {
+                            frame.is_duplicate = seq == self.last_wayland_seq;
+                            self.last_wayland_seq = seq;
+                            return Ok(frame);
+                        }
                     }
                 }
                 return Err("Waiting for first Wayland PipeWire frame".to_string());
             }
+            return Err("Wayland screen-share session closed".to_string());
         }
 
         if let Some((conn, root)) = &self.x11 {
@@ -531,6 +766,7 @@ impl ScreenCapturer {
                 height: h as u32,
                 stride: (w as usize) * 4,
                 data: reply.data,
+                is_duplicate: false,
             });
         }
 

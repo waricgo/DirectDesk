@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-const MAX_REORDER_WAIT: Duration = Duration::from_millis(45);
+const MAX_REORDER_WAIT: Duration = Duration::from_millis(130);
 const MAX_REORDER_PACKETS: usize = 512;
 const ANNEX_B_START_CODE: &[u8] = &[0, 0, 0, 1];
 
@@ -35,7 +35,7 @@ enum GapOutcome {
 
 /// Strict RFC 6184 H.264 RTP reorder buffer & keyframe-gated Access Unit assembler.
 ///
-/// Reorders out-of-order LAN/Wi-Fi packets (including NACK retransmissions up to 35ms),
+/// Reorders out-of-order LAN/Wi-Fi/WAN packets (including NACK retransmissions up to 130ms),
 /// discards stale/duplicate sequence numbers, aborts broken FU-A chains instead of
 /// feeding smeared frames into the decoder, and automatically requests RTCP PLI until
 /// a clean IDR keyframe arrives.
@@ -607,8 +607,8 @@ mod tests {
         );
         assert!(o1.frames.is_empty());
 
-        // Advance past MAX_REORDER_WAIT (45ms)
-        let o_gap = r.poll_timeouts(t0 + Duration::from_millis(55));
+        // Advance past MAX_REORDER_WAIT (130ms)
+        let o_gap = r.poll_timeouts(t0 + Duration::from_millis(145));
         assert!(o_gap.request_pli);
         assert!(o_gap.frames.is_empty());
 
@@ -620,7 +620,7 @@ mod tests {
                 marker: true,
                 payload: Bytes::from_static(&[0x41, 0xab]),
             },
-            t0 + Duration::from_millis(50),
+            t0 + Duration::from_millis(150),
         );
         assert!(o_p.frames.is_empty());
 
@@ -632,9 +632,57 @@ mod tests {
                 marker: true,
                 payload: Bytes::from_static(&[0x65, 0x99]),
             },
-            t0 + Duration::from_millis(60),
+            t0 + Duration::from_millis(160),
         );
         assert_eq!(o_idr.frames.len(), 1);
+    }
+
+    #[test]
+    fn recovers_wan_nack_retransmission_at_85ms_without_pli() {
+        let mut r = H264RtpReassembler::new();
+        let t0 = Instant::now();
+
+        let _ = r.push_packet(
+            RtpVideoPacket {
+                seq: 200,
+                timestamp: 1000,
+                marker: true,
+                payload: stap_a(&[&[0x67, 0x42], &[0x68, 0xce], &[0x65, 0x88]]),
+            },
+            t0,
+        );
+
+        // seq 201 lost initially; seq 202 arrives at t0
+        let o1 = r.push_packet(
+            RtpVideoPacket {
+                seq: 202,
+                timestamp: 2000,
+                marker: true,
+                payload: fua(0x40, 1, false, true, &[0xbb, 0xcc]),
+            },
+            t0,
+        );
+        assert!(o1.frames.is_empty());
+        assert!(!o1.request_pli);
+
+        // At 60ms (typical WAN RTT), timeout must NOT abort the GOP
+        let o_mid = r.poll_timeouts(t0 + Duration::from_millis(60));
+        assert!(!o_mid.request_pli);
+        assert!(o_mid.frames.is_empty());
+
+        // NACK retransmission of seq 201 arrives at 85ms -> clean frame with zero PLI
+        let o_rec = r.push_packet(
+            RtpVideoPacket {
+                seq: 201,
+                timestamp: 2000,
+                marker: false,
+                payload: fua(0x40, 1, true, false, &[0xaa]),
+            },
+            t0 + Duration::from_millis(85),
+        );
+        assert!(!o_rec.request_pli);
+        assert_eq!(o_rec.frames.len(), 1);
+        assert_eq!(o_rec.frames[0], vec![0, 0, 0, 1, 0x41, 0xaa, 0xbb, 0xcc]);
     }
 
     #[test]

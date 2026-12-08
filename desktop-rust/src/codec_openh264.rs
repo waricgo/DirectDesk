@@ -29,7 +29,7 @@ impl H264Encoder {
             .max_frame_rate(FrameRate::from_hz(fps as f32))
             .sps_pps_strategy(SpsPpsStrategy::ConstantId)
             .complexity(Complexity::Low)
-            .intra_frame_period(IntraFramePeriod::from_num_frames(fps * 2))
+            .intra_frame_period(IntraFramePeriod::from_num_frames(fps * 5))
             .skip_frames(false);
 
         let inner = Encoder::with_api_config(OpenH264API::from_source(), cfg)
@@ -112,25 +112,40 @@ impl H264Decoder {
         recycle: &mut Option<Vec<u8>>,
     ) -> Result<Option<DecodedRgbaFrame>, String> {
         let mut latest_frame: Option<DecodedRgbaFrame> = None;
+        let mut decode_err: Option<String> = None;
         for nal in nal_units(annex_b) {
-            if let Ok(Some(yuv)) = self.inner.decode(nal) {
-                if !convert_rgba {
-                    continue;
+            match self.inner.decode(nal) {
+                Ok(Some(yuv)) => {
+                    if !convert_rgba {
+                        continue;
+                    }
+                    let (w, h) = yuv.dimensions();
+                    let needed = yuv.rgba8_len();
+                    let mut rgba = recycle.take().unwrap_or_default();
+                    if rgba.len() != needed {
+                        rgba.resize(needed, 0);
+                    }
+                    yuv.write_rgba8(&mut rgba);
+                    if let Some(prev) = latest_frame.replace(DecodedRgbaFrame {
+                        width: w as u32,
+                        height: h as u32,
+                        rgba,
+                    }) {
+                        *recycle = Some(prev.rgba);
+                    }
                 }
-                let (w, h) = yuv.dimensions();
-                let needed = yuv.rgba8_len();
-                let mut rgba = recycle.take().unwrap_or_default();
-                if rgba.len() != needed {
-                    rgba.resize(needed, 0);
+                Ok(None) => {}
+                Err(e) => {
+                    decode_err = Some(format!("OpenH264 decode failed: {e}"));
                 }
-                yuv.write_rgba8(&mut rgba);
-                if let Some(prev) = latest_frame.replace(DecodedRgbaFrame {
-                    width: w as u32,
-                    height: h as u32,
-                    rgba,
-                }) {
-                    *recycle = Some(prev.rgba);
+            }
+        }
+        if latest_frame.is_none() {
+            if let Some(err) = decode_err {
+                if let Ok(fresh) = Decoder::new() {
+                    self.inner = fresh;
                 }
+                return Err(err);
             }
         }
         Ok(latest_frame)
@@ -167,6 +182,7 @@ mod tests {
             height: h,
             stride: (w * 4) as usize,
             data,
+            is_duplicate: false,
         };
 
         let mut decoded_frame = None;
@@ -186,5 +202,80 @@ mod tests {
         assert_eq!(frame.height, h);
         let center_idx = (((h / 2) * w + (w / 2)) * 4) as usize;
         assert!(frame.rgba[center_idx + 2] > 150);
+    }
+
+    #[test]
+    fn test_openh264_dynamic_landscape_to_portrait_switch() {
+        let mut dec = H264Decoder::new().expect("create OpenH264 decoder");
+
+        // 1. Landscape 640x368
+        let (lw, lh) = (640u32, 368u32);
+        let mut enc_l = H264Encoder::new(lw, lh, 30, 2_000_000).expect("landscape encoder");
+        let bgra_l = CapturedBgra {
+            width: lw,
+            height: lh,
+            stride: (lw * 4) as usize,
+            data: vec![200u8; (lw * lh * 4) as usize],
+            is_duplicate: false,
+        };
+        let mut got_l = None;
+        for i in 0..4i64 {
+            let bs = enc_l.encode_bgra(&bgra_l, i * 333_333, i == 0).expect("enc landscape");
+            if let Some(f) = dec.decode_annex_b(&bs, i * 333_333).expect("dec landscape") {
+                got_l = Some(f);
+                break;
+            }
+        }
+        let fl = got_l.expect("must decode landscape frame");
+        assert_eq!((fl.width, fl.height), (lw, lh));
+
+        // 2. Switch live to portrait 368x640 on the SAME decoder instance
+        let (pw, ph) = (368u32, 640u32);
+        let mut enc_p = H264Encoder::new(pw, ph, 30, 2_000_000).expect("portrait encoder");
+        let bgra_p = CapturedBgra {
+            width: pw,
+            height: ph,
+            stride: (pw * 4) as usize,
+            data: vec![120u8; (pw * ph * 4) as usize],
+            is_duplicate: false,
+        };
+        let mut got_p = None;
+        for i in 0..4i64 {
+            let bs = enc_p.encode_bgra(&bgra_p, (i + 10) * 333_333, i == 0).expect("enc portrait");
+            if let Some(f) = dec.decode_annex_b(&bs, (i + 10) * 333_333).expect("dec portrait") {
+                got_p = Some(f);
+                break;
+            }
+        }
+        let fp = got_p.expect("must decode portrait frame after monitor switch");
+        assert_eq!((fp.width, fp.height), (pw, ph));
+    }
+
+    #[test]
+    fn test_openh264_propagates_corrupted_slice_error_and_recovers() {
+        let mut dec = H264Decoder::new().expect("create OpenH264 decoder");
+        let corrupted = [0u8, 0, 0, 1, 0x65, 0xFF, 0xFF, 0x00, 0x01, 0xDE, 0xAD];
+        let res = dec.decode_annex_b(&corrupted, 0);
+        assert!(res.is_err(), "corrupted IDR without SPS/PPS must return Err to trigger PLI");
+
+        // Verify clean recovery right after error reset
+        let (w, h) = (320u32, 240u32);
+        let mut enc = H264Encoder::new(w, h, 30, 1_500_000).expect("recovery encoder");
+        let bgra = CapturedBgra {
+            width: w,
+            height: h,
+            stride: (w * 4) as usize,
+            data: vec![180u8; (w * h * 4) as usize],
+            is_duplicate: false,
+        };
+        let mut recovered = None;
+        for i in 0..4i64 {
+            let bs = enc.encode_bgra(&bgra, i * 333_333, i == 0).expect("enc recovery");
+            if let Some(f) = dec.decode_annex_b(&bs, i * 333_333).expect("dec recovery") {
+                recovered = Some(f);
+                break;
+            }
+        }
+        assert!(recovered.is_some(), "decoder must recover cleanly on next valid IDR");
     }
 }

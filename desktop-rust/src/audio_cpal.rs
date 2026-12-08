@@ -79,93 +79,95 @@ pub fn spawn_client_audio_player(
     muted: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
-        let Ok(mut decoder) = OpusStereoDecoder::new() else {
-            return;
-        };
-        let host = cpal::default_host();
-        let Some(device) = host.default_output_device() else {
-            return;
-        };
-        let Ok(default_cfg) = device.default_output_config() else {
-            return;
-        };
-
-        let sample_format = default_cfg.sample_format();
-        let cfg = default_cfg.config();
-        let dst_rate = cfg.sample_rate;
-        let dst_channels = (cfg.channels as usize).max(1);
-        let max_ring_samples = ((dst_rate as usize * dst_channels) / 8).max(4096); // ~125 ms cap
-
-        let ring: Arc<Mutex<VecDeque<f32>>> =
-            Arc::new(Mutex::new(VecDeque::with_capacity(max_ring_samples)));
-        let ring_cb = ring.clone();
-        let muted_cb = muted.clone();
-
-        let stream = match sample_format {
-            SampleFormat::F32 => device.build_output_stream(
-                cfg,
-                move |data: &mut [f32], _| {
-                    let is_muted = muted_cb.load(Ordering::Relaxed);
-                    if let Ok(mut q) = ring_cb.lock() {
-                        for sample in data.iter_mut() {
-                            let val = q.pop_front().unwrap_or(0.0);
-                            *sample = if is_muted { 0.0 } else { val };
-                        }
-                    } else {
-                        data.fill(0.0);
-                    }
-                },
-                |_| {},
-                None,
-            ),
-            SampleFormat::I16 => device.build_output_stream(
-                cfg,
-                move |data: &mut [i16], _| {
-                    let is_muted = muted_cb.load(Ordering::Relaxed);
-                    if let Ok(mut q) = ring_cb.lock() {
-                        for sample in data.iter_mut() {
-                            let val = q.pop_front().unwrap_or(0.0);
-                            *sample = if is_muted {
-                                0
-                            } else {
-                                (val.clamp(-1.0, 1.0) * 32767.0) as i16
-                            };
-                        }
-                    } else {
-                        data.fill(0);
-                    }
-                },
-                |_| {},
-                None,
-            ),
-            _ => return,
-        };
-
-        let Ok(stream) = stream else {
-            return;
-        };
-        if stream.play().is_err() {
-            return;
-        }
-
-        let mut pcm_out = vec![0i16; 5760 * OPUS_CHANNELS];
-        while let Some(pkt) = opus_rx.blocking_recv() {
-            let Ok(samples_per_ch) = decoder.decode_packet(&pkt, &mut pcm_out) else {
-                continue;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let Ok(mut decoder) = OpusStereoDecoder::new() else {
+                return;
             };
-            if muted.load(Ordering::Relaxed) {
-                continue;
+            let host = cpal::default_host();
+            let Some(device) = host.default_output_device() else {
+                return;
+            };
+            let Ok(default_cfg) = device.default_output_config() else {
+                return;
+            };
+
+            let sample_format = default_cfg.sample_format();
+            let cfg = default_cfg.config();
+            let dst_rate = cfg.sample_rate;
+            let dst_channels = (cfg.channels as usize).max(1);
+            let max_ring_samples = ((dst_rate as usize * dst_channels) / 8).max(4096); // ~125 ms cap
+
+            let ring: Arc<Mutex<VecDeque<f32>>> =
+                Arc::new(Mutex::new(VecDeque::with_capacity(max_ring_samples)));
+            let ring_cb = ring.clone();
+            let muted_cb = muted.clone();
+
+            let stream = match sample_format {
+                SampleFormat::F32 => device.build_output_stream(
+                    cfg,
+                    move |data: &mut [f32], _| {
+                        let is_muted = muted_cb.load(Ordering::Relaxed);
+                        if let Ok(mut q) = ring_cb.lock() {
+                            for sample in data.iter_mut() {
+                                let val = q.pop_front().unwrap_or(0.0);
+                                *sample = if is_muted { 0.0 } else { val };
+                            }
+                        } else {
+                            data.fill(0.0);
+                        }
+                    },
+                    |_| {},
+                    None,
+                ),
+                SampleFormat::I16 => device.build_output_stream(
+                    cfg,
+                    move |data: &mut [i16], _| {
+                        let is_muted = muted_cb.load(Ordering::Relaxed);
+                        if let Ok(mut q) = ring_cb.lock() {
+                            for sample in data.iter_mut() {
+                                let val = q.pop_front().unwrap_or(0.0);
+                                *sample = if is_muted {
+                                    0
+                                } else {
+                                    (val.clamp(-1.0, 1.0) * 32767.0) as i16
+                                };
+                            }
+                        } else {
+                            data.fill(0);
+                        }
+                    },
+                    |_| {},
+                    None,
+                ),
+                _ => return,
+            };
+
+            let Ok(stream) = stream else {
+                return;
+            };
+            if stream.play().is_err() {
+                return;
             }
-            if let Ok(mut q) = ring.lock() {
-                push_resampled_stereo(
-                    &mut q,
-                    &pcm_out[..samples_per_ch * OPUS_CHANNELS],
-                    dst_rate,
-                    dst_channels,
-                    max_ring_samples,
-                );
+
+            let mut pcm_out = vec![0i16; 5760 * OPUS_CHANNELS];
+            while let Some(pkt) = opus_rx.blocking_recv() {
+                let Ok(samples_per_ch) = decoder.decode_packet(&pkt, &mut pcm_out) else {
+                    continue;
+                };
+                if muted.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if let Ok(mut q) = ring.lock() {
+                    push_resampled_stereo(
+                        &mut q,
+                        &pcm_out[..samples_per_ch * OPUS_CHANNELS],
+                        dst_rate,
+                        dst_channels,
+                        max_ring_samples,
+                    );
+                }
             }
-        }
+        }));
     });
 }
 

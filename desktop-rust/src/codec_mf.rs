@@ -79,7 +79,7 @@ impl MfH264Encoder {
             let codec_api = mft.cast::<ICodecAPI>().ok();
             if let Some(api) = &codec_api {
                 let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true));
-                let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &VARIANT::from(fps * 2));
+                let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &VARIANT::from(fps * 5));
             }
 
             // 1. Output type MUST be set BEFORE input type on CMSH264EncoderMFT
