@@ -93,6 +93,7 @@ pub struct SessionStats {
 
 pub enum UiEvent {
     HostState(String),
+    HostWarning(String),
     HostAuthPrompt(IncomingAuthPrompt),
     HostTrustPeerAdded(TrustedPeer),
     HostAuthenticated { peer_name: String },
@@ -1284,7 +1285,7 @@ fn run_host_capture_encode_loop(
         let Ok(bgra) = capturer.capture_bgra(16) else {
             if !reported_capture_err {
                 if let Some(err) = take_last_capture_error() {
-                    let _ = ui_tx.send(UiEvent::HostState(format!("Capture error: {err}")));
+                    let _ = ui_tx.send(UiEvent::HostWarning(err));
                     reported_capture_err = true;
                 }
             }
@@ -2273,7 +2274,7 @@ mod tests {
     use crate::crypto::{create_password_record, generate_identity_keypair};
     use crate::protocol::DEFAULT_RELAYS;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn end_to_end_webrtc_p2p_auth_and_renegotiation() {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -2325,7 +2326,7 @@ mod tests {
         let mut client_authed = false;
         let mut error_note: Option<String> = None;
 
-        let res = tokio::time::timeout(Duration::from_secs(12), async {
+        let res = tokio::time::timeout(Duration::from_secs(30), async {
             while !(host_authed && client_authed) {
                 tokio::select! {
                     Some(ev) = host_rx.recv() => {

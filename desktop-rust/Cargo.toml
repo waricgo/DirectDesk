@@ -81,6 +81,12 @@ opt-level = 3
 [profile.dev.package.hmac]
 opt-level = 3
 
+[profile.dev.package.digest]
+opt-level = 3
+
+[profile.dev.package.block-buffer]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "thin"

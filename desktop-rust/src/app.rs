@@ -431,6 +431,7 @@ impl DirectDeskApp {
         while let Ok(ev) = self.ui_rx.try_recv() {
             match ev {
                 UiEvent::HostState(s) => self.host_status = s,
+                UiEvent::HostWarning(msg) => self.show_toast(msg),
                 UiEvent::HostAuthPrompt(p) => self.auth_prompt = Some(p),
                 UiEvent::HostTrustPeerAdded(peer) => {
                     self.config
