@@ -4,9 +4,15 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      linux_only:
+        description: "Build only Linux packages (.deb, .sh, .AppImage)"
+        type: boolean
+        default: false
 
 jobs:
   build-windows:
+    if: github.event_name != 'workflow_dispatch' || inputs.linux_only != true
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -55,6 +61,7 @@ jobs:
           path: DirectDesk-Windows-Portable.exe
 
   build-macos:
+    if: github.event_name != 'workflow_dispatch' || inputs.linux_only != true
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -105,14 +112,18 @@ jobs:
         env:
           OPUS_LIB_DIR: /tmp/opus-install/lib
         run: cargo test
-      - name: Package DirectDesk-Linux-x86_64.AppImage
+      - name: Package Linux (.deb, .sh, .AppImage)
         run: bash tools/package-linux.sh
       - uses: actions/upload-artifact@v4
         with:
           name: DirectDesk-Linux-x86_64
-          path: DirectDesk-Linux-x86_64.AppImage
+          path: |
+            DirectDesk-Linux-amd64.deb
+            DirectDesk-Linux-Install.sh
+            DirectDesk-Linux-x86_64.AppImage
 
   build-android:
+    if: github.event_name != 'workflow_dispatch' || inputs.linux_only != true
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

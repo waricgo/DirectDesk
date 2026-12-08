@@ -31,7 +31,9 @@ DirectDesk — автономное кроссплатформенное при�
 | --- | --- | --- |
 | **Windows (x64)** | `DirectDesk-Windows-Portable.exe` | Один автономный `.exe` (DXGI Desktop Duplication, аппаратный H.264 Media Foundation, системный звук WASAPI Loopback, 0 внешних DLL) |
 | **macOS (Universal)** | `DirectDesk-macOS-Universal.dmg` | Apple Silicon (`arm64`) + Intel (`x86_64`), macOS 11+ (CoreGraphics, OpenH264, `CGEvent`, кнопка `⌘ ↔ Ctrl`) |
-| **Linux (x86_64)** | `DirectDesk-Linux-x86_64.AppImage` | Портативный AppImage для **X11** (`x11rb` RandR/XTest) и **Wayland** (`ashpd` XDG RemoteDesktop + ScreenCast Portal + PipeWire), звук `parec` |
+| **Linux (Ubuntu / Debian)** | `DirectDesk-Linux-amd64.deb` | Нативный `.deb` пакет (Ubuntu 22.04 / 24.04+ AMD64, ярлык в меню, иконка + автоустановка зависимостей Wayland/PipeWire и звука) |
+| **Linux (`.sh` установщик)** | `DirectDesk-Linux-Install.sh` | Универсальный `.sh` скрипт установки с проверкой SHA-256 (ставит `.deb` на Ubuntu/Debian или AppImage на других дистрибутивах) |
+| **Linux (Portable)** | `DirectDesk-Linux-x86_64.AppImage` | Портативный AppImage для **X11** (`x11rb` RandR/XTest) и **Wayland** (`ashpd` XDG Portal + PipeWire) |
 | **Android / Android TV** | `DirectDesk-Android-Universal.apk` | Единый APK (`arm64-v8a`, `armeabi-v7a`, `x86_64`), MediaProjection H.264, Accessibility тапы/пульт TV, интерфейс Leanback |
 
 ---
@@ -42,16 +44,26 @@ DirectDesk — автономное кроссплатформенное при�
 1. Скачайте и запустите `DirectDesk-Windows-Portable.exe`.
 2. Сообщите свой **9-значный код** для подключения или введите код удалённого устройства.
 
-### Linux (`AppImage` — X11 и Wayland)
-```bash
-chmod +x DirectDesk-Linux-x86_64.AppImage
-./DirectDesk-Linux-x86_64.AppImage
-```
-- **Если на Ubuntu 22.04 / 24.04 / Arch не установлен `libfuse2`**, запускайте напрямую без FUSE:
+### Linux (Ubuntu / Debian `.deb`, `.sh` скрипт или `AppImage`)
+
+- **Вариант 1 — нативный `.deb` для Ubuntu / Debian (рекомендуется)**:
   ```bash
+  sudo apt install ./DirectDesk-Linux-amd64.deb
+  ```
+  После установки запускайте **DirectDesk** из меню приложений или командой `directdesk`.
+- **Вариант 2 — установка одной командой через `.sh` (с проверкой SHA-256)**:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/waricgo/DirectDesk/main/tools/install-linux.sh | bash
+  ```
+  *(Или скачайте `DirectDesk-Linux-Install.sh` со страницы релизов и выполните `bash DirectDesk-Linux-Install.sh`.)*
+- **Вариант 3 — портативный `AppImage`**:
+  ```bash
+  chmod +x DirectDesk-Linux-x86_64.AppImage
+  ./DirectDesk-Linux-x86_64.AppImage
+  # Если нет libfuse2 (Ubuntu 22.04 / 24.04 / Arch):
   ./DirectDesk-Linux-x86_64.AppImage --appimage-extract-and-run
   ```
-- **Wayland**: при первом входящем подключении подтвердите доступ к экрану/вводу в системном окне XDG Portal — DirectDesk сохранит `restore_token` для следующих сеансов. Для раздачи экрана на Wayland нужны `pipewire` и `gstreamer` (`gst-launch-1.0` с плагином `pipewiresrc`).
+- **Wayland**: при первом входящем подключении подтвердите доступ к экрану/вводу в системном окне XDG Portal — DirectDesk сохранит `restore_token` для следующих сеансов. Пакет `.deb` автоматически подтягивает зависимости `pipewire`, `gstreamer1.0-pipewire` и `pulseaudio-utils`.
 - **Звук**: захват системного звука использует `parec @DEFAULT_MONITOR@` (PulseAudio / PipeWire-Pulse).
 
 ### macOS

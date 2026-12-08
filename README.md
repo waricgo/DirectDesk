@@ -33,7 +33,9 @@ Download the latest binaries and verify checksums (`SHA256SUMS.txt`) from **[Git
 | --- | --- | --- |
 | **Windows (x64)** | `DirectDesk-Windows-Portable.exe` | Portable single `.exe` (DXGI Desktop Duplication, Media Foundation H.264, WASAPI Loopback audio, zero external DLLs) |
 | **macOS (Universal)** | `DirectDesk-macOS-Universal.dmg` | Apple Silicon (`arm64`) + Intel (`x86_64`), macOS 11+ (CoreGraphics, OpenH264, `CGEvent`, `⌘ ↔ Ctrl` toggle) |
-| **Linux (x86_64)** | `DirectDesk-Linux-x86_64.AppImage` | Portable AppImage supporting both **X11** (`x11rb` RandR/XTest) and **Wayland** (`ashpd` XDG RemoteDesktop + ScreenCast Portal + PipeWire) + `parec` audio |
+| **Linux (Ubuntu / Debian)** | `DirectDesk-Linux-amd64.deb` | Native `.deb` package (Ubuntu 22.04 / 24.04+ AMD64, adds menu shortcut + icon + Wayland/PipeWire & audio `Recommends`) |
+| **Linux (`.sh` installer)** | `DirectDesk-Linux-Install.sh` | Universal one-command installer with SHA-256 verification (`.deb` on Ubuntu/Debian, `.AppImage` on other distros) |
+| **Linux (Portable)** | `DirectDesk-Linux-x86_64.AppImage` | Portable AppImage supporting both **X11** (`x11rb` RandR/XTest) and **Wayland** (`ashpd` XDG Portal + PipeWire) |
 | **Android / Android TV** | `DirectDesk-Android-Universal.apk` | Universal ABI (`arm64-v8a`, `armeabi-v7a`, `x86_64`), MediaProjection H.264, Accessibility touch/D-Pad control, Leanback TV UI |
 
 ---
@@ -44,16 +46,26 @@ Download the latest binaries and verify checksums (`SHA256SUMS.txt`) from **[Git
 1. Download and run `DirectDesk-Windows-Portable.exe`.
 2. Share your **9-digit code** (or enter a remote device's 9-digit code to connect).
 
-### Linux (`AppImage` — X11 & Wayland)
-```bash
-chmod +x DirectDesk-Linux-x86_64.AppImage
-./DirectDesk-Linux-x86_64.AppImage
-```
-- **No FUSE2 installed (e.g. Ubuntu 22.04 / 24.04 / Arch)?** Run without installing FUSE:
+### Linux (Ubuntu / Debian `.deb`, `.sh` Installer, or `AppImage`)
+
+- **Option 1 — Ubuntu / Debian `.deb` (Recommended)**:
   ```bash
+  sudo apt install ./DirectDesk-Linux-amd64.deb
+  ```
+  Then open **DirectDesk** from the Applications menu or run `directdesk`.
+- **Option 2 — One-command `.sh` installer (auto-verifies SHA-256)**:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/waricgo/DirectDesk/main/tools/install-linux.sh | bash
+  ```
+  *(Or download `DirectDesk-Linux-Install.sh` from Releases and run `bash DirectDesk-Linux-Install.sh`.)*
+- **Option 3 — Portable `AppImage`**:
+  ```bash
+  chmod +x DirectDesk-Linux-x86_64.AppImage
+  ./DirectDesk-Linux-x86_64.AppImage
+  # Without FUSE2 (e.g. Ubuntu 22.04/24.04/Arch):
   ./DirectDesk-Linux-x86_64.AppImage --appimage-extract-and-run
   ```
-- **Wayland**: On the first incoming session, approve screen/input sharing in the system XDG Desktop Portal dialog (DirectDesk saves the `restore_token` so future sessions reconnect automatically). Ensure `pipewire` and `gstreamer` (`gst-launch-1.0` + `pipewiresrc`) are installed for Wayland host capture.
+- **Wayland**: On the first incoming session, approve screen/input sharing in the system XDG Desktop Portal dialog (DirectDesk saves the `restore_token` so future sessions reconnect automatically). Ensure `pipewire` and `gstreamer` (`gst-launch-1.0` + `pipewiresrc`) are installed for Wayland host capture (installed automatically by `.deb`).
 - **Audio**: System audio capture on Linux uses `parec @DEFAULT_MONITOR@` (PulseAudio / PipeWire-Pulse).
 
 ### macOS
