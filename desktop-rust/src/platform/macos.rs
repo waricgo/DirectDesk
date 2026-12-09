@@ -17,7 +17,7 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
 pub use crate::audio_cpal::{run_host_audio_loop, spawn_client_audio_player};
 pub use crate::codec_openh264::{H264Decoder, H264Encoder};
-use crate::media_types::{CapturedBgra, MonitorDescriptor};
+use crate::media_types::{CapturedBgra, HostMouseArbitrator, MonitorDescriptor, MouseArbitration};
 use crate::protocol::PlatformKind;
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -28,6 +28,17 @@ extern "C" {
 static CONTROL_AUTHORIZED: AtomicBool = AtomicBool::new(false);
 static SELECTED_DISPLAY_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static PRESSED_BUTTONS_MASK: AtomicU8 = AtomicU8::new(0); // bit 0: left, bit 1: right, bit 2: middle
+static MOUSE_ARBITRATOR: OnceLock<Mutex<HostMouseArbitrator>> = OnceLock::new();
+
+fn mouse_arbitrator() -> &'static Mutex<HostMouseArbitrator> {
+    MOUSE_ARBITRATOR.get_or_init(|| Mutex::new(HostMouseArbitrator::new()))
+}
+
+fn current_cursor_pos(src: &CGEventSource) -> Option<(i32, i32)> {
+    let ev = CGEvent::new(src.clone()).ok()?;
+    let pt = ev.location();
+    Some((pt.x.round() as i32, pt.y.round() as i32))
+}
 
 const BTN_LEFT_MASK: u8 = 1;
 const BTN_RIGHT_MASK: u8 = 2;
@@ -55,6 +66,9 @@ pub fn set_control_authorized(authorized: bool) {
     CONTROL_AUTHORIZED.store(authorized, Ordering::SeqCst);
     if !authorized {
         PRESSED_BUTTONS_MASK.store(0, Ordering::SeqCst);
+        if let Ok(mut arb) = mouse_arbitrator().lock() {
+            arb.reset();
+        }
     }
 }
 
@@ -264,6 +278,20 @@ pub fn inject_mouse_move(x_norm: f64, y_norm: f64) {
         return;
     };
     let pt = norm_to_logical_point(x_norm, y_norm);
+    let actual = current_cursor_pos(&src);
+    let decision = mouse_arbitrator()
+        .lock()
+        .map(|mut arb| {
+            arb.check_remote_event(
+                actual,
+                Some((pt.x.round() as i32, pt.y.round() as i32)),
+                false,
+            )
+        })
+        .unwrap_or(MouseArbitration::Allow);
+    if decision != MouseArbitration::Allow {
+        return;
+    }
     let mask = PRESSED_BUTTONS_MASK.load(Ordering::Relaxed);
     let (ev_type, btn) = if (mask & BTN_LEFT_MASK) != 0 {
         (CGEventType::LeftMouseDragged, CGMouseButton::Left)
@@ -287,6 +315,27 @@ pub fn inject_mouse_button(button: &str, down: bool, x_norm: f64, y_norm: f64) {
         return;
     };
     let pt = norm_to_logical_point(x_norm, y_norm);
+    let actual = current_cursor_pos(&src);
+    let decision = mouse_arbitrator()
+        .lock()
+        .map(|mut arb| {
+            arb.check_remote_event(
+                actual,
+                Some((pt.x.round() as i32, pt.y.round() as i32)),
+                !down,
+            )
+        })
+        .unwrap_or(MouseArbitration::Allow);
+    if decision == MouseArbitration::Yield {
+        return;
+    }
+    let post_pt = if decision == MouseArbitration::AllowReleaseOnly {
+        actual
+            .map(|(x, y)| CGPoint::new(x as f64, y as f64))
+            .unwrap_or(pt)
+    } else {
+        pt
+    };
     let (ev_type, btn, mask_bit) = match (button, down) {
         ("right", true) => (CGEventType::RightMouseDown, CGMouseButton::Right, BTN_RIGHT_MASK),
         ("right", false) => (CGEventType::RightMouseUp, CGMouseButton::Right, BTN_RIGHT_MASK),
@@ -300,7 +349,7 @@ pub fn inject_mouse_button(button: &str, down: bool, x_norm: f64, y_norm: f64) {
     } else {
         PRESSED_BUTTONS_MASK.fetch_and(!mask_bit, Ordering::Relaxed);
     }
-    if let Ok(ev) = CGEvent::new_mouse_event(src, ev_type, pt, btn) {
+    if let Ok(ev) = CGEvent::new_mouse_event(src, ev_type, post_pt, btn) {
         ev.post(CGEventTapLocation::HID);
     }
 }
@@ -312,6 +361,14 @@ pub fn inject_mouse_wheel(delta_x: f64, delta_y: f64) {
     let Some(src) = event_source() else {
         return;
     };
+    let actual = current_cursor_pos(&src);
+    let decision = mouse_arbitrator()
+        .lock()
+        .map(|mut arb| arb.check_remote_event(actual, None, false))
+        .unwrap_or(MouseArbitration::Allow);
+    if decision != MouseArbitration::Allow {
+        return;
+    }
     let dy = (-delta_y).clamp(-120.0, 120.0).round() as i32;
     let dx = (-delta_x).clamp(-120.0, 120.0).round() as i32;
     if dy == 0 && dx == 0 {

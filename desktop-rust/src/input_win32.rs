@@ -2,7 +2,7 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Foundation::{GlobalFree, BOOL, HGLOBAL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{GlobalFree, BOOL, HGLOBAL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
@@ -22,16 +22,28 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetMessageW, GetSystemMetrics, MONITORINFOF_PRIMARY, MSG, SM_CXVIRTUALSCREEN,
+    GetCursorPos, GetMessageW, GetSystemMetrics, MONITORINFOF_PRIMARY, MSG, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_HOTKEY,
 };
 
 pub use crate::media_types::MonitorDescriptor;
+use crate::media_types::{HostMouseArbitrator, MouseArbitration};
 
 const CF_UNICODETEXT_U32: u32 = 13;
 
 static CONTROL_AUTHORIZED: AtomicBool = AtomicBool::new(false);
 static SELECTED_DISPLAY_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static MOUSE_ARBITRATOR: OnceLock<Mutex<HostMouseArbitrator>> = OnceLock::new();
+
+fn mouse_arbitrator() -> &'static Mutex<HostMouseArbitrator> {
+    MOUSE_ARBITRATOR.get_or_init(|| Mutex::new(HostMouseArbitrator::new()))
+}
+
+fn current_cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt).ok()? };
+    Some((pt.x, pt.y))
+}
 
 pub fn init_dpi_awareness() {
     unsafe {
@@ -41,6 +53,11 @@ pub fn init_dpi_awareness() {
 
 pub fn set_control_authorized(authorized: bool) {
     CONTROL_AUTHORIZED.store(authorized, Ordering::SeqCst);
+    if !authorized {
+        if let Ok(mut arb) = mouse_arbitrator().lock() {
+            arb.reset();
+        }
+    }
 }
 
 pub fn is_control_authorized() -> bool {
@@ -163,7 +180,7 @@ pub fn compute_span_bounds() -> Option<(i32, i32, i32, i32)> {
     }
 }
 
-fn norm_to_virtual_coords(x_norm: f64, y_norm: f64) -> (i32, i32) {
+fn norm_to_virtual_coords(x_norm: f64, y_norm: f64) -> (i32, i32, i32, i32) {
     let cx = x_norm.clamp(0.0, 1.0);
     let cy = y_norm.clamp(0.0, 1.0);
     let mon = get_selected_monitor();
@@ -182,7 +199,12 @@ fn norm_to_virtual_coords(x_norm: f64, y_norm: f64) -> (i32, i32) {
 
     let vx = (((target_x - v_left as f64) * 65535.0) / (v_width - 1).max(1) as f64).round() as i32;
     let vy = (((target_y - v_top as f64) * 65535.0) / (v_height - 1).max(1) as f64).round() as i32;
-    (vx.clamp(0, 65535), vy.clamp(0, 65535))
+    (
+        vx.clamp(0, 65535),
+        vy.clamp(0, 65535),
+        target_x.round() as i32,
+        target_y.round() as i32,
+    )
 }
 
 fn send_inputs(inputs: &[INPUT]) {
@@ -198,7 +220,14 @@ pub fn inject_mouse_move(x_norm: f64, y_norm: f64) {
     if !is_control_authorized() {
         return;
     }
-    let (vx, vy) = norm_to_virtual_coords(x_norm, y_norm);
+    let (vx, vy, px, py) = norm_to_virtual_coords(x_norm, y_norm);
+    let decision = mouse_arbitrator()
+        .lock()
+        .map(|mut arb| arb.check_remote_event(current_cursor_pos(), Some((px, py)), false))
+        .unwrap_or(MouseArbitration::Allow);
+    if decision != MouseArbitration::Allow {
+        return;
+    }
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -219,7 +248,14 @@ pub fn inject_mouse_button(button: &str, down: bool, x_norm: f64, y_norm: f64) {
     if !is_control_authorized() {
         return;
     }
-    let (vx, vy) = norm_to_virtual_coords(x_norm, y_norm);
+    let (vx, vy, px, py) = norm_to_virtual_coords(x_norm, y_norm);
+    let decision = mouse_arbitrator()
+        .lock()
+        .map(|mut arb| arb.check_remote_event(current_cursor_pos(), Some((px, py)), !down))
+        .unwrap_or(MouseArbitration::Allow);
+    if decision == MouseArbitration::Yield {
+        return;
+    }
     let btn_flag: MOUSE_EVENT_FLAGS = match (button, down) {
         ("right", true) => MOUSEEVENTF_RIGHTDOWN,
         ("right", false) => MOUSEEVENTF_RIGHTUP,
@@ -228,17 +264,23 @@ pub fn inject_mouse_button(button: &str, down: bool, x_norm: f64, y_norm: f64) {
         (_, true) => MOUSEEVENTF_LEFTDOWN,
         (_, false) => MOUSEEVENTF_LEFTUP,
     };
+    let (dx, dy, flags) = if decision == MouseArbitration::AllowReleaseOnly {
+        (0, 0, btn_flag)
+    } else {
+        (
+            vx,
+            vy,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | btn_flag,
+        )
+    };
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
-                dx: vx,
-                dy: vy,
+                dx,
+                dy,
                 mouseData: 0,
-                dwFlags: MOUSEEVENTF_MOVE
-                    | MOUSEEVENTF_ABSOLUTE
-                    | MOUSEEVENTF_VIRTUALDESK
-                    | btn_flag,
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -249,6 +291,13 @@ pub fn inject_mouse_button(button: &str, down: bool, x_norm: f64, y_norm: f64) {
 
 pub fn inject_mouse_wheel(delta_x: f64, delta_y: f64) {
     if !is_control_authorized() {
+        return;
+    }
+    let decision = mouse_arbitrator()
+        .lock()
+        .map(|mut arb| arb.check_remote_event(current_cursor_pos(), None, false))
+        .unwrap_or(MouseArbitration::Allow);
+    if decision != MouseArbitration::Allow {
         return;
     }
     let mut inputs = Vec::with_capacity(2);

@@ -1,4 +1,103 @@
+use std::time::{Duration, Instant};
+
 use crate::protocol::ScreenInfo;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseArbitration {
+    /// Proceed with full pointer move / click / wheel injection.
+    Allow,
+    /// Host mouse is currently active, so do not move cursor, but allow button release to prevent stuck keys/buttons.
+    AllowReleaseOnly,
+    /// Host user physically moved their mouse; temporarily yield remote mouse input.
+    Yield,
+}
+
+/// Cooperative mouse priority between the local Host user and remote Client (AnyDesk/Supremo style).
+/// If the physical OS cursor diverges by > 10 px from the last position injected by DirectDesk,
+/// remote mouse moves/clicks/wheel yield for 1200 ms (extended while the Host keeps moving).
+/// Button-release (`!down`) events are never blocked so held mouse buttons cannot get stuck.
+#[derive(Default)]
+pub struct HostMouseArbitrator {
+    expected_pos: Option<(i32, i32)>,
+    last_remote_at: Option<Instant>,
+    yield_until: Option<Instant>,
+}
+
+impl HostMouseArbitrator {
+    pub const YIELD_DURATION: Duration = Duration::from_millis(1200);
+    const ACTIVE_WINDOW: Duration = Duration::from_millis(2000);
+    const OVERRIDE_THRESHOLD_PX: i32 = 10;
+    const MOTION_KEEPALIVE_PX: i32 = 4;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.expected_pos = None;
+        self.last_remote_at = None;
+        self.yield_until = None;
+    }
+
+    pub fn check_remote_event(
+        &mut self,
+        actual_pos: Option<(i32, i32)>,
+        target_pos: Option<(i32, i32)>,
+        is_release: bool,
+    ) -> MouseArbitration {
+        self.check_remote_event_at(Instant::now(), actual_pos, target_pos, is_release)
+    }
+
+    pub fn check_remote_event_at(
+        &mut self,
+        now: Instant,
+        actual_pos: Option<(i32, i32)>,
+        target_pos: Option<(i32, i32)>,
+        is_release: bool,
+    ) -> MouseArbitration {
+        if let Some(until) = self.yield_until {
+            if now < until {
+                if let (Some((ax, ay)), Some((ex, ey))) = (actual_pos, self.expected_pos) {
+                    if (ax - ex).abs().max((ay - ey).abs()) > Self::MOTION_KEEPALIVE_PX {
+                        self.yield_until = Some(now + Self::YIELD_DURATION);
+                        self.expected_pos = Some((ax, ay));
+                    }
+                }
+                return if is_release {
+                    MouseArbitration::AllowReleaseOnly
+                } else {
+                    MouseArbitration::Yield
+                };
+            }
+            self.yield_until = None;
+            self.expected_pos = None;
+        }
+
+        if let (Some((ax, ay)), Some((ex, ey)), Some(last_t)) =
+            (actual_pos, self.expected_pos, self.last_remote_at)
+        {
+            if now.saturating_duration_since(last_t) <= Self::ACTIVE_WINDOW
+                && (ax - ex).abs().max((ay - ey).abs()) > Self::OVERRIDE_THRESHOLD_PX
+            {
+                self.yield_until = Some(now + Self::YIELD_DURATION);
+                self.expected_pos = Some((ax, ay));
+                return if is_release {
+                    MouseArbitration::AllowReleaseOnly
+                } else {
+                    MouseArbitration::Yield
+                };
+            }
+        }
+
+        if let Some(t) = target_pos {
+            self.expected_pos = Some(t);
+        } else if let Some(a) = actual_pos {
+            self.expected_pos = Some(a);
+        }
+        self.last_remote_at = Some(now);
+        MouseArbitration::Allow
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MonitorDescriptor {
@@ -251,5 +350,77 @@ mod tests {
         assert!((y[0] as i32 - 82).abs() <= 2);
         assert!((u[0] as i32 - 90).abs() <= 2);
         assert!((v[0] as i32 - 240).abs() <= 2);
+    }
+
+    #[test]
+    fn test_host_mouse_arbitrator_yields_on_local_motion_and_never_blocks_release() {
+        let mut arb = HostMouseArbitrator::new();
+        let t0 = Instant::now();
+
+        // First remote move establishes expected_pos = (500, 500)
+        assert_eq!(
+            arb.check_remote_event_at(t0, Some((100, 100)), Some((500, 500)), false),
+            MouseArbitration::Allow
+        );
+        // Subsequent move with small rounding jitter (<= 10 px) stays allowed
+        assert_eq!(
+            arb.check_remote_event_at(
+                t0 + Duration::from_millis(20),
+                Some((503, 498)),
+                Some((600, 520)),
+                false,
+            ),
+            MouseArbitration::Allow
+        );
+        // Host physically moves cursor to (900, 520) -> immediate yield for 1200 ms
+        assert_eq!(
+            arb.check_remote_event_at(
+                t0 + Duration::from_millis(50),
+                Some((900, 520)),
+                Some((610, 525)),
+                false,
+            ),
+            MouseArbitration::Yield
+        );
+        // Button release during yield is never dropped, and must not warp cursor back
+        assert_eq!(
+            arb.check_remote_event_at(
+                t0 + Duration::from_millis(100),
+                Some((900, 520)),
+                Some((610, 525)),
+                true,
+            ),
+            MouseArbitration::AllowReleaseOnly
+        );
+        // Continued Host physical motion at +700 ms extends yield window another 1200 ms
+        assert_eq!(
+            arb.check_remote_event_at(
+                t0 + Duration::from_millis(700),
+                Some((960, 540)),
+                Some((620, 530)),
+                false,
+            ),
+            MouseArbitration::Yield
+        );
+        // Still yielded at +1400 ms (700 ms after last local move)
+        assert_eq!(
+            arb.check_remote_event_at(
+                t0 + Duration::from_millis(1400),
+                Some((960, 540)),
+                Some((630, 530)),
+                false,
+            ),
+            MouseArbitration::Yield
+        );
+        // Resumes smoothly after 1200 ms of Host stillness (t0 + 1950 ms)
+        assert_eq!(
+            arb.check_remote_event_at(
+                t0 + Duration::from_millis(1950),
+                Some((960, 540)),
+                Some((640, 530)),
+                false,
+            ),
+            MouseArbitration::Allow
+        );
     }
 }

@@ -22,7 +22,7 @@ use x11rb::rust_connection::RustConnection;
 pub use crate::audio_cpal::{run_host_audio_loop, spawn_client_audio_player};
 pub use crate::codec_openh264::{H264Decoder, H264Encoder};
 use crate::config::{load_or_init_config, update_wayland_restore_token};
-use crate::media_types::{CapturedBgra, MonitorDescriptor};
+use crate::media_types::{CapturedBgra, HostMouseArbitrator, MonitorDescriptor, MouseArbitration};
 use crate::protocol::PlatformKind;
 
 static CONTROL_AUTHORIZED: AtomicBool = AtomicBool::new(false);
@@ -30,6 +30,11 @@ static SELECTED_DISPLAY_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static CLIPBOARD_HOLDER: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
 static WAYLAND_STATE: OnceLock<Mutex<Option<WaylandHandle>>> = OnceLock::new();
 static LAST_CAPTURE_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static MOUSE_ARBITRATOR: OnceLock<Mutex<HostMouseArbitrator>> = OnceLock::new();
+
+fn mouse_arbitrator() -> &'static Mutex<HostMouseArbitrator> {
+    MOUSE_ARBITRATOR.get_or_init(|| Mutex::new(HostMouseArbitrator::new()))
+}
 
 #[derive(Clone)]
 struct WaylandHandle {
@@ -87,6 +92,11 @@ pub fn is_wayland_session() -> bool {
 
 pub fn set_control_authorized(authorized: bool) {
     CONTROL_AUTHORIZED.store(authorized, Ordering::SeqCst);
+    if !authorized {
+        if let Ok(mut arb) = mouse_arbitrator().lock() {
+            arb.reset();
+        }
+    }
 }
 
 pub fn is_control_authorized() -> bool {
@@ -337,7 +347,7 @@ async fn run_remote_desktop_portal_attempt(
     dimensions: &Arc<Mutex<(u32, u32)>>,
     shutdown: &Arc<AtomicBool>,
     input_rx: &mut mpsc::UnboundedReceiver<WaylandCmd>,
-    init_tx: &std::sync::mpsc::SyncSender<Result<(), String>>,
+    init_tx: &std::sync::mpsc::SyncSender<Result<Option<String>, String>>,
 ) -> Result<(), String> {
     let rd = RemoteDesktop::new()
         .await
@@ -365,16 +375,13 @@ async fn run_remote_desktop_portal_attempt(
         .response()
         .map_err(|e| format!("select_devices resp: {e}"))?;
 
-    let mut sc_opts = ashpd::desktop::screencast::SelectSourcesOptions::default()
-        .set_sources(SourceType::MONITOR | SourceType::VIRTUAL)
+    // Per XDG Desktop Portal v2 spec, persistence (persist_mode / restore_token) for combined
+    // RemoteDesktop + ScreenCast sessions MUST only be set on RemoteDesktop.SelectDevices,
+    // never on ScreenCast.SelectSources (xdg-desktop-portal-gnome rejects it otherwise).
+    let sc_opts = ashpd::desktop::screencast::SelectSourcesOptions::default()
+        .set_sources(SourceType::MONITOR)
         .set_cursor_mode(CursorMode::EMBEDDED)
-        .set_multiple(false)
-        .set_persist_mode(PersistMode::ExplicitlyRevoked);
-    if let Some(tok) = saved_token {
-        if !tok.trim().is_empty() {
-            sc_opts = sc_opts.set_restore_token(tok);
-        }
-    }
+        .set_multiple(false);
     sc.select_sources(&session, sc_opts)
         .await
         .map_err(|e| format!("select_sources: {e}"))?
@@ -388,19 +395,36 @@ async fn run_remote_desktop_portal_attempt(
         .response()
         .map_err(|e| format!("remote_desktop start resp: {e}"))?;
 
-    if let Some(new_tok) = selected.restore_token() {
-        let _ = update_wayland_restore_token(new_tok);
+    let has_pointer = selected.devices().contains(DeviceType::POINTER);
+    if !has_pointer && saved_token.is_some() {
+        let _ = session.close().await;
+        let _ = update_wayland_restore_token("");
+        return Err("Stored Wayland restore token lacked pointer permission".to_string());
     }
+
+    let warning = if has_pointer {
+        if let Some(new_tok) = selected.restore_token() {
+            let _ = update_wayland_restore_token(new_tok);
+        }
+        None
+    } else {
+        Some(
+            "Wayland RemoteDesktop started without mouse control permission (view-only). Re-share screen and allow remote control in the system dialog."
+                .to_string(),
+        )
+    };
 
     let stream = selected
         .streams()
         .first()
         .ok_or_else(|| "No PipeWire stream returned by Wayland portal".to_string())?;
     let node_id = stream.pipe_wire_node_id();
-    let (raw_w, raw_h) = stream
+    let (logical_w, logical_h) = stream
         .size()
-        .map(|(w, h)| (w.max(320) as u32, h.max(240) as u32))
-        .unwrap_or((1920, 1080));
+        .map(|(w, h)| (w.max(1) as f64, h.max(1) as f64))
+        .unwrap_or((1920.0, 1080.0));
+    let raw_w = (logical_w.round() as u32).max(320);
+    let raw_h = (logical_h.round() as u32).max(240);
     let sw = (raw_w + 1) & !1;
     let sh = (raw_h + 1) & !1;
     if let Ok(mut d) = dimensions.lock() {
@@ -423,14 +447,14 @@ async fn run_remote_desktop_portal_attempt(
         shutdown.clone(),
     )?;
 
-    let _ = init_tx.send(Ok(()));
+    let _ = init_tx.send(Ok(warning));
 
     while !shutdown.load(Ordering::SeqCst) {
         match tokio::time::timeout(Duration::from_millis(200), input_rx.recv()).await {
             Ok(Some(cmd)) => match cmd {
                 WaylandCmd::MouseMove { x_norm, y_norm } => {
-                    let px = x_norm.clamp(0.0, 1.0) * (sw as f64);
-                    let py = y_norm.clamp(0.0, 1.0) * (sh as f64);
+                    let px = x_norm.clamp(0.0, 1.0) * (logical_w - 1.0).max(1.0);
+                    let py = y_norm.clamp(0.0, 1.0) * (logical_h - 1.0).max(1.0);
                     let _ = rd
                         .notify_pointer_motion_absolute(
                             &session,
@@ -487,11 +511,12 @@ async fn run_remote_desktop_portal_attempt(
 }
 
 async fn run_screencast_only_portal(
+    reason: &str,
     latest_frame: &Arc<Mutex<Option<CapturedBgra>>>,
     frame_seq: &Arc<AtomicU64>,
     dimensions: &Arc<Mutex<(u32, u32)>>,
     shutdown: &Arc<AtomicBool>,
-    init_tx: &std::sync::mpsc::SyncSender<Result<(), String>>,
+    init_tx: &std::sync::mpsc::SyncSender<Result<Option<String>, String>>,
 ) -> Result<(), String> {
     let sc = Screencast::new()
         .await
@@ -502,7 +527,7 @@ async fn run_screencast_only_portal(
         .map_err(|e| format!("screencast create_session: {e}"))?;
 
     let sc_opts = ashpd::desktop::screencast::SelectSourcesOptions::default()
-        .set_sources(SourceType::MONITOR | SourceType::VIRTUAL)
+        .set_sources(SourceType::MONITOR)
         .set_cursor_mode(CursorMode::EMBEDDED)
         .set_multiple(false)
         .set_persist_mode(PersistMode::DoNot);
@@ -550,7 +575,9 @@ async fn run_screencast_only_portal(
         shutdown.clone(),
     )?;
 
-    let _ = init_tx.send(Ok(()));
+    let _ = init_tx.send(Ok(Some(format!(
+        "Wayland RemoteDesktop unavailable ({reason}) — running in view-only mode (mouse/keyboard disabled)."
+    ))));
 
     while !shutdown.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -606,7 +633,7 @@ fn ensure_wayland_session_started() -> Result<WaylandHandle, String> {
         *guard = Some(handle.clone());
     }
 
-    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<Option<String>, String>>(1);
 
     h_rt.spawn(async move {
         let saved_token = load_or_init_config()
@@ -640,17 +667,20 @@ fn ensure_wayland_session_started() -> Result<WaylandHandle, String> {
         }
 
         // Fall back to Screencast-only portal if RemoteDesktop portal is unsupported on this compositor
-        if portal_res.is_err() && !shutdown.load(Ordering::SeqCst) {
-            if let Ok(()) = run_screencast_only_portal(
-                &latest_frame,
-                &frame_seq,
-                &dimensions,
-                &shutdown,
-                &init_tx,
-            )
-            .await
-            {
-                portal_res = Ok(());
+        if let Err(ref rd_err) = portal_res {
+            if !shutdown.load(Ordering::SeqCst) {
+                if let Ok(()) = run_screencast_only_portal(
+                    rd_err,
+                    &latest_frame,
+                    &frame_seq,
+                    &dimensions,
+                    &shutdown,
+                    &init_tx,
+                )
+                .await
+                {
+                    portal_res = Ok(());
+                }
             }
         }
 
@@ -661,8 +691,8 @@ fn ensure_wayland_session_started() -> Result<WaylandHandle, String> {
     });
 
     match init_rx.recv_timeout(Duration::from_secs(60)) {
-        Ok(Ok(())) => {
-            set_last_capture_error(None);
+        Ok(Ok(warning)) => {
+            set_last_capture_error(warning);
             Ok(handle)
         }
         Ok(Err(e)) => {
@@ -695,10 +725,7 @@ impl ScreenCapturer {
     pub fn new(monitor: MonitorDescriptor) -> Self {
         let (wayland, x11) = if is_wayland_session() {
             match ensure_wayland_session_started() {
-                Ok(wh) => {
-                    set_last_capture_error(None);
-                    (Some(wh), None)
-                }
+                Ok(wh) => (Some(wh), None),
                 Err(err) => {
                     set_last_capture_error(Some(err));
                     (None, None)
@@ -833,6 +860,20 @@ pub fn inject_mouse_move(x_norm: f64, y_norm: f64) {
     let ay = (mon.y as f64 + y_norm.clamp(0.0, 1.0) * (mon.height - 1).max(1) as f64).round() as i16;
     if let Ok(guard) = x11_conn().lock() {
         if let Some((conn, root, _)) = guard.as_ref() {
+            let actual = conn
+                .query_pointer(*root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| (r.root_x as i32, r.root_y as i32));
+            let decision = mouse_arbitrator()
+                .lock()
+                .map(|mut arb| {
+                    arb.check_remote_event(actual, Some((ax as i32, ay as i32)), false)
+                })
+                .unwrap_or(MouseArbitration::Allow);
+            if decision != MouseArbitration::Allow {
+                return;
+            }
             let _ = conn.xtest_fake_input(6, 0, x11rb::CURRENT_TIME, *root, ax, ay, 0);
             let _ = conn.flush();
         }
@@ -853,7 +894,9 @@ pub fn inject_mouse_button(button: &str, down: bool, x_norm: f64, y_norm: f64) {
         let _ = wh.input_tx.send(WaylandCmd::MouseButton { evdev_btn, down });
         return;
     }
-    inject_mouse_move(x_norm, y_norm);
+    let mon = get_selected_monitor();
+    let ax = (mon.x as f64 + x_norm.clamp(0.0, 1.0) * (mon.width - 1).max(1) as f64).round() as i16;
+    let ay = (mon.y as f64 + y_norm.clamp(0.0, 1.0) * (mon.height - 1).max(1) as f64).round() as i16;
     let xbtn = match button {
         "middle" => 2u8,
         "right" => 3u8,
@@ -862,6 +905,23 @@ pub fn inject_mouse_button(button: &str, down: bool, x_norm: f64, y_norm: f64) {
     let ev_type = if down { 4u8 } else { 5u8 };
     if let Ok(guard) = x11_conn().lock() {
         if let Some((conn, root, _)) = guard.as_ref() {
+            let actual = conn
+                .query_pointer(*root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| (r.root_x as i32, r.root_y as i32));
+            let decision = mouse_arbitrator()
+                .lock()
+                .map(|mut arb| {
+                    arb.check_remote_event(actual, Some((ax as i32, ay as i32)), !down)
+                })
+                .unwrap_or(MouseArbitration::Allow);
+            if decision == MouseArbitration::Yield {
+                return;
+            }
+            if decision == MouseArbitration::Allow {
+                let _ = conn.xtest_fake_input(6, 0, x11rb::CURRENT_TIME, *root, ax, ay, 0);
+            }
             let _ = conn.xtest_fake_input(ev_type, xbtn, x11rb::CURRENT_TIME, *root, 0, 0, 0);
             let _ = conn.flush();
         }
@@ -891,6 +951,18 @@ pub fn inject_mouse_wheel(delta_x: f64, delta_y: f64) {
     }
     if let Ok(guard) = x11_conn().lock() {
         if let Some((conn, root, _)) = guard.as_ref() {
+            let actual = conn
+                .query_pointer(*root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| (r.root_x as i32, r.root_y as i32));
+            let decision = mouse_arbitrator()
+                .lock()
+                .map(|mut arb| arb.check_remote_event(actual, None, false))
+                .unwrap_or(MouseArbitration::Allow);
+            if decision != MouseArbitration::Allow {
+                return;
+            }
             if delta_y.abs() > 0.01 {
                 let btn = if delta_y < 0.0 { 4u8 } else { 5u8 };
                 let _ = conn.xtest_fake_input(4, btn, x11rb::CURRENT_TIME, *root, 0, 0, 0);

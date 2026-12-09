@@ -1073,6 +1073,7 @@ impl DirectDeskApp {
 
                 let tex_id = self.video_tex.as_ref().unwrap().id();
                 let mut scroll_area = ScrollArea::both()
+                    .drag_to_scroll(false)
                     .auto_shrink([false, false])
                     .scroll_bar_visibility(if self.config.viewport_mode == ViewportMode::Fit {
                         egui::scroll_area::ScrollBarVisibility::AlwaysHidden
@@ -1115,11 +1116,9 @@ impl DirectDeskApp {
                     );
 
                     if geom.scrollable && (self.hand_mode || space_held) {
-                        ui.ctx().set_cursor_icon(if is_dragging_pan {
-                            egui::CursorIcon::Grabbing
-                        } else {
-                            egui::CursorIcon::Grab
-                        });
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    } else if img_hovered {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
                     }
                 });
 
@@ -1432,7 +1431,7 @@ impl DirectDeskApp {
                     ui.add_space(14.0);
                 }
 
-                ScrollArea::vertical().show(ui, |ui| {
+                ScrollArea::vertical().drag_to_scroll(false).show(ui, |ui| {
                     ui.columns(2, |cols| {
                         // LEFT CARD: This Device (Host)
                         card_frame().show(&mut cols[0], |ui| {
@@ -2010,7 +2009,10 @@ impl DirectDeskApp {
                 );
                 if !upd.notes.is_empty() {
                     ui.add_space(6.0);
-                    ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                    ScrollArea::vertical()
+                        .drag_to_scroll(false)
+                        .max_height(140.0)
+                        .show(ui, |ui| {
                         ui.label(RichText::new(&upd.notes).color(TEXT_MUTED).size(12.0));
                     });
                 }
@@ -2225,8 +2227,10 @@ fn install_system_fonts(ctx: &egui::Context) {
         vec![
             ("sys_segoe", font_dir.join("segoeui.ttf")),
             ("sys_arial", font_dir.join("arial.ttf")),
+            ("sys_tahoma", font_dir.join("tahoma.ttf")),
             ("sys_sym", font_dir.join("seguisym.ttf")),
             ("sys_cjk", font_dir.join("msyh.ttc")),
+            ("sys_simhei", font_dir.join("simhei.ttf")),
             ("sys_kr", font_dir.join("malgun.ttf")),
             ("sys_indic", font_dir.join("Nirmala.ttf")),
         ]
@@ -2245,7 +2249,16 @@ fn install_system_fonts(ctx: &egui::Context) {
         ("sys_dejavu", std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")),
         ("sys_dejavu2", std::path::PathBuf::from("/usr/share/fonts/TTF/DejaVuSans.ttf")),
         ("sys_ubuntu", std::path::PathBuf::from("/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf")),
-        ("sys_cjk", std::path::PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")),
+        ("sys_freesans", std::path::PathBuf::from("/usr/share/fonts/truetype/freefont/FreeSans.ttf")),
+        ("sys_noto_dev", std::path::PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf")),
+        ("sys_lohit_dev", std::path::PathBuf::from("/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf")),
+        ("sys_gargi", std::path::PathBuf::from("/usr/share/fonts/truetype/Gargi/Gargi.ttf")),
+        ("sys_noto_arab", std::path::PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf")),
+        ("sys_droid_cjk", std::path::PathBuf::from("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf")),
+        ("sys_noto_cjk", std::path::PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")),
+        ("sys_wqy_micro", std::path::PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc")),
+        ("sys_wqy_zen", std::path::PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc")),
+        ("sys_uming", std::path::PathBuf::from("/usr/share/fonts/truetype/arphic/uming.ttc")),
     ];
 
     for (name, p) in candidates {
@@ -2257,10 +2270,13 @@ fn install_system_fonts(ctx: &egui::Context) {
         }
     }
     if !loaded_names.is_empty() {
+        let mono_fallbacks = loaded_names.clone();
         let prop = fonts.families.entry(FontFamily::Proportional).or_default();
         for (idx, name) in loaded_names.into_iter().enumerate() {
             prop.insert(idx, name);
         }
+        let mono = fonts.families.entry(FontFamily::Monospace).or_default();
+        mono.extend(mono_fallbacks);
     }
     ctx.set_fonts(fonts);
 }

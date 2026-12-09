@@ -119,24 +119,68 @@ fn extract_sha256_from_notes(notes: &str, asset_name: &str) -> Option<String> {
     None
 }
 
-fn asset_matches_os(asset_name: &str, target_os: &str) -> bool {
+/// Detects whether this Linux process was installed via a system `.deb` package (`/usr/bin/directdesk`)
+/// rather than running as a portable `.AppImage`.
+pub fn linux_uses_deb_package() -> bool {
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty())
+            .is_some()
+        {
+            return false;
+        }
+        let exe_is_system = std::env::current_exe()
+            .ok()
+            .map(|p| p.starts_with("/usr") || p.starts_with("/opt"))
+            .unwrap_or(false);
+        exe_is_system && std::path::Path::new("/usr/bin/dpkg").exists()
+    }
+}
+
+fn asset_matches_os(asset_name: &str, target_os: &str, linux_deb: bool) -> bool {
     let lower = asset_name.to_lowercase();
     match target_os {
         "windows" => lower.ends_with(".exe"),
         "macos" => lower.ends_with(".dmg"),
-        "linux" => lower.ends_with(".appimage"),
+        "linux" => {
+            if linux_deb {
+                lower.ends_with(".deb")
+            } else {
+                lower.ends_with(".appimage")
+            }
+        }
         _ => false,
     }
 }
 
 pub fn parse_update_info(json: &Value, current_version: &str) -> UpdateCandidate {
-    parse_update_info_for_os(json, current_version, std::env::consts::OS)
+    parse_update_info_with_format(
+        json,
+        current_version,
+        std::env::consts::OS,
+        linux_uses_deb_package(),
+    )
 }
 
+#[allow(dead_code)]
 pub fn parse_update_info_for_os(
     json: &Value,
     current_version: &str,
     target_os: &str,
+) -> UpdateCandidate {
+    parse_update_info_with_format(json, current_version, target_os, false)
+}
+
+pub fn parse_update_info_with_format(
+    json: &Value,
+    current_version: &str,
+    target_os: &str,
+    linux_deb: bool,
 ) -> UpdateCandidate {
     let no_update = UpdateCandidate {
         available: false,
@@ -164,7 +208,7 @@ pub fn parse_update_info_for_os(
             let Some(asset) = assets.iter().find(|a| {
                 a.get("name")
                     .and_then(Value::as_str)
-                    .map(|n| asset_matches_os(n, target_os))
+                    .map(|n| asset_matches_os(n, target_os, linux_deb))
                     .unwrap_or(false)
                     && a.get("browser_download_url").and_then(Value::as_str).is_some()
             }) else {
@@ -213,6 +257,9 @@ pub fn parse_update_info_for_os(
             .trim();
         let (url_key, sha_key) = match target_os {
             "macos" => ("macosUrl", "macosSha256"),
+            "linux" if linux_deb && obj.get("linuxDebUrl").and_then(Value::as_str).is_some() => {
+                ("linuxDebUrl", "linuxDebSha256")
+            }
             "linux" => ("linuxUrl", "linuxSha256"),
             _ => ("windowsUrl", "windowsSha256"),
         };
@@ -311,8 +358,11 @@ where
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' })
         .collect();
+    let is_linux_deb = std::env::consts::OS == "linux"
+        && (info.download_url.to_ascii_lowercase().ends_with(".deb") || linux_uses_deb_package());
     let ext = match std::env::consts::OS {
         "macos" => "dmg",
+        "linux" if is_linux_deb => "deb",
         "linux" => "AppImage",
         _ => "exe",
     };
@@ -435,30 +485,59 @@ where
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(mut perms) = fs::metadata(&dest_path).map(|m| m.permissions()) {
-            perms.set_mode(0o755);
-            let _ = fs::set_permissions(&dest_path, perms);
-        }
-        let target_bin = std::env::var_os("APPIMAGE")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| {
-                std::env::current_exe().unwrap_or_else(|_| PathBuf::from("DirectDesk"))
-            });
         let script_path =
             std::env::temp_dir().join(format!("directdesk-apply-{}.sh", crate::crypto::now_ms()));
         let src_q = sh_quote(&dest_path);
-        let dst_q = sh_quote(&target_bin);
-        let script = format!(
-            "#!/bin/sh\n\
-             sleep 1\n\
-             cp -f {src_q} {dst_q} && chmod +x {dst_q}\n\
-             rm -f {src_q}\n\
-             nohup {dst_q} >/dev/null 2>&1 &\n\
-             rm -f \"$0\"\n"
-        );
-        fs::write(&script_path, script)
-            .map_err(|e| format!("Write Linux updater script failed: {e}"))?;
+
+        if is_linux_deb {
+            // World-readable 0644 so _apt sandbox user can read the downloaded .deb cleanly
+            if let Ok(mut perms) = fs::metadata(&dest_path).map(|m| m.permissions()) {
+                perms.set_mode(0o644);
+                let _ = fs::set_permissions(&dest_path, perms);
+            }
+            let script = format!(
+                "#!/bin/sh\n\
+                 sleep 1\n\
+                 if command -v pkexec >/dev/null 2>&1; then\n\
+                   pkexec apt-get install -y --allow-downgrades {src_q} >/dev/null 2>&1 || pkexec dpkg -i {src_q} >/dev/null 2>&1 || true\n\
+                 elif command -v x-terminal-emulator >/dev/null 2>&1; then\n\
+                   x-terminal-emulator -e sudo apt-get install -y {src_q} || true\n\
+                 elif command -v gnome-terminal >/dev/null 2>&1; then\n\
+                   gnome-terminal -- sudo apt-get install -y {src_q} || true\n\
+                 fi\n\
+                 rm -f {src_q}\n\
+                 nohup /usr/bin/directdesk >/dev/null 2>&1 &\n\
+                 rm -f \"$0\"\n"
+            );
+            fs::write(&script_path, script)
+                .map_err(|e| format!("Write Linux .deb updater script failed: {e}"))?;
+        } else {
+            if let Ok(mut perms) = fs::metadata(&dest_path).map(|m| m.permissions()) {
+                perms.set_mode(0o755);
+                let _ = fs::set_permissions(&dest_path, perms);
+            }
+            let target_bin = std::env::var_os("APPIMAGE")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| {
+                    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("DirectDesk"))
+                });
+            let dst_q = sh_quote(&target_bin);
+            let script = format!(
+                "#!/bin/sh\n\
+                 sleep 1\n\
+                 cp -f {src_q} {dst_q} && chmod +x {dst_q}\n\
+                 rm -f {src_q}\n\
+                 nohup {dst_q} >/dev/null 2>&1 &\n\
+                 rm -f \"$0\"\n"
+            );
+            fs::write(&script_path, script)
+                .map_err(|e| format!("Write Linux updater script failed: {e}"))?;
+        }
+        if let Ok(mut perms) = fs::metadata(&script_path).map(|m| m.permissions()) {
+            perms.set_mode(0o755);
+            let _ = fs::set_permissions(&script_path, perms);
+        }
         Command::new("/bin/sh")
             .arg(&script_path)
             .spawn()
@@ -528,5 +607,41 @@ mod tests {
         assert!(lin.available);
         assert!(lin.download_url.ends_with(".AppImage"));
         assert_eq!(lin.sha256.as_deref(), Some(sha_lin));
+    }
+
+    #[test]
+    fn test_linux_deb_vs_appimage_asset_selection() {
+        let sha_app = "1111111111111111111111111111111111111111111111111111111111111111";
+        let sha_deb = "2222222222222222222222222222222222222222222222222222222222222222";
+        let payload = json!([{
+            "tag_name": "v2.1.7-alpha",
+            "draft": false,
+            "body": format!(
+                "{sha_app}  DirectDesk-Linux-x86_64.AppImage\n\
+                 {sha_deb}  DirectDesk-Linux-amd64.deb"
+            ),
+            "assets": [
+                {
+                    "name": "DirectDesk-Linux-x86_64.AppImage",
+                    "browser_download_url": "https://example.invalid/DirectDesk-Linux-x86_64.AppImage",
+                    "size": 16000000
+                },
+                {
+                    "name": "DirectDesk-Linux-amd64.deb",
+                    "browser_download_url": "https://example.invalid/DirectDesk-Linux-amd64.deb",
+                    "size": 15000000
+                }
+            ]
+        }]);
+
+        let appimg = parse_update_info_with_format(&payload, "2.1.6-alpha", "linux", false);
+        assert!(appimg.available);
+        assert!(appimg.download_url.ends_with(".AppImage"));
+        assert_eq!(appimg.sha256.as_deref(), Some(sha_app));
+
+        let deb = parse_update_info_with_format(&payload, "2.1.6-alpha", "linux", true);
+        assert!(deb.available);
+        assert!(deb.download_url.ends_with(".deb"));
+        assert_eq!(deb.sha256.as_deref(), Some(sha_deb));
     }
 }

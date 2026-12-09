@@ -76,9 +76,17 @@ impl MfH264Encoder {
                 CoCreateInstance(&CLSID_CMS_H264_ENCODER_MFT, None, CLSCTX_INPROC_SERVER)
                     .map_err(|e| format!("CoCreateInstance H264Encoder failed: {e}"))?;
 
+            if let Ok(attrs) = mft.GetAttributes() {
+                let _ = attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1);
+            }
             let codec_api = mft.cast::<ICodecAPI>().ok();
             if let Some(api) = &codec_api {
-                let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true));
+                if api
+                    .SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(1u32))
+                    .is_err()
+                {
+                    let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true));
+                }
                 let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &VARIANT::from(fps * 5));
             }
 
@@ -814,5 +822,53 @@ mod tests {
             .expect("frame 2 (P-frame) must decode immediately 1-in-1-out");
         assert_eq!(f2.width, w);
         assert_eq!(f2.height, h);
+    }
+
+    #[test]
+    fn test_mf_h264_dynamic_landscape_to_portrait_switch() {
+        let mut dec = MfH264Decoder::new().expect("create MF H264 decoder");
+
+        // 1. Landscape 640x368
+        let (lw, lh) = (640u32, 368u32);
+        let mut enc_l = MfH264Encoder::new(lw, lh, 30, 2_000_000).expect("landscape encoder");
+        let mut nv12_l = vec![128u8; (lw * lh * 3 / 2) as usize];
+        nv12_l[..(lw * lh) as usize].fill(180);
+        let mut got_l = None;
+        for i in 0..4i64 {
+            let bs = enc_l
+                .encode_nv12(&nv12_l, i * 333_333, i == 0)
+                .expect("enc landscape");
+            if !bs.is_empty() {
+                if let Some(f) = dec.decode_annex_b(&bs, i * 333_333).expect("dec landscape") {
+                    got_l = Some(f);
+                    break;
+                }
+            }
+        }
+        let fl = got_l.expect("must decode landscape frame");
+        assert_eq!((fl.width, fl.height), (lw, lh));
+
+        // 2. Live switch to rotated portrait 368x640 on the SAME decoder instance
+        let (pw, ph) = (368u32, 640u32);
+        let mut enc_p = MfH264Encoder::new(pw, ph, 30, 2_000_000).expect("portrait encoder");
+        let mut nv12_p = vec![128u8; (pw * ph * 3 / 2) as usize];
+        nv12_p[..(pw * ph) as usize].fill(90);
+        let mut got_p = None;
+        for i in 0..4i64 {
+            let bs = enc_p
+                .encode_nv12(&nv12_p, (i + 10) * 333_333, i == 0)
+                .expect("enc portrait");
+            if !bs.is_empty() {
+                if let Some(f) = dec
+                    .decode_annex_b(&bs, (i + 10) * 333_333)
+                    .expect("dec portrait")
+                {
+                    got_p = Some(f);
+                    break;
+                }
+            }
+        }
+        let fp = got_p.expect("must decode portrait frame after monitor switch");
+        assert_eq!((fp.width, fp.height), (pw, ph));
     }
 }

@@ -1293,6 +1293,9 @@ fn run_host_capture_encode_loop(
             continue;
         };
         reported_capture_err = false;
+        if let Some(warn) = take_last_capture_error() {
+            let _ = ui_tx.send(UiEvent::HostWarning(warn));
+        }
 
         // Wait until the WebRTC video track is bound (and unpaused) before advancing sequence numbers
         if rt.block_on(track.all_binding_paused()) {
@@ -2309,6 +2312,8 @@ mod tests {
         let latest_frame: SharedLatestFrame = Arc::new(StdMutex::new(LatestFrameSlot::default()));
         let ctx = eframe::egui::Context::default();
 
+        let has_interactive_display =
+            ScreenCapturer::new(get_selected_monitor()).capture_bgra(16).is_ok();
         let host_h = start_host_session(host_cfg, host_tx, ctx.clone()).unwrap();
         let client_h = start_client_session(
             client_cfg,
@@ -2391,7 +2396,8 @@ mod tests {
         assert!(host_authed && client_authed);
 
         // Allow media renegotiation & video/audio RTP track setup to complete without error
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut decoded_video_seen = false;
         while tokio::time::Instant::now() < deadline {
             while let Ok(ev) = client_rx.try_recv() {
                 if let UiEvent::ClientState(s) = ev {
@@ -2413,11 +2419,136 @@ mod tests {
                     panic!("Host closed during media renegotiation");
                 }
             }
+            if let Ok(slot) = latest_frame.lock() {
+                if let Some(ref frame) = slot.latest {
+                    if frame.width > 0 && frame.height > 0 && !frame.rgba.is_empty() {
+                        decoded_video_seen = true;
+                        break;
+                    }
+                }
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if has_interactive_display {
+            assert!(
+                decoded_video_seen,
+                "Client must receive and decode at least one live H.264 video frame"
+            );
         }
 
         host_h.close(Some("test done".to_string()));
         client_h.close(Some("test done".to_string()));
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[test]
+    fn test_h264_rtp_payloader_reassembler_decoder_landscape_and_portrait() {
+        use crate::media_types::CapturedBgra;
+
+        let mut packetizer = new_packetizer(
+            1200,
+            0,
+            0,
+            Box::new(H264Payloader::default()),
+            Box::new(new_random_sequencer()),
+            90_000,
+        );
+        let mut reassembler = H264RtpReassembler::new();
+        let mut dec = H264Decoder::new().expect("create H264Decoder");
+        let now = Instant::now();
+
+        let make_gradient = |w: u32, h: u32, blue: u8| -> CapturedBgra {
+            let mut data = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = ((y * w + x) * 4) as usize;
+                    data[idx] = blue; // B
+                    data[idx + 1] = ((x * 255) / w) as u8; // G
+                    data[idx + 2] = ((y * 255) / h) as u8; // R
+                    data[idx + 3] = 255;
+                }
+            }
+            CapturedBgra {
+                width: w,
+                height: h,
+                stride: (w * 4) as usize,
+                data,
+                is_duplicate: false,
+            }
+        };
+
+        let mut feed_and_decode = |annex_b: &[u8], ts_100ns: i64| -> Option<crate::media_types::DecodedRgbaFrame> {
+            // Prepend AUD (type 9) + SEI (type 6) to simulate Windows Media Foundation output
+            let mut with_meta = Vec::with_capacity(annex_b.len() + 24);
+            with_meta.extend_from_slice(&[0, 0, 0, 1, 0x09, 0x10]);
+            with_meta.extend_from_slice(&[0, 0, 0, 1, 0x06, 0x05, 0x02, 0xAA, 0xBB, 0x80]);
+            with_meta.extend_from_slice(annex_b);
+
+            let pkts = packetizer
+                .packetize(&Bytes::from(with_meta), 1500)
+                .expect("RTP packetize H.264 AU");
+            assert!(!pkts.is_empty());
+
+            let mut decoded = None;
+            for p in pkts {
+                let out = reassembler.push_packet(
+                    RtpVideoPacket {
+                        seq: p.header.sequence_number,
+                        timestamp: p.header.timestamp,
+                        marker: p.header.marker,
+                        payload: p.payload,
+                    },
+                    now,
+                );
+                for au in out.frames {
+                    if let Some(frame) = dec.decode_annex_b(&au, ts_100ns).expect("decode AU") {
+                        decoded = Some(frame);
+                    }
+                }
+            }
+            decoded
+        };
+
+        // 1. Landscape 1280x720
+        let (lw, lh) = (1280u32, 720u32);
+        let mut enc_l = H264Encoder::new(lw, lh, 60, 4_500_000).expect("landscape H264Encoder");
+        let bgra_l = make_gradient(lw, lh, 220);
+        let mut frame_l = None;
+        for i in 0..4i64 {
+            let bs = enc_l
+                .encode_bgra(&bgra_l, i * 166_667, i == 0)
+                .expect("encode landscape");
+            if !bs.is_empty() {
+                if let Some(f) = feed_and_decode(&bs, i * 166_667) {
+                    frame_l = Some(f);
+                    break;
+                }
+            }
+        }
+        let fl = frame_l.expect("must decode 1280x720 landscape frame over RTP pipeline");
+        assert_eq!((fl.width, fl.height), (lw, lh));
+        let center_l = (((lh / 2) * lw + (lw / 2)) * 4) as usize;
+        assert!(fl.rgba[center_l + 2] > 150, "landscape blue channel preserved");
+
+        // 2. Live monitor switch to portrait 720x1280 on the SAME RTP reassembler & decoder
+        let (pw, ph) = (720u32, 1280u32);
+        let mut enc_p = H264Encoder::new(pw, ph, 60, 4_500_000).expect("portrait H264Encoder");
+        let bgra_p = make_gradient(pw, ph, 210);
+        let mut frame_p = None;
+        for i in 0..4i64 {
+            let bs = enc_p
+                .encode_bgra(&bgra_p, (i + 10) * 166_667, i == 0)
+                .expect("encode portrait");
+            if !bs.is_empty() {
+                if let Some(f) = feed_and_decode(&bs, (i + 10) * 166_667) {
+                    frame_p = Some(f);
+                    break;
+                }
+            }
+        }
+        let fp = frame_p.expect("must decode 720x1280 portrait frame over RTP pipeline");
+        assert_eq!((fp.width, fp.height), (pw, ph));
+        let center_p = (((ph / 2) * pw + (pw / 2)) * 4) as usize;
+        assert!(fp.rgba[center_p + 2] > 140, "portrait blue channel preserved");
     }
 }

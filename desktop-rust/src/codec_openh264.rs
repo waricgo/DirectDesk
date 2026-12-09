@@ -1,6 +1,6 @@
 #![cfg(not(target_os = "windows"))]
 
-use openh264::decoder::Decoder;
+use openh264::decoder::{Decoder, DecoderConfig, Flush};
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode,
     SpsPpsStrategy, UsageType,
@@ -88,12 +88,54 @@ impl H264Encoder {
 
 pub struct H264Decoder {
     inner: Decoder,
+    clean_au: Vec<u8>,
+    consecutive_errors: u32,
+}
+
+/// Strips non-VCL metadata NAL units (AUD=9, SEI=6, Filler=12) that can confuse OpenH264
+/// when decoding streams from Windows Media Foundation / hardware H.264 encoders, and
+/// concatenates SPS(7), PPS(8), and all VCL slices(1..=5) into a single Annex-B Access Unit.
+/// Returns `true` if the cleaned Access Unit contains at least one VCL slice NAL.
+fn build_clean_access_unit(annex_b: &[u8], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    let mut has_vcl = false;
+    for nal in nal_units(annex_b) {
+        let payload = if nal.starts_with(&[0, 0, 0, 1]) {
+            &nal[4..]
+        } else if nal.starts_with(&[0, 0, 1]) {
+            &nal[3..]
+        } else {
+            nal
+        };
+        if payload.is_empty() {
+            continue;
+        }
+        let nal_type = payload[0] & 0x1F;
+        if matches!(nal_type, 1..=5 | 7 | 8) {
+            if matches!(nal_type, 1..=5) {
+                has_vcl = true;
+            }
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(payload);
+        }
+    }
+    has_vcl
 }
 
 impl H264Decoder {
+    fn create_decoder() -> Result<Decoder, String> {
+        let cfg = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
+        Decoder::with_api_config(OpenH264API::from_source(), cfg)
+            .map_err(|e| format!("OpenH264 decoder init failed: {e}"))
+    }
+
     pub fn new() -> Result<Self, String> {
-        let inner = Decoder::new().map_err(|e| format!("OpenH264 decoder init failed: {e}"))?;
-        Ok(Self { inner })
+        let inner = Self::create_decoder()?;
+        Ok(Self {
+            inner,
+            clean_au: Vec::with_capacity(64 * 1024),
+            consecutive_errors: 0,
+        })
     }
 
     pub fn decode_annex_b(
@@ -111,44 +153,69 @@ impl H264Decoder {
         convert_rgba: bool,
         recycle: &mut Option<Vec<u8>>,
     ) -> Result<Option<DecodedRgbaFrame>, String> {
-        let mut latest_frame: Option<DecodedRgbaFrame> = None;
-        let mut decode_err: Option<String> = None;
-        for nal in nal_units(annex_b) {
-            match self.inner.decode(nal) {
-                Ok(Some(yuv)) => {
-                    if !convert_rgba {
-                        continue;
-                    }
-                    let (w, h) = yuv.dimensions();
-                    let needed = yuv.rgba8_len();
-                    let mut rgba = recycle.take().unwrap_or_default();
-                    if rgba.len() != needed {
-                        rgba.resize(needed, 0);
-                    }
-                    yuv.write_rgba8(&mut rgba);
-                    if let Some(prev) = latest_frame.replace(DecodedRgbaFrame {
-                        width: w as u32,
-                        height: h as u32,
-                        rgba,
-                    }) {
-                        *recycle = Some(prev.rgba);
+        let has_vcl = build_clean_access_unit(annex_b, &mut self.clean_au);
+        if self.clean_au.is_empty() {
+            return Ok(None);
+        }
+
+        // Feed the entire Access Unit (SPS + PPS + all slices of the picture) in ONE decode()
+        // call with Flush::NoFlush so multi-slice frames from Windows CMSH264EncoderMFT assemble
+        // cleanly without premature per-NAL flush errors.
+        match self.inner.decode(&self.clean_au) {
+            Ok(Some(yuv)) => {
+                self.consecutive_errors = 0;
+                if !convert_rgba {
+                    return Ok(None);
+                }
+                let (w, h) = yuv.dimensions();
+                let needed = yuv.rgba8_len();
+                let mut rgba = recycle.take().unwrap_or_default();
+                if rgba.len() != needed {
+                    rgba.resize(needed, 0);
+                }
+                yuv.write_rgba8(&mut rgba);
+                Ok(Some(DecodedRgbaFrame {
+                    width: w as u32,
+                    height: h as u32,
+                    rgba,
+                }))
+            }
+            Ok(None) => {
+                self.consecutive_errors = 0;
+                if has_vcl {
+                    if let Ok(mut remaining) = self.inner.flush_remaining() {
+                        if let Some(yuv) = remaining.pop() {
+                            if !convert_rgba {
+                                return Ok(None);
+                            }
+                            let (w, h) = yuv.dimensions();
+                            let needed = yuv.rgba8_len();
+                            let mut rgba = recycle.take().unwrap_or_default();
+                            if rgba.len() != needed {
+                                rgba.resize(needed, 0);
+                            }
+                            yuv.write_rgba8(&mut rgba);
+                            return Ok(Some(DecodedRgbaFrame {
+                                width: w as u32,
+                                height: h as u32,
+                                rgba,
+                            }));
+                        }
                     }
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    decode_err = Some(format!("OpenH264 decode failed: {e}"));
+                Ok(None)
+            }
+            Err(e) => {
+                self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+                if self.consecutive_errors >= 8 {
+                    if let Ok(fresh) = Self::create_decoder() {
+                        self.inner = fresh;
+                        self.consecutive_errors = 0;
+                    }
                 }
+                Err(format!("OpenH264 decode failed: {e}"))
             }
         }
-        if latest_frame.is_none() {
-            if let Some(err) = decode_err {
-                if let Ok(fresh) = Decoder::new() {
-                    self.inner = fresh;
-                }
-                return Err(err);
-            }
-        }
-        Ok(latest_frame)
     }
 
     pub fn flush(&mut self) {
@@ -277,5 +344,40 @@ mod tests {
             }
         }
         assert!(recovered.is_some(), "decoder must recover cleanly on next valid IDR");
+    }
+
+    #[test]
+    fn test_openh264_strips_aud_sei_and_decodes_clean_au() {
+        let (w, h) = (320u32, 240u32);
+        let mut enc = H264Encoder::new(w, h, 30, 1_500_000).expect("create encoder");
+        let mut dec = H264Decoder::new().expect("create decoder");
+        let bgra = CapturedBgra {
+            width: w,
+            height: h,
+            stride: (w * 4) as usize,
+            data: vec![160u8; (w * h * 4) as usize],
+            is_duplicate: false,
+        };
+        let bs = enc.encode_bgra(&bgra, 0, true).expect("encode IDR");
+
+        // Prepend AUD (type 9), SEI (type 6), and Filler (type 12) as emitted by Windows MF
+        let mut wrapped = Vec::new();
+        wrapped.extend_from_slice(&[0, 0, 0, 1, 0x09, 0x10]);
+        wrapped.extend_from_slice(&[0, 0, 0, 1, 0x06, 0x05, 0x02, 0xAA, 0xBB, 0x80]);
+        wrapped.extend_from_slice(&[0, 0, 0, 1, 0x0C, 0xFF, 0x80]);
+        wrapped.extend_from_slice(&bs);
+
+        let mut cleaned = Vec::new();
+        assert!(build_clean_access_unit(&wrapped, &mut cleaned));
+        assert!(
+            cleaned.len() <= bs.len() + 8,
+            "AUD/SEI/Filler NAL units must be stripped"
+        );
+
+        let frame = dec
+            .decode_annex_b(&wrapped, 0)
+            .expect("decode wrapped AU")
+            .expect("must decode IDR frame after stripping AUD/SEI/Filler");
+        assert_eq!((frame.width, frame.height), (w, h));
     }
 }
