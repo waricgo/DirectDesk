@@ -118,8 +118,11 @@ impl MfH264Encoder {
                 .SetUINT32(&MF_MT_MPEG2_PROFILE, H264_PROFILE_BASELINE)
                 .map_err(|e| format!("SetUINT32 profile: {e}"))?;
 
-            mft.SetOutputType(0, &out_type, 0)
-                .map_err(|e| format!("Encoder SetOutputType({width}x{height}) failed: {e}"))?;
+            if mft.SetOutputType(0, &out_type, 0).is_err() {
+                let _ = out_type.DeleteItem(&MF_MT_MPEG2_PROFILE);
+                mft.SetOutputType(0, &out_type, 0)
+                    .map_err(|e| format!("Encoder SetOutputType({width}x{height}) failed: {e}"))?;
+            }
 
             // 2. Input type (NV12)
             let in_type: IMFMediaType =
@@ -870,5 +873,30 @@ mod tests {
         }
         let fp = got_p.expect("must decode portrait frame after monitor switch");
         assert_eq!((fp.width, fp.height), (pw, ph));
+    }
+
+    #[test]
+    fn test_mf_h264_1080p_60fps_and_portrait_auto_preset() {
+        for (w, h, label) in [
+            (1920u32, 1072u32, "1080p60 landscape Auto"),
+            (592u32, 1072u32, "1080p60 portrait Auto"),
+        ] {
+            let mut enc = MfH264Encoder::new(w, h, 60, 4_500_000)
+                .unwrap_or_else(|e| panic!("{label} encoder init failed: {e}"));
+            let mut nv12 = vec![128u8; (w * h * 3 / 2) as usize];
+            nv12[..(w * h) as usize].fill(145);
+
+            let mut encoded_non_empty = false;
+            for i in 0..4i64 {
+                let bs = enc
+                    .encode_nv12(&nv12, i * 166_667, i == 0)
+                    .unwrap_or_else(|e| panic!("{label} encode frame {i} failed: {e}"));
+                if !bs.is_empty() {
+                    encoded_non_empty = true;
+                    break;
+                }
+            }
+            assert!(encoded_non_empty, "{label} must emit Annex-B H.264 output");
+        }
     }
 }

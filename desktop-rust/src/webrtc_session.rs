@@ -1220,10 +1220,18 @@ async fn start_host_media_tracks_and_renegotiate(
     let rt_handle = h.rt.clone();
     let ui_tx_cap = h.ui_tx.clone();
     std::thread::spawn(move || {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let ui_tx_panic = ui_tx_cap.clone();
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _guard = rt_handle.enter();
             run_host_capture_encode_loop(ctrl, track, rt_handle.clone(), ui_tx_cap);
-        }));
+        })) {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            let _ = ui_tx_panic.send(UiEvent::HostWarning(format!("Video thread panic: {msg}")));
+        }
     });
 
     // Dedicated OS thread for system loopback capture + 48 kHz stereo Opus encoding
@@ -1237,6 +1245,25 @@ async fn start_host_media_tracks_and_renegotiate(
     });
 
     Ok(())
+}
+
+fn write_host_video_diag(
+    monitor: (u32, u32),
+    bound: bool,
+    encoder: (u32, u32, u32),
+    frames: u64,
+    rtp_pkts: u64,
+    last_err: &str,
+) {
+    if let Some(dir) = crate::config::config_path().parent() {
+        let _ = std::fs::create_dir_all(dir);
+        let safe_err: String = last_err.chars().take(180).collect();
+        let line = format!(
+            "monitor={}x{}, bound={}, encoder={}x{}@{}, frames={}, rtp_pkts={}, last_err={}\n",
+            monitor.0, monitor.1, bound, encoder.0, encoder.1, encoder.2, frames, rtp_pkts, safe_err
+        );
+        let _ = std::fs::write(dir.join("host_video_diag.txt"), line);
+    }
 }
 
 fn run_host_capture_encode_loop(
@@ -1258,11 +1285,21 @@ fn run_host_capture_encode_loop(
     let mut active_preset = ctrl.preset();
     let mut active_fps = ctrl.max_fps.load(Ordering::SeqCst).clamp(15, 60);
     let mut last_src_dims: (u32, u32) = (0, 0);
+    let mut enc_dims: (u32, u32, u32) = (0, 0, 0);
     let start_instant = Instant::now();
     let mut last_encode_at: Option<Instant> = None;
     let mut last_kf_at = Instant::now() - Duration::from_secs(10);
     let mut frame_idx = 0u64;
+    let mut rtp_pkts_sent = 0u64;
     let mut reported_capture_err = false;
+    let mut reported_enc_init_err = false;
+    let mut reported_encode_err = false;
+    let mut reported_paused_stall = false;
+    let mut paused_since: Option<Instant> = None;
+    let mut first_bound_logged = false;
+    let mut last_diag_err: String;
+
+    write_host_video_diag((0, 0), false, (0, 0, 0), 0, 0, "starting");
 
     while !ctrl.stop.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
@@ -1271,6 +1308,15 @@ fn run_host_capture_encode_loop(
             capturer.switch_monitor(get_selected_monitor());
             encoder = None;
             last_src_dims = (0, 0);
+            enc_dims = (0, 0, 0);
+            write_host_video_diag(
+                last_src_dims,
+                first_bound_logged,
+                enc_dims,
+                frame_idx,
+                rtp_pkts_sent,
+                "screen_switched",
+            );
         }
 
         let desired_preset = ctrl.preset();
@@ -1282,26 +1328,62 @@ fn run_host_capture_encode_loop(
         }
 
         let target_interval = Duration::from_micros(1_000_000 / (active_fps as u64).max(1));
-        let Ok(bgra) = capturer.capture_bgra(16) else {
-            if !reported_capture_err {
-                if let Some(err) = take_last_capture_error() {
-                    let _ = ui_tx.send(UiEvent::HostWarning(err));
+        let bgra = match capturer.capture_bgra(16) {
+            Ok(frame) => frame,
+            Err(cap_err) => {
+                let msg = take_last_capture_error()
+                    .unwrap_or_else(|| format!("Screen capture error: {cap_err}"));
+                last_diag_err = msg.clone();
+                if !reported_capture_err {
+                    let _ = ui_tx.send(UiEvent::HostWarning(msg));
                     reported_capture_err = true;
+                    write_host_video_diag(
+                        last_src_dims,
+                        first_bound_logged,
+                        enc_dims,
+                        frame_idx,
+                        rtp_pkts_sent,
+                        &last_diag_err,
+                    );
                 }
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
             }
-            std::thread::sleep(Duration::from_millis(20));
-            continue;
         };
         reported_capture_err = false;
         if let Some(warn) = take_last_capture_error() {
+            write_host_video_diag(
+                last_src_dims,
+                first_bound_logged,
+                enc_dims,
+                frame_idx,
+                rtp_pkts_sent,
+                &warn,
+            );
             let _ = ui_tx.send(UiEvent::HostWarning(warn));
         }
 
         // Wait until the WebRTC video track is bound (and unpaused) before advancing sequence numbers
         if rt.block_on(track.all_binding_paused()) {
+            let stalled = paused_since.get_or_insert_with(Instant::now).elapsed()
+                > Duration::from_secs(3);
+            if stalled && !reported_paused_stall {
+                reported_paused_stall = true;
+                last_diag_err = "WebRTC video track binding stalled (>3s)".to_string();
+                let _ = ui_tx.send(UiEvent::HostWarning(last_diag_err.clone()));
+                write_host_video_diag(
+                    (bgra.width, bgra.height),
+                    false,
+                    enc_dims,
+                    frame_idx,
+                    rtp_pkts_sent,
+                    &last_diag_err,
+                );
+            }
             std::thread::sleep(Duration::from_millis(15));
             continue;
         }
+        paused_since = None;
 
         if (bgra.width, bgra.height) != last_src_dims {
             encoder = None;
@@ -1323,7 +1405,7 @@ fn run_host_capture_encode_loop(
             continue;
         }
 
-        // Ensure encoder matches current capture aspect & preset (with automatic fallback cap)
+        // Ensure encoder matches current capture aspect & preset (with 4-tier fallback ladder)
         if encoder.is_none() {
             let bitrate = active_preset.target_bitrate_bps();
             let (ew, eh) = compute_encode_dimensions(
@@ -1333,22 +1415,52 @@ fn run_host_capture_encode_loop(
                 3840,
                 2160,
             );
-            let created = H264Encoder::new(ew, eh, active_fps, bitrate).or_else(|_| {
-                let (fw, fh) = compute_encode_dimensions(
-                    bgra.width,
-                    bgra.height,
-                    active_preset.max_height(),
-                    1920,
-                    1080,
-                );
-                H264Encoder::new(fw, fh, active_fps, bitrate.min(10_000_000))
-            });
-            match created {
-                Ok(enc) => {
+            let (fw720, fh720) =
+                compute_encode_dimensions(bgra.width, bgra.height, Some(720), 1280, 1280);
+            let (fw_safe, fh_safe) =
+                compute_encode_dimensions(bgra.width, bgra.height, Some(720), 1280, 720);
+
+            let candidates = [
+                (ew, eh, active_fps, bitrate),
+                (ew, eh, 30, bitrate.min(4_500_000)),
+                (fw720, fh720, 30, 2_500_000),
+                (fw_safe, fh_safe, 24, 2_000_000),
+            ];
+            let mut last_err = String::new();
+            let mut chosen: Option<(H264Encoder, u32, u32, u32)> = None;
+            for (cw, ch, cfps, cbps) in candidates {
+                match H264Encoder::new(cw, ch, cfps, cbps) {
+                    Ok(enc) => {
+                        chosen = Some((enc, cw, ch, cfps));
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = e;
+                    }
+                }
+            }
+            match chosen {
+                Some((enc, cw, ch, cfps)) => {
                     encoder = Some(enc);
+                    enc_dims = (cw, ch, cfps);
+                    reported_enc_init_err = false;
                     ctrl.force_keyframe.store(true, Ordering::SeqCst);
                 }
-                Err(_) => {
+                None => {
+                    let msg = format!("H.264 encoder init error ({ew}x{eh}@{active_fps}): {last_err}");
+                    last_diag_err = msg.clone();
+                    if !reported_enc_init_err {
+                        let _ = ui_tx.send(UiEvent::HostWarning(msg));
+                        reported_enc_init_err = true;
+                        write_host_video_diag(
+                            last_src_dims,
+                            true,
+                            (ew, eh, active_fps),
+                            frame_idx,
+                            rtp_pkts_sent,
+                            &last_diag_err,
+                        );
+                    }
                     std::thread::sleep(Duration::from_millis(200));
                     continue;
                 }
@@ -1372,60 +1484,92 @@ fn run_host_capture_encode_loop(
         }
         frame_idx += 1;
 
-        if let Ok(annex_b) = enc.encode_bgra(&bgra, ts_100ns, force_kf) {
-            if !annex_b.is_empty() {
-                let samples = (actual_duration.as_secs_f64() * 90_000.0).round() as u32;
-                if let Ok(packets) = packetizer.packetize(&Bytes::from(annex_b), samples) {
-                    if packets.len() <= 8 {
-                        for pkt in &packets {
-                            let _ = rt.block_on(track.write_rtp(pkt));
+        match enc.encode_bgra(&bgra, ts_100ns, force_kf) {
+            Ok(annex_b) => {
+                reported_encode_err = false;
+                if !annex_b.is_empty() {
+                    let samples = (actual_duration.as_secs_f64() * 90_000.0).round() as u32;
+                    if let Ok(packets) = packetizer.packetize(&Bytes::from(annex_b), samples) {
+                        rtp_pkts_sent += packets.len() as u64;
+                        if !first_bound_logged {
+                            first_bound_logged = true;
+                            write_host_video_diag(
+                                last_src_dims,
+                                true,
+                                enc_dims,
+                                frame_idx,
+                                rtp_pkts_sent,
+                                "ok",
+                            );
                         }
-                    } else {
-                        // Smooth micro-batch RTP pacing (~32 Mbps, capped at 16ms/frame) prevents
-                        // home WAN router TX queue tail-drops on 100+ packet IDR keyframes.
-                        let total_bytes: usize =
-                            packets.iter().map(|p| p.payload.len() + 28).sum();
-                        let total_span_us =
-                            ((total_bytes as u64 * 8 * 1_000_000) / 32_000_000).min(16_000);
-                        let send_start = Instant::now();
-                        let total_pkts = packets.len();
-                        let mut sent = 0usize;
-                        for chunk in packets.chunks(4) {
-                            if ctrl.stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            for pkt in chunk {
+                        if packets.len() <= 8 {
+                            for pkt in &packets {
                                 let _ = rt.block_on(track.write_rtp(pkt));
                             }
-                            sent += chunk.len();
-                            if sent < total_pkts && total_span_us > 0 {
-                                let target_us =
-                                    (sent as u64 * total_span_us) / (total_pkts as u64);
-                                let target_dur = Duration::from_micros(target_us);
-                                #[cfg(target_os = "windows")]
-                                {
-                                    while send_start.elapsed() < target_dur {
-                                        if ctrl.stop.load(Ordering::Relaxed) {
-                                            break;
-                                        }
-                                        std::thread::yield_now();
-                                    }
+                        } else {
+                            // Smooth micro-batch RTP pacing (~32 Mbps, capped at 16ms/frame) prevents
+                            // home WAN router TX queue tail-drops on 100+ packet IDR keyframes.
+                            let total_bytes: usize =
+                                packets.iter().map(|p| p.payload.len() + 28).sum();
+                            let total_span_us =
+                                ((total_bytes as u64 * 8 * 1_000_000) / 32_000_000).min(16_000);
+                            let send_start = Instant::now();
+                            let total_pkts = packets.len();
+                            let mut sent = 0usize;
+                            for chunk in packets.chunks(4) {
+                                if ctrl.stop.load(Ordering::Relaxed) {
+                                    break;
                                 }
-                                #[cfg(not(target_os = "windows"))]
-                                {
-                                    while let Some(rem) =
-                                        target_dur.checked_sub(send_start.elapsed())
+                                for pkt in chunk {
+                                    let _ = rt.block_on(track.write_rtp(pkt));
+                                }
+                                sent += chunk.len();
+                                if sent < total_pkts && total_span_us > 0 {
+                                    let target_us =
+                                        (sent as u64 * total_span_us) / (total_pkts as u64);
+                                    let target_dur = Duration::from_micros(target_us);
+                                    #[cfg(target_os = "windows")]
                                     {
-                                        if ctrl.stop.load(Ordering::Relaxed) {
-                                            break;
+                                        while send_start.elapsed() < target_dur {
+                                            if ctrl.stop.load(Ordering::Relaxed) {
+                                                break;
+                                            }
+                                            std::thread::yield_now();
                                         }
-                                        std::thread::sleep(rem.min(Duration::from_micros(500)));
+                                    }
+                                    #[cfg(not(target_os = "windows"))]
+                                    {
+                                        while let Some(rem) =
+                                            target_dur.checked_sub(send_start.elapsed())
+                                        {
+                                            if ctrl.stop.load(Ordering::Relaxed) {
+                                                break;
+                                            }
+                                            std::thread::sleep(rem.min(Duration::from_micros(500)));
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+            }
+            Err(err) => {
+                let msg = format!("H.264 encode error: {err}");
+                last_diag_err = msg.clone();
+                if !reported_encode_err {
+                    let _ = ui_tx.send(UiEvent::HostWarning(msg));
+                    reported_encode_err = true;
+                    write_host_video_diag(
+                        last_src_dims,
+                        true,
+                        enc_dims,
+                        frame_idx,
+                        rtp_pkts_sent,
+                        &last_diag_err,
+                    );
+                }
+                encoder = None;
             }
         }
 

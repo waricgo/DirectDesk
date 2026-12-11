@@ -517,8 +517,9 @@ impl ScreenCapturer {
                 }
             }
 
+            let had_cached = self.gdi_scratch.is_some() && !need_recreate;
             let scratch = self.gdi_scratch.as_ref().unwrap();
-            let blt_ok = BitBlt(
+            let mut blt_ok = BitBlt(
                 scratch.mem_dc,
                 0,
                 0,
@@ -529,6 +530,29 @@ impl ScreenCapturer {
                 self.monitor.y,
                 SRCCOPY,
             );
+            if blt_ok.is_err() && had_cached {
+                self.gdi_scratch = None;
+                if let Ok(fresh) = GdiScratch::new(screen_dc, w, h) {
+                    self.gdi_scratch = Some(fresh);
+                    let fresh_ref = self.gdi_scratch.as_ref().unwrap();
+                    blt_ok = BitBlt(
+                        fresh_ref.mem_dc,
+                        0,
+                        0,
+                        w,
+                        h,
+                        screen_dc,
+                        self.monitor.x,
+                        self.monitor.y,
+                        SRCCOPY,
+                    );
+                }
+            }
+
+            let scratch = self.gdi_scratch.as_ref().ok_or_else(|| {
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+                "GdiScratch unavailable after retry".to_string()
+            })?;
 
             // Overlay cursor onto captured frame with exact hotspot alignment
             if let Some((hcursor, cx, cy, sx, sy)) = query_cursor_for_monitor(&self.monitor) {
@@ -550,6 +574,7 @@ impl ScreenCapturer {
             let _ = ReleaseDC(HWND::default(), screen_dc);
 
             if let Err(e) = blt_ok {
+                self.gdi_scratch = None;
                 return Err(format!(
                     "GDI BitBlt failed (mon={}x{} @ {},{}): {e}",
                     w, h, self.monitor.x, self.monitor.y
