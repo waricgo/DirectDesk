@@ -71,8 +71,8 @@ fn compile_windows_resources() {
     let rc_content = format!(
         "1 ICON \"{ico_escaped}\"\r\n\
          1 VERSIONINFO\r\n\
-         FILEVERSION 2,1,7,0\r\n\
-         PRODUCTVERSION 2,1,7,0\r\n\
+         FILEVERSION 2,1,8,0\r\n\
+         PRODUCTVERSION 2,1,8,0\r\n\
          BEGIN\r\n\
            BLOCK \"StringFileInfo\"\r\n\
            BEGIN\r\n\
@@ -80,7 +80,7 @@ fn compile_windows_resources() {
              BEGIN\r\n\
                VALUE \"FileDescription\", \"DirectDesk — Serverless P2P Remote Desktop\"\r\n\
                VALUE \"ProductName\", \"DirectDesk\"\r\n\
-               VALUE \"ProductVersion\", \"2.1.7-alpha\"\r\n\
+               VALUE \"ProductVersion\", \"2.1.8-alpha\"\r\n\
                VALUE \"OriginalFilename\", \"DirectDesk-Windows-Portable.exe\"\r\n\
              END\r\n\
            END\r\n\

@@ -395,23 +395,32 @@ async fn run_remote_desktop_portal_attempt(
         .response()
         .map_err(|e| format!("remote_desktop start resp: {e}"))?;
 
-    let has_pointer = selected.devices().contains(DeviceType::POINTER);
-    if !has_pointer && saved_token.is_some() {
+    let devices = selected.devices();
+    let has_pointer = devices.contains(DeviceType::POINTER);
+    let has_keyboard = devices.contains(DeviceType::KEYBOARD);
+    if (!has_pointer || !has_keyboard) && saved_token.is_some() {
         let _ = session.close().await;
         let _ = update_wayland_restore_token("");
-        return Err("Stored Wayland restore token lacked pointer permission".to_string());
+        return Err(
+            "Stored Wayland restore token lacked pointer or keyboard permission".to_string(),
+        );
     }
 
-    let warning = if has_pointer {
+    let warning = if has_pointer && has_keyboard {
         if let Some(new_tok) = selected.restore_token() {
             let _ = update_wayland_restore_token(new_tok);
         }
         None
     } else {
-        Some(
-            "Wayland RemoteDesktop started without mouse control permission (view-only). Re-share screen and allow remote control in the system dialog."
-                .to_string(),
-        )
+        let missing = match (has_pointer, has_keyboard) {
+            (false, false) => "mouse and keyboard",
+            (false, true) => "mouse",
+            (true, false) => "keyboard",
+            (true, true) => "",
+        };
+        Some(format!(
+            "Wayland RemoteDesktop started without {missing} control permission. Re-share screen and allow remote control in the system dialog."
+        ))
     };
 
     let stream = selected
@@ -1153,33 +1162,150 @@ pub fn inject_key_event(
     }
 }
 
+/// Maps printable ASCII characters (`0x20..=0x7E`, plus `\n`/`\t`) to `(evdev_code, needs_shift)`.
+fn ascii_to_evdev(ch: char) -> Option<(i32, bool)> {
+    Some(match ch {
+        ' ' => (57, false),
+        '\n' | '\r' => (28, false),
+        '\t' => (15, false),
+        '1' => (2, false),
+        '!' => (2, true),
+        '2' => (3, false),
+        '@' => (3, true),
+        '3' => (4, false),
+        '#' => (4, true),
+        '4' => (5, false),
+        '$' => (5, true),
+        '5' => (6, false),
+        '%' => (6, true),
+        '6' => (7, false),
+        '^' => (7, true),
+        '7' => (8, false),
+        '&' => (8, true),
+        '8' => (9, false),
+        '*' => (9, true),
+        '9' => (10, false),
+        '(' => (10, true),
+        '0' => (11, false),
+        ')' => (11, true),
+        '-' => (12, false),
+        '_' => (12, true),
+        '=' => (13, false),
+        '+' => (13, true),
+        '[' => (26, false),
+        '{' => (26, true),
+        ']' => (27, false),
+        '}' => (27, true),
+        ';' => (39, false),
+        ':' => (39, true),
+        '\'' => (40, false),
+        '"' => (40, true),
+        '`' => (41, false),
+        '~' => (41, true),
+        '\\' => (43, false),
+        '|' => (43, true),
+        ',' => (51, false),
+        '<' => (51, true),
+        '.' => (52, false),
+        '>' => (52, true),
+        '/' => (53, false),
+        '?' => (53, true),
+        'a'..='z' => {
+            let code = match ch {
+                'a' => 30, 'b' => 48, 'c' => 46, 'd' => 32, 'e' => 18, 'f' => 33, 'g' => 34,
+                'h' => 35, 'i' => 23, 'j' => 36, 'k' => 37, 'l' => 38, 'm' => 50, 'n' => 49,
+                'o' => 24, 'p' => 25, 'q' => 16, 'r' => 19, 's' => 31, 't' => 20, 'u' => 22,
+                'v' => 47, 'w' => 17, 'x' => 45, 'y' => 21, 'z' => 44,
+                _ => return None,
+            };
+            (code, false)
+        }
+        'A'..='Z' => {
+            let lower = ch.to_ascii_lowercase();
+            let (code, _) = ascii_to_evdev(lower)?;
+            (code, true)
+        }
+        _ => return None,
+    })
+}
+
+/// Maps Unicode characters to X11/XKB keysyms, including Cyrillic (`0x06A1..=0x06FF`).
+fn unicode_to_xkb_keysym(ch: char) -> i32 {
+    match ch {
+        '\u{0020}'..='\u{007E}' => ch as i32,
+        'ё' => 0x06A3,
+        'Ё' => 0x06B3,
+        '№' => 0x06B0,
+        'а'..='я' => match ch {
+            'ю' => 0x06C0, 'а' => 0x06C1, 'б' => 0x06C2, 'ц' => 0x06C3,
+            'д' => 0x06C4, 'е' => 0x06C5, 'ф' => 0x06C6, 'г' => 0x06C7,
+            'х' => 0x06C8, 'и' => 0x06C9, 'й' => 0x06CA, 'к' => 0x06CB,
+            'л' => 0x06CC, 'м' => 0x06CD, 'н' => 0x06CE, 'о' => 0x06CF,
+            'п' => 0x06D0, 'я' => 0x06D1, 'р' => 0x06D2, 'с' => 0x06D3,
+            'т' => 0x06D4, 'у' => 0x06D5, 'ж' => 0x06D6, 'в' => 0x06D7,
+            'ь' => 0x06D8, 'ы' => 0x06D9, 'з' => 0x06DA, 'ш' => 0x06DB,
+            'э' => 0x06DC, 'щ' => 0x06DD, 'ч' => 0x06DE, 'ъ' => 0x06DF,
+            _ => 0x0100_0000 | (ch as i32),
+        },
+        'А'..='Я' => {
+            let offset = (ch as u32) - ('А' as u32);
+            let lower = char::from_u32(('а' as u32) + offset).unwrap_or(ch);
+            let base = unicode_to_xkb_keysym(lower);
+            if (0x06C0..=0x06DF).contains(&base) {
+                base + 0x20
+            } else {
+                0x0100_0000 | (ch as i32)
+            }
+        }
+        _ => 0x0100_0000 | (ch as i32),
+    }
+}
+
 pub fn inject_text(text: &str) {
     if !is_control_authorized() || text.is_empty() {
         return;
     }
     if let Some(wh) = active_wayland_handle() {
         for ch in text.chars() {
-            let sym = if ch.is_ascii() && (ch as u32) >= 0x20 {
-                ch as i32
+            if let Some((evdev_code, shift)) = ascii_to_evdev(ch) {
+                if shift {
+                    let _ = wh.input_tx.send(WaylandCmd::KeyCode {
+                        evdev_code: 42,
+                        down: true,
+                    });
+                }
+                let _ = wh.input_tx.send(WaylandCmd::KeyCode {
+                    evdev_code,
+                    down: true,
+                });
+                let _ = wh.input_tx.send(WaylandCmd::KeyCode {
+                    evdev_code,
+                    down: false,
+                });
+                if shift {
+                    let _ = wh.input_tx.send(WaylandCmd::KeyCode {
+                        evdev_code: 42,
+                        down: false,
+                    });
+                }
             } else {
-                0x0100_0000 | (ch as i32)
-            };
-            let _ = wh.input_tx.send(WaylandCmd::KeySym { keysym: sym, down: true });
-            let _ = wh.input_tx.send(WaylandCmd::KeySym {
-                keysym: sym,
-                down: false,
-            });
+                let sym = unicode_to_xkb_keysym(ch);
+                let _ = wh.input_tx.send(WaylandCmd::KeySym {
+                    keysym: sym,
+                    down: true,
+                });
+                let _ = wh.input_tx.send(WaylandCmd::KeySym {
+                    keysym: sym,
+                    down: false,
+                });
+            }
         }
         return;
     }
     if let Ok(guard) = x11_conn().lock() {
         if let Some((conn, root, keysyms)) = guard.as_ref() {
             for ch in text.chars() {
-                let sym = if (ch as u32) < 0x80 {
-                    ch as u32
-                } else {
-                    0x0100_0000 | (ch as u32)
-                };
+                let sym = unicode_to_xkb_keysym(ch) as u32;
                 if let Some(&kc) = keysyms.get(&sym) {
                     let _ = conn.xtest_fake_input(2, kc, x11rb::CURRENT_TIME, *root, 0, 0, 0);
                     let _ = conn.xtest_fake_input(3, kc, x11rb::CURRENT_TIME, *root, 0, 0, 0);
@@ -1225,5 +1351,21 @@ mod tests {
         assert_eq!(dom_code_to_evdev("Enter"), Some(28));
         assert_eq!(dom_code_to_evdev("KeyA"), Some(30));
         assert_eq!(dom_code_to_evdev("Space"), Some(57));
+    }
+
+    #[test]
+    fn test_ascii_to_evdev_and_cyrillic_xkb_keysyms() {
+        assert_eq!(ascii_to_evdev('a'), Some((30, false)));
+        assert_eq!(ascii_to_evdev('A'), Some((30, true)));
+        assert_eq!(ascii_to_evdev('!'), Some((2, true)));
+        assert_eq!(ascii_to_evdev(' '), Some((57, false)));
+        assert_eq!(ascii_to_evdev('\n'), Some((28, false)));
+
+        assert_eq!(unicode_to_xkb_keysym('а'), 0x06C1);
+        assert_eq!(unicode_to_xkb_keysym('А'), 0x06E1);
+        assert_eq!(unicode_to_xkb_keysym('я'), 0x06D1);
+        assert_eq!(unicode_to_xkb_keysym('Я'), 0x06F1);
+        assert_eq!(unicode_to_xkb_keysym('ё'), 0x06A3);
+        assert_eq!(unicode_to_xkb_keysym('Ё'), 0x06B3);
     }
 }

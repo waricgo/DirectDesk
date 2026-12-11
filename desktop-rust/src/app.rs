@@ -1139,7 +1139,7 @@ impl DirectDeskApp {
                     return;
                 }
 
-                // Forward pointer & keyboard input when hovering video (and not panning)
+                // Forward pointer & keyboard input when viewer is active
                 if let (Some(img_rect), Some(h)) = (captured_img_rect, self.client_handle.clone()) {
                     let norm_of = |p: Pos2| -> (f64, f64) {
                         let x = ((p.x - img_rect.left()) / img_rect.width().max(1.0))
@@ -1149,21 +1149,22 @@ impl DirectDeskApp {
                         (x, y)
                     };
 
+                    let events = ui.input(|i| i.events.clone());
+                    let mods = ui.input(|i| i.modifiers);
+
                     if !self.hand_mode
                         && (img_hovered
                             || self.touch_start.is_some()
                             || (!is_android && self.remote_mouse_down))
                     {
-                        let events = ui.input(|i| i.events.clone());
-                        let mods = ui.input(|i| i.modifiers);
-                        for ev in events {
+                        for ev in &events {
                             match ev {
                                 egui::Event::PointerMoved(p) => {
                                     if !img_hovered {
                                         continue;
                                     }
                                     if !is_android {
-                                        let (x_norm, y_norm) = norm_of(p);
+                                        let (x_norm, y_norm) = norm_of(*p);
                                         h.send_control(ControlPacket::MouseMove {
                                             x_norm,
                                             y_norm,
@@ -1177,6 +1178,9 @@ impl DirectDeskApp {
                                     pressed,
                                     ..
                                 } => {
+                                    let pos = *pos;
+                                    let button = *button;
+                                    let pressed = *pressed;
                                     if button == PointerButton::Middle && geom.scrollable {
                                         continue;
                                     }
@@ -1258,23 +1262,101 @@ impl DirectDeskApp {
                                         });
                                     }
                                 }
-                                egui::Event::Text(txt) => {
-                                    if !img_hovered {
-                                        continue;
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    // Keyboard forwarding works even if the mouse moves off the video onto a margin/toolbar,
+                    // as long as no local text box or modal dialog has focus.
+                    if !ctx.wants_keyboard_input()
+                        && !self.show_settings
+                        && self.auth_prompt.is_none()
+                        && self.available_update.is_none()
+                    {
+                        let is_linux_host = self
+                            .viewer_info
+                            .as_ref()
+                            .map(|v| v.platform == PlatformKind::Linux)
+                            .unwrap_or(false);
+                        let (chord_ctrl, chord_meta) = if swap_cmd_ctrl {
+                            (false, true)
+                        } else {
+                            (true, false)
+                        };
+
+                        for ev in &events {
+                            match ev {
+                                egui::Event::Copy => {
+                                    if !is_android {
+                                        for down in [true, false] {
+                                            h.send_control(ControlPacket::KeyEvent {
+                                                code: "KeyC".to_string(),
+                                                key: String::new(),
+                                                down,
+                                                ctrl: chord_ctrl,
+                                                alt: false,
+                                                shift: false,
+                                                meta: chord_meta,
+                                            });
+                                        }
                                     }
-                                    if !mods.ctrl && !mods.alt && !mods.mac_cmd && !txt.is_empty() {
-                                        h.send_control(ControlPacket::TextInput { text: txt });
+                                }
+                                egui::Event::Cut => {
+                                    if !is_android {
+                                        for down in [true, false] {
+                                            h.send_control(ControlPacket::KeyEvent {
+                                                code: "KeyX".to_string(),
+                                                key: String::new(),
+                                                down,
+                                                ctrl: chord_ctrl,
+                                                alt: false,
+                                                shift: false,
+                                                meta: chord_meta,
+                                            });
+                                        }
+                                    }
+                                }
+                                egui::Event::Paste(text) => {
+                                    if !is_android && !text.is_empty() {
+                                        h.send_control(ControlPacket::ClipboardSync {
+                                            text: text.clone(),
+                                        });
+                                        for down in [true, false] {
+                                            h.send_control(ControlPacket::KeyEvent {
+                                                code: "KeyV".to_string(),
+                                                key: String::new(),
+                                                down,
+                                                ctrl: chord_ctrl,
+                                                alt: false,
+                                                shift: false,
+                                                meta: chord_meta,
+                                            });
+                                        }
+                                    }
+                                }
+                                egui::Event::Text(txt) => {
+                                    if !is_linux_host
+                                        && !mods.ctrl
+                                        && !mods.alt
+                                        && !mods.mac_cmd
+                                        && !txt.is_empty()
+                                    {
+                                        h.send_control(ControlPacket::TextInput {
+                                            text: txt.clone(),
+                                        });
                                     }
                                 }
                                 egui::Event::Key {
                                     key,
+                                    physical_key,
                                     pressed,
                                     modifiers,
                                     ..
                                 } => {
-                                    if !img_hovered {
-                                        continue;
-                                    }
+                                    let key = *key;
+                                    let pressed = *pressed;
+                                    let effective_key = physical_key.unwrap_or(key);
                                     if is_android {
                                         if !pressed {
                                             continue;
@@ -1284,13 +1366,10 @@ impl DirectDeskApp {
                                                 action: act,
                                             });
                                         }
-                                    } else if let Some(code) = egui_key_to_dom_code(key) {
-                                        // Only send non-printable keys or shortcut chords via KeyEvent;
-                                        // printable chars are sent cleanly via Event::Text (Unicode)
-                                        let is_chord =
-                                            modifiers.ctrl || modifiers.alt || modifiers.mac_cmd;
-                                        let is_special = !is_printable_egui_key(key);
-                                        if is_chord || is_special {
+                                    } else if is_linux_host {
+                                        // Linux Wayland/X11 hosts use physical evdev scancodes via NotifyKeyboardKeycode / XTest,
+                                        // which work reliably across all layouts and apps (unlike NotifyKeyboardKeysym).
+                                        if let Some(code) = egui_key_to_dom_code(effective_key) {
                                             let (send_ctrl, send_meta) = if swap_cmd_ctrl {
                                                 (modifiers.mac_cmd, modifiers.ctrl)
                                             } else {
@@ -1305,6 +1384,30 @@ impl DirectDeskApp {
                                                 shift: modifiers.shift,
                                                 meta: send_meta,
                                             });
+                                        }
+                                    } else {
+                                        let is_chord =
+                                            modifiers.ctrl || modifiers.alt || modifiers.mac_cmd;
+                                        let is_special = !is_printable_egui_key(key);
+                                        if is_chord || is_special {
+                                            let lookup_key =
+                                                if is_chord { effective_key } else { key };
+                                            if let Some(code) = egui_key_to_dom_code(lookup_key) {
+                                                let (send_ctrl, send_meta) = if swap_cmd_ctrl {
+                                                    (modifiers.mac_cmd, modifiers.ctrl)
+                                                } else {
+                                                    (modifiers.ctrl, modifiers.mac_cmd)
+                                                };
+                                                h.send_control(ControlPacket::KeyEvent {
+                                                    code: code.to_string(),
+                                                    key: String::new(),
+                                                    down: pressed,
+                                                    ctrl: send_ctrl,
+                                                    alt: modifiers.alt,
+                                                    shift: modifiers.shift,
+                                                    meta: send_meta,
+                                                });
+                                            }
                                         }
                                     }
                                 }
