@@ -234,7 +234,7 @@ class MainActivity : AppCompatActivity() {
         }
         updateExecutor.execute {
             try {
-                val info = AppUpdater.checkForUpdate(BuildConfig.VERSION_NAME, configStore.updateUrl)
+                val info = AppUpdater.checkForUpdate(BuildConfig.VERSION_NAME, configStore.updateUrl, manual)
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     if (info.available) {

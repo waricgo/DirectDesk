@@ -68,19 +68,23 @@ fn compile_windows_resources() {
     let rc_path = out_dir.join("directdesk.rc");
     let obj_path = out_dir.join("directdesk_res.o");
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "\\\\");
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.1.13-alpha".to_string());
+    let ver_major = env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "2".to_string());
+    let ver_minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "1".to_string());
+    let ver_patch = env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "13".to_string());
     let rc_content = format!(
         "1 ICON \"{ico_escaped}\"\r\n\
          1 VERSIONINFO\r\n\
-         FILEVERSION 2,1,10,0\r\n\
-         PRODUCTVERSION 2,1,10,0\r\n\
+         FILEVERSION {ver_major},{ver_minor},{ver_patch},0\r\n\
+         PRODUCTVERSION {ver_major},{ver_minor},{ver_patch},0\r\n\
          BEGIN\r\n\
            BLOCK \"StringFileInfo\"\r\n\
            BEGIN\r\n\
              BLOCK \"040904B0\"\r\n\
              BEGIN\r\n\
-               VALUE \"FileDescription\", \"DirectDesk — Serverless P2P Remote Desktop\"\r\n\
+               VALUE \"FileDescription\", \"DirectDesk - Serverless P2P Remote Desktop\"\r\n\
                VALUE \"ProductName\", \"DirectDesk\"\r\n\
-               VALUE \"ProductVersion\", \"2.1.10-alpha\"\r\n\
+               VALUE \"ProductVersion\", \"{pkg_ver}\"\r\n\
                VALUE \"OriginalFilename\", \"DirectDesk-Windows-Portable.exe\"\r\n\
              END\r\n\
            END\r\n\

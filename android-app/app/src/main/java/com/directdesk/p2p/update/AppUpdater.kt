@@ -155,7 +155,7 @@ object AppUpdater {
         return noUpdate
     }
 
-    fun checkForUpdate(currentVersion: String, customUrl: String? = null): UpdateInfo {
+    fun checkForUpdate(currentVersion: String, customUrl: String? = null, manual: Boolean = false): UpdateInfo {
         val url = customUrl?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_UPDATE_URL
         val req = Request.Builder()
             .url(url)
@@ -164,7 +164,7 @@ object AppUpdater {
             .build()
         return try {
             http.newCall(req).execute().use { resp ->
-                if (resp.code == 404 && customUrl.isNullOrBlank()) {
+                if (resp.code == 404 && customUrl.isNullOrBlank() && !manual) {
                     return UpdateInfo(false, currentVersion, currentVersion, "", "", silentError = true)
                 }
                 if (!resp.isSuccessful) {
@@ -174,7 +174,7 @@ object AppUpdater {
                 parseUpdateInfo(body, currentVersion)
             }
         } catch (e: Exception) {
-            if (customUrl.isNullOrBlank()) {
+            if (customUrl.isNullOrBlank() && !manual) {
                 UpdateInfo(false, currentVersion, currentVersion, "", "", silentError = true)
             } else {
                 throw e
