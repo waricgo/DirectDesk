@@ -1275,7 +1275,7 @@ fn run_host_capture_encode_loop(
     let mut capturer = ScreenCapturer::new(get_selected_monitor());
     let mut encoder: Option<H264Encoder> = None;
     let mut packetizer = new_packetizer(
-        1200,
+        1000,
         0,
         0,
         Box::new(H264Payloader::default()),
@@ -1294,6 +1294,7 @@ fn run_host_capture_encode_loop(
     let mut reported_capture_err = false;
     let mut reported_enc_init_err = false;
     let mut reported_encode_err = false;
+    let mut reported_rtp_err = false;
     let mut reported_paused_stall = false;
     let mut paused_since: Option<Instant> = None;
     let mut first_bound_logged = false;
@@ -1490,21 +1491,25 @@ fn run_host_capture_encode_loop(
                 if !annex_b.is_empty() {
                     let samples = (actual_duration.as_secs_f64() * 90_000.0).round() as u32;
                     if let Ok(packets) = packetizer.packetize(&Bytes::from(annex_b), samples) {
-                        rtp_pkts_sent += packets.len() as u64;
-                        if !first_bound_logged {
-                            first_bound_logged = true;
-                            write_host_video_diag(
-                                last_src_dims,
-                                true,
-                                enc_dims,
-                                frame_idx,
-                                rtp_pkts_sent,
-                                "ok",
-                            );
-                        }
+                        let mut frame_pkts_sent = 0u64;
+                        let mut send_err: Option<String> = None;
+                        let mut send_one = |pkt: &webrtc::rtp::packet::Packet| {
+                            match rt.block_on(track.write_rtp(pkt)) {
+                                Ok(n) if n > 0 => {
+                                    frame_pkts_sent += 1;
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    if send_err.is_none() {
+                                        send_err = Some(e.to_string());
+                                    }
+                                }
+                            }
+                        };
+
                         if packets.len() <= 8 {
                             for pkt in &packets {
-                                let _ = rt.block_on(track.write_rtp(pkt));
+                                send_one(pkt);
                             }
                         } else {
                             // Smooth micro-batch RTP pacing (~32 Mbps, capped at 16ms/frame) prevents
@@ -1521,7 +1526,7 @@ fn run_host_capture_encode_loop(
                                     break;
                                 }
                                 for pkt in chunk {
-                                    let _ = rt.block_on(track.write_rtp(pkt));
+                                    send_one(pkt);
                                 }
                                 sent += chunk.len();
                                 if sent < total_pkts && total_span_us > 0 {
@@ -1549,6 +1554,36 @@ fn run_host_capture_encode_loop(
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        rtp_pkts_sent += frame_pkts_sent;
+                        if let Some(err) = send_err {
+                            last_diag_err = format!("RTP send error: {err}");
+                            if !reported_rtp_err {
+                                reported_rtp_err = true;
+                                let _ = ui_tx.send(UiEvent::HostWarning(last_diag_err.clone()));
+                                write_host_video_diag(
+                                    last_src_dims,
+                                    true,
+                                    enc_dims,
+                                    frame_idx,
+                                    rtp_pkts_sent,
+                                    &last_diag_err,
+                                );
+                            }
+                        } else if frame_pkts_sent > 0 {
+                            reported_rtp_err = false;
+                            if !first_bound_logged || frame_idx % 100 == 0 {
+                                first_bound_logged = true;
+                                write_host_video_diag(
+                                    last_src_dims,
+                                    true,
+                                    enc_dims,
+                                    frame_idx,
+                                    rtp_pkts_sent,
+                                    "ok",
+                                );
                             }
                         }
                     }
@@ -2590,7 +2625,7 @@ mod tests {
         use crate::media_types::CapturedBgra;
 
         let mut packetizer = new_packetizer(
-            1200,
+            1000,
             0,
             0,
             Box::new(H264Payloader::default()),

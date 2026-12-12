@@ -33,8 +33,8 @@ android {
         applicationId = "com.directdesk.p2p"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "2.1.9-alpha"
+        versionCode = 16
+        versionName = "2.1.10-alpha"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86_64")
