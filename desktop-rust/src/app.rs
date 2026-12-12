@@ -987,6 +987,26 @@ impl DirectDeskApp {
                             ui.heading(RichText::new(status).color(TEXT_MAIN));
                             ui.add_space(6.0);
                             ui.label(RichText::new(self.t("connectingSubtext")).color(TEXT_MUTED));
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if styled_small_button(ui, &self.t("btnCopyLog"), false, false)
+                                    .clicked()
+                                {
+                                    let log = crate::diag_log::read_recent_log(32 * 1024);
+                                    write_clipboard_text(&log);
+                                    self.show_toast(self.t("toastLogCopied"));
+                                }
+                                if styled_small_button(
+                                    ui,
+                                    &self.t("btnOpenLogFolder"),
+                                    false,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    crate::diag_log::open_log_folder();
+                                }
+                            });
                         });
                     });
                     return;
@@ -2035,6 +2055,14 @@ impl DirectDeskApp {
                     ui.horizontal(|ui| {
                         if styled_button(ui, &self.t("updateBtnCheck"), false).clicked() {
                             check_update_clicked = true;
+                        }
+                        if styled_button(ui, &self.t("btnCopyLog"), false).clicked() {
+                            let log = crate::diag_log::read_recent_log(32 * 1024);
+                            write_clipboard_text(&log);
+                            self.show_toast(self.t("toastLogCopied"));
+                        }
+                        if styled_button(ui, &self.t("btnOpenLogFolder"), false).clicked() {
+                            crate::diag_log::open_log_folder();
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if styled_button(ui, &self.t("btnSave"), true).clicked() {

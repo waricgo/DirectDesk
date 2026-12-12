@@ -13,6 +13,7 @@ mod codec_mf;
 mod codec_openh264;
 mod config;
 mod crypto;
+mod diag_log;
 mod file_transfer;
 mod i18n;
 mod icon;

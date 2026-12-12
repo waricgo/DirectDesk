@@ -518,6 +518,7 @@ pub fn start_host_session(
 
     let _ = ui_tx.send(UiEvent::HostState(tr(&cfg.lang, "stateWaitingHost")));
     egui_ctx.request_repaint();
+    crate::diag_log::init_session("HOST");
 
     let h = handle.clone();
     rt.spawn(async move {
@@ -592,40 +593,71 @@ pub fn start_host_session(
 
                     match payload {
                         SignalingPayload::Offer { sdp } => {
-                            if let Ok(desc) = RTCSessionDescription::offer(sdp) {
-                                if let Err(e) = pc.set_remote_description(desc).await {
-                                    let _ = ui_tx.send(UiEvent::HostState(format!(
-                                        "SDP offer error: {e}"
-                                    )));
-                                    continue;
-                                }
-                                let queued: Vec<_> = pending_ice.lock().await.drain(..).collect();
-                                for c in queued {
-                                    if !c.candidate.trim().is_empty() {
-                                        let _ = pc.add_ice_candidate(c).await;
+                            crate::diag_log::log_line(
+                                "HOST",
+                                &format!("offer_rx {}", crate::diag_log::summarize_sdp(&sdp)),
+                            );
+                            match RTCSessionDescription::offer(sdp) {
+                                Ok(desc) => {
+                                    if let Err(e) = pc.set_remote_description(desc).await {
+                                        crate::diag_log::log_line(
+                                            "HOST",
+                                            &format!("offer_set_remote_err={e}"),
+                                        );
+                                        let _ = ui_tx.send(UiEvent::HostState(format!(
+                                            "SDP offer error: {e}"
+                                        )));
+                                        continue;
                                     }
-                                }
-                                match pc.create_answer(None).await {
-                                    Ok(ans) => {
-                                        match gather_and_get_local_sdp(&pc, ans).await {
-                                            Ok(sdp_str) => {
-                                                initial_sdp_sent.store(true, Ordering::SeqCst);
-                                                sig.send_encrypted(
-                                                    &peer_session_id,
-                                                    &SignalingPayload::Answer { sdp: sdp_str },
-                                                )
-                                                .await;
-                                            }
-                                            Err(e) => {
-                                                let _ = ui_tx.send(UiEvent::HostState(e));
-                                            }
+                                    let queued: Vec<_> = pending_ice.lock().await.drain(..).collect();
+                                    for c in queued {
+                                        if !c.candidate.trim().is_empty() {
+                                            let _ = pc.add_ice_candidate(c).await;
                                         }
                                     }
-                                    Err(e) => {
-                                        let _ = ui_tx.send(UiEvent::HostState(format!(
-                                            "create_answer error: {e}"
-                                        )));
+                                    match pc.create_answer(None).await {
+                                        Ok(ans) => {
+                                            match gather_and_get_local_sdp(&pc, ans).await {
+                                                Ok(sdp_str) => {
+                                                    crate::diag_log::log_line(
+                                                        "HOST",
+                                                        &format!(
+                                                            "answer_tx {}",
+                                                            crate::diag_log::summarize_sdp(&sdp_str)
+                                                        ),
+                                                    );
+                                                    initial_sdp_sent.store(true, Ordering::SeqCst);
+                                                    sig.send_encrypted(
+                                                        &peer_session_id,
+                                                        &SignalingPayload::Answer { sdp: sdp_str },
+                                                    )
+                                                    .await;
+                                                }
+                                                Err(e) => {
+                                                    crate::diag_log::log_line(
+                                                        "HOST",
+                                                        &format!("answer_gather_err={e}"),
+                                                    );
+                                                    let _ = ui_tx.send(UiEvent::HostState(e));
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            crate::diag_log::log_line(
+                                                "HOST",
+                                                &format!("create_answer_err={e}"),
+                                            );
+                                            let _ = ui_tx.send(UiEvent::HostState(format!(
+                                                "create_answer error: {e}"
+                                            )));
+                                        }
                                     }
+                                }
+                                Err(e) => {
+                                    crate::diag_log::log_line(
+                                        "HOST",
+                                        &format!("offer_parse_err={e}"),
+                                    );
                                 }
                             }
                         }
@@ -742,6 +774,7 @@ async fn ensure_host_pc(
         let ui_c = ui_state.clone();
         let ctx_c = ctx_state.clone();
         Box::pin(async move {
+            crate::diag_log::log_line("HOST", &format!("pc_state={st:?}"));
             match st {
                 RTCPeerConnectionState::Connected => {
                     let _ = ui_c.send(UiEvent::HostState(tr(&lang_c, "stateConnected")));
@@ -1036,6 +1069,10 @@ async fn handle_host_control_packet(
                 .iter()
                 .map(|m| m.to_screen_info())
                 .collect();
+            crate::diag_log::log_line(
+                "HOST",
+                &format!("auth_result ok=true screens={}", screens.len()),
+            );
             h.send_control(ControlPacket::AuthResult {
                 ok: true,
                 reason: None,
@@ -1085,11 +1122,16 @@ async fn handle_host_control_packet(
                     inject_text(&text);
                 }
                 ControlPacket::SelectScreen { screen_id } => {
+                    crate::diag_log::log_line("HOST", &format!("select_screen id={screen_id}"));
                     set_selected_display_id(Some(screen_id));
                     h.capture_ctrl.screen_changed.store(true, Ordering::SeqCst);
                     h.capture_ctrl.force_keyframe.store(true, Ordering::SeqCst);
                 }
                 ControlPacket::SetStreamConfig { preset, max_fps } => {
+                    crate::diag_log::log_line(
+                        "HOST",
+                        &format!("stream_config preset={preset:?} max_fps={max_fps:?}"),
+                    );
                     h.capture_ctrl.set_preset(preset, max_fps.unwrap_or(60));
                 }
                 ControlPacket::ClipboardSync { text } => {
@@ -1125,8 +1167,27 @@ async fn handle_host_control_packet(
                     }
                 }
                 ControlPacket::RenegotiateAnswer { sdp } => {
-                    if let Ok(desc) = RTCSessionDescription::answer(sdp) {
-                        let _ = pc.set_remote_description(desc).await;
+                    crate::diag_log::log_line(
+                        "HOST",
+                        &format!("reneg_answer_rx {}", crate::diag_log::summarize_sdp(&sdp)),
+                    );
+                    match RTCSessionDescription::answer(sdp) {
+                        Ok(desc) => {
+                            if let Err(e) = pc.set_remote_description(desc).await {
+                                crate::diag_log::log_line(
+                                    "HOST",
+                                    &format!("reneg_answer_apply_err={e}"),
+                                );
+                            } else {
+                                crate::diag_log::log_line("HOST", "reneg_answer_apply=ok");
+                            }
+                        }
+                        Err(e) => {
+                            crate::diag_log::log_line(
+                                "HOST",
+                                &format!("reneg_answer_parse_err={e}"),
+                            );
+                        }
                     }
                 }
                 ControlPacket::SessionBye { reason } => {
@@ -1164,6 +1225,7 @@ async fn start_host_media_tracks_and_renegotiate(
     let ctrl_rtcp = h.capture_ctrl.clone();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 1500];
+        let mut pli_count = 0u64;
         while let Ok((pkts, _)) = rtp_sender.read(&mut buf).await {
             if ctrl_rtcp.stop.load(Ordering::SeqCst) {
                 break;
@@ -1171,6 +1233,10 @@ async fn start_host_media_tracks_and_renegotiate(
             for pkt in pkts {
                 let s = format!("{pkt:?}");
                 if s.contains("PictureLossIndication") || s.contains("FullIntraRequest") {
+                    pli_count += 1;
+                    if pli_count <= 5 || pli_count % 20 == 0 {
+                        crate::diag_log::log_line("HOST", &format!("rtcp_rx_pli count={pli_count}"));
+                    }
                     ctrl_rtcp.force_keyframe.store(true, Ordering::SeqCst);
                 }
             }
@@ -1213,6 +1279,10 @@ async fn start_host_media_tracks_and_renegotiate(
     pc.set_local_description(offer)
         .await
         .map_err(|e| format!("set_local_description renegotiate failed: {e}"))?;
+    crate::diag_log::log_line(
+        "HOST",
+        &format!("reneg_offer_tx {}", crate::diag_log::summarize_sdp(&sdp)),
+    );
     h.send_control(ControlPacket::RenegotiateOffer { sdp });
 
     // Dedicated OS thread for screen capture + H.264 low-latency encoding + smooth RTP pacing
@@ -1299,13 +1369,16 @@ fn run_host_capture_encode_loop(
     let mut paused_since: Option<Instant> = None;
     let mut first_bound_logged = false;
     let mut last_diag_err: String;
+    let mut last_stats_log = Instant::now();
 
+    crate::diag_log::log_line("HOST", "video_loop_start");
     write_host_video_diag((0, 0), false, (0, 0, 0), 0, 0, "starting");
 
     while !ctrl.stop.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
 
         if ctrl.screen_changed.swap(false, Ordering::SeqCst) {
+            crate::diag_log::log_line("HOST", "screen_switched");
             capturer.switch_monitor(get_selected_monitor());
             encoder = None;
             last_src_dims = (0, 0);
@@ -1371,6 +1444,7 @@ fn run_host_capture_encode_loop(
             if stalled && !reported_paused_stall {
                 reported_paused_stall = true;
                 last_diag_err = "WebRTC video track binding stalled (>3s)".to_string();
+                crate::diag_log::log_line("HOST", "track_binding_stalled >3s");
                 let _ = ui_tx.send(UiEvent::HostWarning(last_diag_err.clone()));
                 write_host_video_diag(
                     (bgra.width, bgra.height),
@@ -1446,11 +1520,16 @@ fn run_host_capture_encode_loop(
                     enc_dims = (cw, ch, cfps);
                     reported_enc_init_err = false;
                     ctrl.force_keyframe.store(true, Ordering::SeqCst);
+                    crate::diag_log::log_line(
+                        "HOST",
+                        &format!("encoder_init={}x{}@{} src={}x{}", cw, ch, cfps, bgra.width, bgra.height),
+                    );
                 }
                 None => {
                     let msg = format!("H.264 encoder init error ({ew}x{eh}@{active_fps}): {last_err}");
                     last_diag_err = msg.clone();
                     if !reported_enc_init_err {
+                        crate::diag_log::log_line("HOST", &format!("encoder_init_err={msg}"));
                         let _ = ui_tx.send(UiEvent::HostWarning(msg));
                         reported_enc_init_err = true;
                         write_host_video_diag(
@@ -1489,16 +1568,29 @@ fn run_host_capture_encode_loop(
             Ok(annex_b) => {
                 reported_encode_err = false;
                 if !annex_b.is_empty() {
+                    let nal_summary = if frame_idx <= 3
+                        || frame_idx % 100 == 0
+                        || last_stats_log.elapsed() >= Duration::from_secs(5)
+                    {
+                        Some(crate::diag_log::summarize_h264_nals(&annex_b))
+                    } else {
+                        None
+                    };
                     let samples = (actual_duration.as_secs_f64() * 90_000.0).round() as u32;
                     if let Ok(packets) = packetizer.packetize(&Bytes::from(annex_b), samples) {
+                        let max_pkt_len = packets.iter().map(|p| p.payload.len()).max().unwrap_or(0);
+                        let total_pkts_in_frame = packets.len();
                         let mut frame_pkts_sent = 0u64;
+                        let mut frame_pkts_zero = 0u64;
                         let mut send_err: Option<String> = None;
                         let mut send_one = |pkt: &webrtc::rtp::packet::Packet| {
                             match rt.block_on(track.write_rtp(pkt)) {
                                 Ok(n) if n > 0 => {
                                     frame_pkts_sent += 1;
                                 }
-                                Ok(_) => {}
+                                Ok(_) => {
+                                    frame_pkts_zero += 1;
+                                }
                                 Err(e) => {
                                     if send_err.is_none() {
                                         send_err = Some(e.to_string());
@@ -1558,10 +1650,21 @@ fn run_host_capture_encode_loop(
                         }
 
                         rtp_pkts_sent += frame_pkts_sent;
+                        if let Some(ref ns) = nal_summary {
+                            last_stats_log = Instant::now();
+                            crate::diag_log::log_line(
+                                "HOST",
+                                &format!(
+                                    "frame=#{frame_idx} src={}x{} enc={}x{}@{} kf={force_kf} {ns} pkts={total_pkts_in_frame} max_pkt={max_pkt_len} ok={frame_pkts_sent} zero={frame_pkts_zero} err={send_err:?}",
+                                    bgra.width, bgra.height, enc_dims.0, enc_dims.1, enc_dims.2
+                                ),
+                            );
+                        }
                         if let Some(err) = send_err {
                             last_diag_err = format!("RTP send error: {err}");
                             if !reported_rtp_err {
                                 reported_rtp_err = true;
+                                crate::diag_log::log_line("HOST", &last_diag_err);
                                 let _ = ui_tx.send(UiEvent::HostWarning(last_diag_err.clone()));
                                 write_host_video_diag(
                                     last_src_dims,
@@ -1613,6 +1716,10 @@ fn run_host_capture_encode_loop(
             std::thread::sleep(target_interval - elapsed);
         }
     }
+    crate::diag_log::log_line(
+        "HOST",
+        &format!("video_loop_exit frames={frame_idx} rtp_sent={rtp_pkts_sent}"),
+    );
 }
 
 pub fn start_client_session(
@@ -1640,6 +1747,7 @@ pub fn start_client_session(
         SignalingRole::Client,
         initial_muted,
     );
+    crate::diag_log::init_session("CLIENT");
 
     let h = handle.clone();
     rt.spawn(async move {
@@ -1684,6 +1792,7 @@ pub fn start_client_session(
             match ev {
                 SignalingEvent::RelayStatus { .. } => {}
                 SignalingEvent::PeerReady { peer_session_id } => {
+                    crate::diag_log::log_line("CLIENT", "peer_ready");
                     *remote_peer_id.lock().await = Some(peer_session_id.clone());
                     let _ = ui_tx.send(UiEvent::ClientState(tr(&cfg.lang, "statePeerFound")));
                     egui_ctx.request_repaint();
@@ -1705,6 +1814,7 @@ pub fn start_client_session(
                     )
                     .await
                     else {
+                        crate::diag_log::log_line("CLIENT", "setup_client_pc_err");
                         h.close(Some("Failed to initialize WebRTC".to_string()));
                         break;
                     };
@@ -1712,6 +1822,10 @@ pub fn start_client_session(
                     match pc.create_offer(None).await {
                         Ok(offer) => match gather_and_get_local_sdp(&pc, offer).await {
                             Ok(sdp) => {
+                                crate::diag_log::log_line(
+                                    "CLIENT",
+                                    &format!("offer_tx {}", crate::diag_log::summarize_sdp(&sdp)),
+                                );
                                 initial_sdp_sent.store(true, Ordering::SeqCst);
                                 sig.send_encrypted(
                                     &peer_session_id,
@@ -1720,11 +1834,13 @@ pub fn start_client_session(
                                 .await;
                             }
                             Err(e) => {
+                                crate::diag_log::log_line("CLIENT", &format!("offer_gather_err={e}"));
                                 h.close(Some(e));
                                 break;
                             }
                         },
                         Err(e) => {
+                            crate::diag_log::log_line("CLIENT", &format!("create_offer_err={e}"));
                             h.close(Some(format!("create_offer failed: {e}")));
                             break;
                         }
@@ -1736,8 +1852,16 @@ pub fn start_client_session(
                     };
                     match payload {
                         SignalingPayload::Answer { sdp } => {
+                            crate::diag_log::log_line(
+                                "CLIENT",
+                                &format!("answer_rx {}", crate::diag_log::summarize_sdp(&sdp)),
+                            );
                             if let Ok(desc) = RTCSessionDescription::answer(sdp) {
                                 if let Err(e) = pc.set_remote_description(desc).await {
+                                    crate::diag_log::log_line(
+                                        "CLIENT",
+                                        &format!("answer_set_remote_err={e}"),
+                                    );
                                     h.close(Some(format!("SDP answer error: {e}")));
                                     break;
                                 }
@@ -1874,6 +1998,7 @@ async fn setup_client_pc(
         let ui_c = ui_st.clone();
         let ctx_c = ctx_st.clone();
         Box::pin(async move {
+            crate::diag_log::log_line("CLIENT", &format!("pc_state={st:?}"));
             match st {
                 RTCPeerConnectionState::Connected => {
                     let _ = ui_c.send(UiEvent::ClientState(tr(&lang_c, "stateConnected")));
@@ -1922,18 +2047,41 @@ async fn setup_client_pc(
         let closed_c = closed_track.clone();
         let muted_c = muted_track.clone();
         Box::pin(async move {
+            let codec_params = track.codec();
+            crate::diag_log::log_line(
+                "CLIENT",
+                &format!(
+                    "on_track kind={:?} codec={} pt={} ssrc={} id={}",
+                    track.kind(),
+                    codec_params.capability.mime_type,
+                    track.payload_type(),
+                    track.ssrc(),
+                    track.id()
+                ),
+            );
             if track.kind() == RTPCodecType::Audio {
                 let (opus_tx, opus_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
                 spawn_client_audio_player(opus_rx, muted_c);
+                let mut first_audio = false;
                 while !closed_c.load(Ordering::SeqCst) {
                     match track.read_rtp().await {
                         Ok((rtp_pkt, _)) => {
                             if !rtp_pkt.payload.is_empty() {
+                                if !first_audio {
+                                    first_audio = true;
+                                    crate::diag_log::log_line(
+                                        "CLIENT",
+                                        &format!("audio_rx_first len={}", rtp_pkt.payload.len()),
+                                    );
+                                }
                                 b_cnt.fetch_add(rtp_pkt.payload.len() as u64, Ordering::Relaxed);
                                 let _ = opus_tx.try_send(rtp_pkt.payload.to_vec());
                             }
                         }
-                        Err(_) => break,
+                        Err(e) => {
+                            crate::diag_log::log_line("CLIENT", &format!("audio_read_rtp_err={e}"));
+                            break;
+                        }
                     }
                 }
                 return;
@@ -1996,9 +2144,19 @@ async fn setup_client_pc(
             let kf_dec = decoder_need_kf.clone();
             std::thread::spawn(move || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    let Ok(mut decoder) = H264Decoder::new() else {
-                        return;
+                    let mut decoder = match H264Decoder::new() {
+                        Ok(d) => {
+                            crate::diag_log::log_line("CLIENT", "decoder_init_ok");
+                            d
+                        }
+                        Err(e) => {
+                            crate::diag_log::log_line("CLIENT", &format!("decoder_init_err={e}"));
+                            return;
+                        }
                     };
+                    let mut dec_ok_count = 0u64;
+                    let mut dec_err_count = 0u64;
+                    let mut dec_none_count = 0u64;
                     let mut batch: Vec<(Vec<u8>, i64)> = Vec::with_capacity(12);
                     while let Some(first) = au_rx.blocking_recv() {
                         batch.clear();
@@ -2021,6 +2179,16 @@ async fn setup_client_pc(
                                 &mut recycle_buf,
                             ) {
                                 Ok(Some(frame)) => {
+                                    dec_ok_count += 1;
+                                    if dec_ok_count <= 5 {
+                                        crate::diag_log::log_line(
+                                            "CLIENT",
+                                            &format!(
+                                                "decode_ok #{dec_ok_count} {}x{}",
+                                                frame.width, frame.height
+                                            ),
+                                        );
+                                    }
                                     if let Ok(mut guard) = lf_dec.lock() {
                                         if let Some(prev) = guard.latest.replace(frame) {
                                             guard.recycle = Some(prev.rgba);
@@ -2030,11 +2198,32 @@ async fn setup_client_pc(
                                     ctx_dec.request_repaint();
                                 }
                                 Ok(None) => {
-                                    if !is_last {
+                                    if is_last {
+                                        dec_none_count += 1;
+                                        if dec_none_count <= 10 {
+                                            crate::diag_log::log_line(
+                                                "CLIENT",
+                                                &format!(
+                                                    "decode_none_on_last {}",
+                                                    crate::diag_log::summarize_h264_nals(&annex_b)
+                                                ),
+                                            );
+                                        }
+                                    } else {
                                         f_cnt_dec.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
-                                Err(_) => {
+                                Err(e) => {
+                                    dec_err_count += 1;
+                                    if dec_err_count <= 10 || dec_err_count % 20 == 0 {
+                                        crate::diag_log::log_line(
+                                            "CLIENT",
+                                            &format!(
+                                                "decode_err #{dec_err_count}={e} {}",
+                                                crate::diag_log::summarize_h264_nals(&annex_b)
+                                            ),
+                                        );
+                                    }
                                     decoder.flush();
                                     kf_dec.store(true, Ordering::SeqCst);
                                     break;
@@ -2056,12 +2245,33 @@ async fn setup_client_pc(
             let mut reorder_tick = tokio::time::interval(Duration::from_millis(5));
             let start = Instant::now();
             let mut last_pli_sent = Instant::now() - Duration::from_secs(5);
+            let mut rtp_rx_pkts = 0u64;
+            let mut rtp_rx_bytes = 0u64;
+            let mut aus_emitted = 0u64;
+            let mut plis_sent = 0u64;
+            let mut au_full_drops = 0u64;
+            let mut last_stats_log = Instant::now();
 
             while !closed_c.load(Ordering::SeqCst) {
                 let out = tokio::select! {
                     rtp_res = track.read_rtp() => {
                         match rtp_res {
                             Ok((rtp_pkt, _)) => {
+                                rtp_rx_pkts += 1;
+                                rtp_rx_bytes += rtp_pkt.payload.len() as u64;
+                                if rtp_rx_pkts <= 5 {
+                                    let nal_hdr = rtp_pkt.payload.first().copied().unwrap_or(0);
+                                    crate::diag_log::log_line(
+                                        "CLIENT",
+                                        &format!(
+                                            "rtp_rx #{rtp_rx_pkts} seq={} ts={} m={} len={} nal=0x{nal_hdr:02x}",
+                                            rtp_pkt.header.sequence_number,
+                                            rtp_pkt.header.timestamp,
+                                            rtp_pkt.header.marker,
+                                            rtp_pkt.payload.len()
+                                        ),
+                                    );
+                                }
                                 b_cnt.fetch_add(rtp_pkt.payload.len() as u64, Ordering::Relaxed);
                                 reassembler.push_packet(
                                     RtpVideoPacket {
@@ -2073,7 +2283,10 @@ async fn setup_client_pc(
                                     Instant::now(),
                                 )
                             }
-                            Err(_) => break,
+                            Err(e) => {
+                                crate::diag_log::log_line("CLIENT", &format!("video_read_rtp_err={e}"));
+                                break;
+                            }
                         }
                     }
                     _ = reorder_tick.tick() => {
@@ -2088,8 +2301,16 @@ async fn setup_client_pc(
                 }
 
                 for frame_data in out.frames {
+                    aus_emitted += 1;
                     let ts_100ns = (start.elapsed().as_nanos() / 100) as i64;
                     if au_tx.try_send((frame_data, ts_100ns)).is_err() {
+                        au_full_drops += 1;
+                        if au_full_drops <= 5 || au_full_drops % 20 == 0 {
+                            crate::diag_log::log_line(
+                                "CLIENT",
+                                &format!("au_queue_full count={au_full_drops}"),
+                            );
+                        }
                         // Never skip individual P-frames mid-GOP: gate until clean IDR keyframe
                         reassembler.mark_decoder_error();
                         need_pli = true;
@@ -2103,6 +2324,7 @@ async fn setup_client_pc(
                         && last_pli_sent.elapsed() >= Duration::from_millis(450));
                 if should_send_pli {
                     last_pli_sent = Instant::now();
+                    plis_sent += 1;
                     if let Some(pc_ref) = pc_w.upgrade() {
                         let _ = pc_ref
                             .write_rtcp(&[Box::new(PictureLossIndication {
@@ -2112,7 +2334,24 @@ async fn setup_client_pc(
                             .await;
                     }
                 }
+
+                if last_stats_log.elapsed() >= Duration::from_secs(5) {
+                    last_stats_log = Instant::now();
+                    crate::diag_log::log_line(
+                        "CLIENT",
+                        &format!(
+                            "video_rx_stats pkts={rtp_rx_pkts} bytes={rtp_rx_bytes} aus={aus_emitted} awaiting_kf={} plis={plis_sent}",
+                            reassembler.is_awaiting_keyframe()
+                        ),
+                    );
+                }
             }
+            crate::diag_log::log_line(
+                "CLIENT",
+                &format!(
+                    "video_track_exit pkts={rtp_rx_pkts} bytes={rtp_rx_bytes} aus={aus_emitted} plis={plis_sent}"
+                ),
+            );
         })
     }));
 
@@ -2149,6 +2388,7 @@ async fn setup_client_pc(
             let got_chal = got_chal_open.clone();
             let mode_c = auth_mode.clone();
             Box::pin(async move {
+                crate::diag_log::log_line("CLIENT", "control_dc_open");
                 h_c.dc_open_notify.notify_waiters();
                 let hello = ControlPacket::AuthHello {
                     device_id: cfg_c.my_device_id.clone(),
@@ -2249,6 +2489,13 @@ async fn setup_client_pc(
                         platform,
                         device_name,
                     } => {
+                        crate::diag_log::log_line(
+                            "CLIENT",
+                            &format!(
+                                "auth_result ok={ok} platform={platform:?} screens={}",
+                                screens.as_ref().map(|s| s.len()).unwrap_or(0)
+                            ),
+                        );
                         if ok {
                             if initial_preset != StreamResolutionPreset::Auto {
                                 h_c.send_stream_config(initial_preset, 60);
@@ -2270,9 +2517,17 @@ async fn setup_client_pc(
                         }
                     }
                     ControlPacket::RenegotiateOffer { sdp } => {
+                        crate::diag_log::log_line(
+                            "CLIENT",
+                            &format!("reneg_offer_rx {}", crate::diag_log::summarize_sdp(&sdp)),
+                        );
                         match RTCSessionDescription::offer(sdp) {
                             Ok(desc) => {
                                 if let Err(e) = pc_c.set_remote_description(desc).await {
+                                    crate::diag_log::log_line(
+                                        "CLIENT",
+                                        &format!("reneg_set_remote_err={e}"),
+                                    );
                                     let _ = ui_c.send(UiEvent::ClientState(format!(
                                         "Renegotiate remote error: {e}"
                                     )));
@@ -2282,16 +2537,31 @@ async fn setup_client_pc(
                                     Ok(ans) => {
                                         let ans_sdp = ans.sdp.clone();
                                         if let Err(e) = pc_c.set_local_description(ans).await {
+                                            crate::diag_log::log_line(
+                                                "CLIENT",
+                                                &format!("reneg_set_local_err={e}"),
+                                            );
                                             let _ = ui_c.send(UiEvent::ClientState(format!(
                                                 "Renegotiate local error: {e}"
                                             )));
                                             return;
                                         }
+                                        crate::diag_log::log_line(
+                                            "CLIENT",
+                                            &format!(
+                                                "reneg_answer_tx {}",
+                                                crate::diag_log::summarize_sdp(&ans_sdp)
+                                            ),
+                                        );
                                         h_c.send_control(ControlPacket::RenegotiateAnswer {
                                             sdp: ans_sdp,
                                         });
                                     }
                                     Err(e) => {
+                                        crate::diag_log::log_line(
+                                            "CLIENT",
+                                            &format!("reneg_create_answer_err={e}"),
+                                        );
                                         let _ = ui_c.send(UiEvent::ClientState(format!(
                                             "Renegotiate answer error: {e}"
                                         )));
@@ -2299,6 +2569,10 @@ async fn setup_client_pc(
                                 }
                             }
                             Err(e) => {
+                                crate::diag_log::log_line(
+                                    "CLIENT",
+                                    &format!("reneg_offer_parse_err={e}"),
+                                );
                                 let _ = ui_c.send(UiEvent::ClientState(format!(
                                     "Renegotiate offer parse error: {e}"
                                 )));

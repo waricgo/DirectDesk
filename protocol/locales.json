@@ -233,7 +233,10 @@
       "stateIncomingP2P": "Входящий P2P-запрос...",
       "statePeerFound": "Устройство найдено, установка WebRTC P2P...",
       "stateConnected": "Прямое P2P-соединение установлено",
-      "stateConnectionLost": "Соединение потеряно"
+      "stateConnectionLost": "Соединение потеряно",
+      "btnCopyLog": "Скопировать лог",
+      "btnOpenLogFolder": "Папка логов",
+      "toastLogCopied": "Лог диагностики скопирован"
     },
     "en": {
       "badgeServerless": "Serverless • E2EE",
@@ -366,7 +369,10 @@
       "stateIncomingP2P": "Incoming P2P request...",
       "statePeerFound": "Device found, establishing WebRTC P2P...",
       "stateConnected": "Direct P2P connection active",
-      "stateConnectionLost": "Connection lost"
+      "stateConnectionLost": "Connection lost",
+      "btnCopyLog": "Copy Log",
+      "btnOpenLogFolder": "Log Folder",
+      "toastLogCopied": "Diagnostic log copied"
     },
     "uk": {
       "badgeServerless": "Без серверів • E2EE",
@@ -499,7 +505,10 @@
       "stateIncomingP2P": "Вхідний P2P-запит...",
       "statePeerFound": "Пристрій знайдено, встановлення WebRTC P2P...",
       "stateConnected": "Пряме P2P-з'єднання активне",
-      "stateConnectionLost": "З'єднання втрачено"
+      "stateConnectionLost": "З'єднання втрачено",
+      "btnCopyLog": "Скопіювати лог",
+      "btnOpenLogFolder": "Папка логів",
+      "toastLogCopied": "Лог діагностики скопійовано"
     },
     "id": {
       "badgeServerless": "Tanpa server • E2EE",
@@ -632,7 +641,10 @@
       "stateIncomingP2P": "Permintaan P2P masuk...",
       "statePeerFound": "Perangkat ditemukan, menghubungkan WebRTC P2P...",
       "stateConnected": "Koneksi langsung P2P aktif",
-      "stateConnectionLost": "Koneksi terputus"
+      "stateConnectionLost": "Koneksi terputus",
+      "btnCopyLog": "Salin Log",
+      "btnOpenLogFolder": "Folder Log",
+      "toastLogCopied": "Log diagnostik disalin"
     },
     "kk": {
       "badgeServerless": "Серверсіз • E2EE",
@@ -765,7 +777,10 @@
       "stateIncomingP2P": "Кіріс P2P сұрауы...",
       "statePeerFound": "Құрылғы табылды, WebRTC P2P орнатылуда...",
       "stateConnected": "Тікелей P2P қосылымы белсенді",
-      "stateConnectionLost": "Қосылым үзілді"
+      "stateConnectionLost": "Қосылым үзілді",
+      "btnCopyLog": "Логты көшіру",
+      "btnOpenLogFolder": "Лог қалтасы",
+      "toastLogCopied": "Диагностика логы көшірілді"
     },
     "es": {
       "badgeServerless": "Sin servidores • E2EE",
@@ -898,7 +913,10 @@
       "stateIncomingP2P": "Solicitud P2P entrante...",
       "statePeerFound": "Dispositivo encontrado, estableciendo WebRTC P2P...",
       "stateConnected": "Conexión directa P2P activa",
-      "stateConnectionLost": "Conexión perdida"
+      "stateConnectionLost": "Conexión perdida",
+      "btnCopyLog": "Copiar registro",
+      "btnOpenLogFolder": "Carpeta de logs",
+      "toastLogCopied": "Registro de diagnóstico copiado"
     },
     "fr": {
       "badgeServerless": "Sans serveur • E2EE",
@@ -1031,7 +1049,10 @@
       "stateIncomingP2P": "Demande P2P entrante...",
       "statePeerFound": "Appareil trouvé, établissement WebRTC P2P...",
       "stateConnected": "Connexion P2P directe active",
-      "stateConnectionLost": "Connexion perdue"
+      "stateConnectionLost": "Connexion perdue",
+      "btnCopyLog": "Copier le journal",
+      "btnOpenLogFolder": "Dossier des journaux",
+      "toastLogCopied": "Journal de diagnostic copié"
     },
     "de": {
       "badgeServerless": "Serverlos • E2EE",
@@ -1164,7 +1185,10 @@
       "stateIncomingP2P": "Eingehende P2P-Anfrage...",
       "statePeerFound": "Gerät gefunden, WebRTC P2P wird aufgebaut...",
       "stateConnected": "Direkte P2P-Verbindung aktiv",
-      "stateConnectionLost": "Verbindung verloren"
+      "stateConnectionLost": "Verbindung verloren",
+      "btnCopyLog": "Log kopieren",
+      "btnOpenLogFolder": "Log-Ordner",
+      "toastLogCopied": "Diagnoseprotokoll kopiert"
     },
     "it": {
       "badgeServerless": "Senza server • E2EE",
@@ -1297,7 +1321,10 @@
       "stateIncomingP2P": "Richiesta P2P in entrata...",
       "statePeerFound": "Dispositivo trovato, connessione WebRTC P2P...",
       "stateConnected": "Connessione P2P diretta attiva",
-      "stateConnectionLost": "Connessione persa"
+      "stateConnectionLost": "Connessione persa",
+      "btnCopyLog": "Copia log",
+      "btnOpenLogFolder": "Cartella log",
+      "toastLogCopied": "Log diagnostico copiato"
     },
     "pt": {
       "badgeServerless": "Sem servidor • E2EE",
@@ -1430,7 +1457,10 @@
       "stateIncomingP2P": "Solicitação P2P recebida...",
       "statePeerFound": "Dispositivo encontrado, estabelecendo WebRTC P2P...",
       "stateConnected": "Conexão P2P direta ativa",
-      "stateConnectionLost": "Conexão perdida"
+      "stateConnectionLost": "Conexão perdida",
+      "btnCopyLog": "Copiar log",
+      "btnOpenLogFolder": "Pasta de logs",
+      "toastLogCopied": "Log de diagnóstico copiado"
     },
     "pl": {
       "badgeServerless": "Bez serwerów • E2EE",
@@ -1563,7 +1593,10 @@
       "stateIncomingP2P": "Przychodzące żądanie P2P...",
       "statePeerFound": "Znaleziono urządzenie, nawiązywanie WebRTC P2P...",
       "stateConnected": "Bezpośrednie połączenie P2P aktywne",
-      "stateConnectionLost": "Utracono połączenie"
+      "stateConnectionLost": "Utracono połączenie",
+      "btnCopyLog": "Kopiuj log",
+      "btnOpenLogFolder": "Folder logów",
+      "toastLogCopied": "Log diagnostyczny skopiowany"
     },
     "tr": {
       "badgeServerless": "Sunucusuz • E2EE",
@@ -1696,7 +1729,10 @@
       "stateIncomingP2P": "Gelen P2P isteği...",
       "statePeerFound": "Cihaz bulundu, WebRTC P2P kuruluyor...",
       "stateConnected": "Doğrudan P2P bağlantısı etkin",
-      "stateConnectionLost": "Bağlantı kesildi"
+      "stateConnectionLost": "Bağlantı kesildi",
+      "btnCopyLog": "Günlüğü Kopyala",
+      "btnOpenLogFolder": "Günlük Klasörü",
+      "toastLogCopied": "Tanılama günlüğü kopyalandı"
     },
     "ar": {
       "badgeServerless": "بدون خوادم • E2EE",
@@ -1829,7 +1865,10 @@
       "stateIncomingP2P": "Incoming P2P request...",
       "statePeerFound": "Device found, establishing WebRTC P2P...",
       "stateConnected": "Direct P2P connection active",
-      "stateConnectionLost": "Connection lost"
+      "stateConnectionLost": "Connection lost",
+      "btnCopyLog": "نسخ السجل",
+      "btnOpenLogFolder": "مجلد السجلات",
+      "toastLogCopied": "تم نسخ سجل التشخيص"
     },
     "zh": {
       "badgeServerless": "无服务器 • 端到端加密",
@@ -1962,7 +2001,10 @@
       "stateIncomingP2P": "Incoming P2P request...",
       "statePeerFound": "Device found, establishing WebRTC P2P...",
       "stateConnected": "Direct P2P connection active",
-      "stateConnectionLost": "Connection lost"
+      "stateConnectionLost": "Connection lost",
+      "btnCopyLog": "复制日志",
+      "btnOpenLogFolder": "日志文件夹",
+      "toastLogCopied": "已复制诊断日志"
     },
     "ja": {
       "badgeServerless": "サーバーレス • E2EE",
@@ -2095,7 +2137,10 @@
       "stateIncomingP2P": "Incoming P2P request...",
       "statePeerFound": "Device found, establishing WebRTC P2P...",
       "stateConnected": "Direct P2P connection active",
-      "stateConnectionLost": "Connection lost"
+      "stateConnectionLost": "Connection lost",
+      "btnCopyLog": "ログをコピー",
+      "btnOpenLogFolder": "ログフォルダ",
+      "toastLogCopied": "診断ログをコピーしました"
     },
     "ko": {
       "badgeServerless": "서버리스 • E2EE",
@@ -2228,7 +2273,10 @@
       "stateIncomingP2P": "Incoming P2P request...",
       "statePeerFound": "Device found, establishing WebRTC P2P...",
       "stateConnected": "Direct P2P connection active",
-      "stateConnectionLost": "Connection lost"
+      "stateConnectionLost": "Connection lost",
+      "btnCopyLog": "로그 복사",
+      "btnOpenLogFolder": "로그 폴더",
+      "toastLogCopied": "진단 로그가 복사되었습니다"
     },
     "hi": {
       "badgeServerless": "सर्वरलेस • E2EE",
@@ -2361,7 +2409,10 @@
       "stateIncomingP2P": "Incoming P2P request...",
       "statePeerFound": "Device found, establishing WebRTC P2P...",
       "stateConnected": "Direct P2P connection active",
-      "stateConnectionLost": "Connection lost"
+      "stateConnectionLost": "Connection lost",
+      "btnCopyLog": "लॉग कॉपी करें",
+      "btnOpenLogFolder": "लॉग फ़ोल्डर",
+      "toastLogCopied": "डायग्नोस्टिक लॉग कॉपी किया गया"
     },
     "vi": {
       "badgeServerless": "Không máy chủ • E2EE",
@@ -2494,7 +2545,10 @@
       "stateIncomingP2P": "Incoming P2P request...",
       "statePeerFound": "Device found, establishing WebRTC P2P...",
       "stateConnected": "Direct P2P connection active",
-      "stateConnectionLost": "Connection lost"
+      "stateConnectionLost": "Connection lost",
+      "btnCopyLog": "Sao chép nhật ký",
+      "btnOpenLogFolder": "Thư mục nhật ký",
+      "toastLogCopied": "Đã sao chép nhật ký chẩn đoán"
     },
     "nl": {
       "badgeServerless": "Serverloos • E2EE",
@@ -2627,7 +2681,10 @@
       "stateIncomingP2P": "Incoming P2P request...",
       "statePeerFound": "Device found, establishing WebRTC P2P...",
       "stateConnected": "Direct P2P connection active",
-      "stateConnectionLost": "Connection lost"
+      "stateConnectionLost": "Connection lost",
+      "btnCopyLog": "Log kopiëren",
+      "btnOpenLogFolder": "Logmap",
+      "toastLogCopied": "Diagnoselog gekopieerd"
     },
     "cs": {
       "badgeServerless": "Bez serverů • E2EE",
@@ -2760,7 +2817,10 @@
       "stateIncomingP2P": "Incoming P2P request...",
       "statePeerFound": "Device found, establishing WebRTC P2P...",
       "stateConnected": "Direct P2P connection active",
-      "stateConnectionLost": "Connection lost"
+      "stateConnectionLost": "Connection lost",
+      "btnCopyLog": "Kopírovat log",
+      "btnOpenLogFolder": "Složka logů",
+      "toastLogCopied": "Diagnostický log zkopírován"
     }
   }
 }
