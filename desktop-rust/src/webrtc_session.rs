@@ -2046,7 +2046,7 @@ async fn setup_client_pc(
         let pc_w = pc_pli.clone();
         let closed_c = closed_track.clone();
         let muted_c = muted_track.clone();
-        Box::pin(async move {
+        tokio::spawn(async move {
             let codec_params = track.codec();
             crate::diag_log::log_line(
                 "CLIENT",
@@ -2352,7 +2352,8 @@ async fn setup_client_pc(
                     "video_track_exit pkts={rtp_rx_pkts} bytes={rtp_rx_bytes} aus={aus_emitted} plis={plis_sent}"
                 ),
             );
-        })
+        });
+        Box::pin(async {})
     }));
 
     let dc_init = Some(RTCDataChannelInit {
@@ -3003,5 +3004,144 @@ mod tests {
         assert_eq!((fp.width, fp.height), (pw, ph));
         let center_p = (((ph / 2) * pw + (pw / 2)) * 4) as usize;
         assert!(fp.rgba[center_p + 2] > 140, "portrait blue channel preserved");
+    }
+
+    #[tokio::test]
+    async fn test_on_track_concurrent_audio_before_video_no_deadlock() {
+        let api_h = build_webrtc_api().expect("host api");
+        let api_c = build_webrtc_api().expect("client api");
+        let pc_h = Arc::new(
+            api_h
+                .new_peer_connection(RTCConfiguration::default())
+                .await
+                .expect("host pc"),
+        );
+        let pc_c = Arc::new(
+            api_c
+                .new_peer_connection(RTCConfiguration::default())
+                .await
+                .expect("client pc"),
+        );
+
+        let video_track = Arc::new(TrackLocalStaticRTP::new(
+            RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_H264.to_owned(),
+                clock_rate: 90000,
+                channels: 0,
+                sdp_fmtp_line:
+                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                        .to_owned(),
+                rtcp_feedback: vec![],
+            },
+            "video".to_owned(),
+            "DD_STREAM".to_owned(),
+        ));
+        let audio_track = Arc::new(TrackLocalStaticSample::new(
+            RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_OPUS.to_owned(),
+                clock_rate: 48000,
+                channels: 2,
+                sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                rtcp_feedback: vec![],
+            },
+            "audio".to_owned(),
+            "DD_STREAM".to_owned(),
+        ));
+
+        let _ = pc_h
+            .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .expect("add video");
+        let _ = pc_h
+            .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .expect("add audio");
+
+        let got_audio = Arc::new(AtomicBool::new(false));
+        let got_video = Arc::new(AtomicBool::new(false));
+        let got_audio_c = got_audio.clone();
+        let got_video_c = got_video.clone();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_c = stop_flag.clone();
+
+        // Mirror production setup_client_pc: spawn inside on_track and return immediately
+        // so Audio arriving first never blocks Video on_track via webrtc-rs's handler mutex.
+        pc_c.on_track(Box::new(move |track, _, _| {
+            let ga = got_audio_c.clone();
+            let gv = got_video_c.clone();
+            let st = stop_c.clone();
+            tokio::spawn(async move {
+                while !st.load(Ordering::SeqCst) {
+                    if track.read_rtp().await.is_err() {
+                        break;
+                    }
+                    match track.kind() {
+                        RTPCodecType::Audio => ga.store(true, Ordering::SeqCst),
+                        RTPCodecType::Video => gv.store(true, Ordering::SeqCst),
+                        _ => {}
+                    }
+                }
+            });
+            Box::pin(async {})
+        }));
+
+        let offer = pc_h.create_offer(None).await.expect("offer");
+        let offer_sdp = gather_and_get_local_sdp(&pc_h, offer)
+            .await
+            .expect("gather offer");
+        pc_c.set_remote_description(RTCSessionDescription::offer(offer_sdp).unwrap())
+            .await
+            .expect("client set remote");
+        let ans = pc_c.create_answer(None).await.expect("answer");
+        let ans_sdp = gather_and_get_local_sdp(&pc_c, ans)
+            .await
+            .expect("gather answer");
+        pc_h.set_remote_description(RTCSessionDescription::answer(ans_sdp).unwrap())
+            .await
+            .expect("host set remote");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !video_track.all_binding_paused().await
+                && pc_h.connection_state() == RTCPeerConnectionState::Connected
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let mut pkt_idx = 0u16;
+        let deadline_rx = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline_rx
+            && !(got_audio.load(Ordering::SeqCst) && got_video.load(Ordering::SeqCst))
+        {
+            // Send Audio FIRST (reproducing Windows WASAPI loopback arriving before video)
+            let _ = audio_track
+                .write_sample(&webrtc::media::Sample {
+                    data: Bytes::from_static(&[0xF8, 0xFF, 0xFE]),
+                    duration: Duration::from_millis(20),
+                    ..Default::default()
+                })
+                .await;
+            let mut pkt = webrtc::rtp::packet::Packet::default();
+            pkt.header.version = 2;
+            pkt.header.marker = true;
+            pkt.header.sequence_number = pkt_idx;
+            pkt.header.timestamp = (pkt_idx as u32) * 3000;
+            pkt.payload = Bytes::from_static(&[0x65, 0x88, 0x84]);
+            pkt_idx = pkt_idx.wrapping_add(1);
+            let _ = video_track.write_rtp(&pkt).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        stop_flag.store(true, Ordering::SeqCst);
+        let _ = pc_h.close().await;
+        let _ = pc_c.close().await;
+
+        assert!(got_audio.load(Ordering::SeqCst), "audio track must receive packets");
+        assert!(
+            got_video.load(Ordering::SeqCst),
+            "video track must not be deadlocked by audio on_track"
+        );
     }
 }

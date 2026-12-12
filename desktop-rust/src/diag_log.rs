@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 const MAX_LOG_BYTES: u64 = 256 * 1024;
-const MAX_LINE_CHARS: usize = 400;
+const MAX_LINE_CHARS: usize = 900;
 
 static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static START_TIME: OnceLock<Instant> = OnceLock::new();
