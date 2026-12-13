@@ -20,16 +20,17 @@ import com.directdesk.p2p.crypto.ConfigStore
 import com.directdesk.p2p.i18n.I18n
 import com.directdesk.p2p.ui.MainActivity
 import com.directdesk.p2p.webrtc.IncomingAuthPrompt
+import com.directdesk.p2p.webrtc.RemoteScreenInfo
 import com.directdesk.p2p.webrtc.SessionListener
+import com.directdesk.p2p.webrtc.SharedScreenCapture
 import com.directdesk.p2p.webrtc.WebRtcSessionManager
 import org.webrtc.EglBase
 import java.io.File
 
 class ScreenHostService : Service() {
 
-    private var eglBase: EglBase? = null
+    private var sharedCapture: SharedScreenCapture? = null
     private var sessionManager: WebRtcSessionManager? = null
-    private var lastProjectionIntent: Intent? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private fun currentLang(): String {
@@ -61,7 +62,6 @@ class ScreenHostService : Service() {
             ?: Activity.RESULT_CANCELED
 
         if (resultCode == Activity.RESULT_OK && projData != null) {
-            lastProjectionIntent = projData
             val lang = currentLang()
             val notif = buildNotification(I18n.t(lang, "androidNotifReady"))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -73,24 +73,38 @@ class ScreenHostService : Service() {
             } else {
                 startForeground(NOTIF_ID, notif)
             }
-            startHostSession(projData)
+            initSharedCapture(projData)
+            startHostSession()
         }
         return START_NOT_STICKY
     }
 
-    private fun startHostSession(projData: Intent) {
-        sessionManager?.close()
-        eglBase?.release()
+    private fun initSharedCapture(projData: Intent) {
+        sharedCapture?.release()
         val egl = EglBase.create()
-        eglBase = egl
+        val factory = WebRtcSessionManager.createSharedFactory(this, egl)
+        sharedCapture = WebRtcSessionManager.createSharedScreenCapture(
+            context = this,
+            eglBase = egl,
+            factory = factory,
+            mediaProjectionIntent = projData,
+            onProjectionStopped = {
+                mainHandler.post { stopHostAndSelf() }
+            },
+        )
+    }
+
+    private fun startHostSession() {
+        val sc = sharedCapture ?: return
+        sessionManager?.close()
         isRunning = true
 
         val mgr = WebRtcSessionManager(
             context = this,
             role = "host",
             configStore = ConfigStore(this),
-            eglBase = egl,
-            mediaProjectionIntent = projData,
+            eglBase = sc.eglBase,
+            sharedCapture = sc,
             listener = object : SessionListener {
                 override fun onStateChanged(state: String) {
                     currentStatus = state
@@ -112,7 +126,11 @@ class ScreenHostService : Service() {
                     }
                 }
 
-                override fun onAuthenticated(platform: String, peerName: String) {
+                override fun onAuthenticated(
+                    platform: String,
+                    peerName: String,
+                    screens: List<RemoteScreenInfo>,
+                ) {
                     val lang = currentLang()
                     val msg = I18n.t(lang, "hostActiveSession", "peer" to peerName)
                     currentStatus = msg
@@ -134,13 +152,12 @@ class ScreenHostService : Service() {
                 override fun onClosed(reason: String?) {
                     mainHandler.post {
                         pendingPrompt = null
-                        if (isRunning && lastProjectionIntent != null) {
+                        if (isRunning && sharedCapture != null) {
                             currentStatus = I18n.t(currentLang(), "androidNotifReady")
                             statusCallback?.invoke(currentStatus)
                             mainHandler.postDelayed({
-                                val p = lastProjectionIntent
-                                if (isRunning && p != null) {
-                                    startHostSession(p)
+                                if (isRunning && sharedCapture != null) {
+                                    startHostSession()
                                 }
                             }, 900)
                         }
@@ -156,11 +173,10 @@ class ScreenHostService : Service() {
         val lang = currentLang()
         isRunning = false
         pendingPrompt = null
-        lastProjectionIntent = null
         sessionManager?.close(I18n.t(lang, "btnEndSession"))
         sessionManager = null
-        eglBase?.release()
-        eglBase = null
+        sharedCapture?.release()
+        sharedCapture = null
         currentStatus = I18n.t(lang, "androidStatusIdle")
         mainHandler.post { statusCallback?.invoke(currentStatus) }
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -170,7 +186,9 @@ class ScreenHostService : Service() {
     override fun onDestroy() {
         isRunning = false
         sessionManager?.close()
-        eglBase?.release()
+        sessionManager = null
+        sharedCapture?.release()
+        sharedCapture = null
         super.onDestroy()
     }
 

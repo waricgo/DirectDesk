@@ -52,6 +52,14 @@ import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
+data class RemoteScreenInfo(
+    val id: String,
+    val name: String,
+    val width: Int,
+    val height: Int,
+    val primary: Boolean,
+)
+
 data class IncomingAuthPrompt(
     val deviceId: String,
     val deviceName: String,
@@ -64,11 +72,57 @@ data class IncomingAuthPrompt(
 interface SessionListener {
     fun onStateChanged(state: String)
     fun onAuthPrompt(prompt: IncomingAuthPrompt) {}
-    fun onAuthenticated(platform: String, peerName: String) {}
+    fun onAuthenticated(
+        platform: String,
+        peerName: String,
+        screens: List<RemoteScreenInfo> = emptyList(),
+    ) {}
     fun onAuthFailed(reason: String) {}
     fun onRemoteVideoTrack(track: VideoTrack) {}
     fun onFileReceived(file: File) {}
     fun onClosed(reason: String?) {}
+}
+
+class SharedScreenCapture(
+    val eglBase: EglBase,
+    val factory: PeerConnectionFactory,
+    val capturer: ScreenCapturerAndroid,
+    val surfaceTextureHelper: SurfaceTextureHelper,
+    val videoSource: VideoSource,
+    val nativeScreenW: Int,
+    val nativeScreenH: Int,
+) {
+    @Volatile
+    private var released = false
+
+    fun release() {
+        if (released) return
+        released = true
+        try {
+            capturer.stopCapture()
+        } catch (_: Exception) {
+        }
+        try {
+            capturer.dispose()
+        } catch (_: Exception) {
+        }
+        try {
+            videoSource.dispose()
+        } catch (_: Exception) {
+        }
+        try {
+            surfaceTextureHelper.dispose()
+        } catch (_: Exception) {
+        }
+        try {
+            factory.dispose()
+        } catch (_: Exception) {
+        }
+        try {
+            eglBase.release()
+        } catch (_: Exception) {
+        }
+    }
 }
 
 class WebRtcSessionManager(
@@ -78,6 +132,7 @@ class WebRtcSessionManager(
     private val eglBase: EglBase,
     private val listener: SessionListener,
     private val mediaProjectionIntent: Intent? = null,
+    private val sharedCapture: SharedScreenCapture? = null,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor()
@@ -112,6 +167,8 @@ class WebRtcSessionManager(
     private var clientPassword: String = ""
     private var clientAuthMode: String = "prompt"
     @Volatile
+    private var gotAuthChallenge = false
+    @Volatile
     private var closed = false
 
     companion object {
@@ -132,6 +189,67 @@ class WebRtcSessionManager(
                 factoryInitialized = true
             }
         }
+
+        fun createSharedFactory(context: Context, eglBase: EglBase): PeerConnectionFactory {
+            ensureFactoryInit(context)
+            val audioModule = JavaAudioDeviceModule.builder(context)
+                .setUseHardwareAcousticEchoCanceler(true)
+                .setUseHardwareNoiseSuppressor(true)
+                .createAudioDeviceModule()
+            val encoderFactory = createUniversalVideoEncoderFactory(eglBase.eglBaseContext)
+            val decoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
+            return PeerConnectionFactory.builder()
+                .setAudioDeviceModule(audioModule)
+                .setVideoEncoderFactory(encoderFactory)
+                .setVideoDecoderFactory(decoderFactory)
+                .createPeerConnectionFactory()
+        }
+
+        fun createSharedScreenCapture(
+            context: Context,
+            eglBase: EglBase,
+            factory: PeerConnectionFactory,
+            mediaProjectionIntent: Intent,
+            onProjectionStopped: () -> Unit,
+        ): SharedScreenCapture {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(dm)
+            val w = dm.widthPixels.coerceAtLeast(320)
+            val h = dm.heightPixels.coerceAtLeast(320)
+            val uiMode = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+            val isTv = uiMode?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+            val longEdge = maxOf(w, h)
+            val shortEdge = minOf(w, h)
+            val scale = if (isTv) {
+                minOf(1.0, 720.0 / shortEdge, 1280.0 / longEdge)
+            } else {
+                minOf(1.0, 1080.0 / shortEdge, 2400.0 / longEdge)
+            }
+            val capW = (((w * scale).toInt() / 16) * 16).coerceAtLeast(320)
+            val capH = (((h * scale).toInt() / 16) * 16).coerceAtLeast(320)
+
+            val capturer = ScreenCapturerAndroid(mediaProjectionIntent, object : MediaProjection.Callback() {
+                override fun onStop() {
+                    onProjectionStopped()
+                }
+            })
+            val sth = SurfaceTextureHelper.create("DirectDeskCapture", eglBase.eglBaseContext)
+            val vs = factory.createVideoSource(capturer.isScreencast)
+            capturer.initialize(sth, context, vs.capturerObserver)
+            vs.adaptOutputFormat(capW, capH, 60)
+            capturer.startCapture(capW, capH, 60)
+            return SharedScreenCapture(
+                eglBase = eglBase,
+                factory = factory,
+                capturer = capturer,
+                surfaceTextureHelper = sth,
+                videoSource = vs,
+                nativeScreenW = w,
+                nativeScreenH = h,
+            )
+        }
     }
 
     private fun isAndroidTv(): Boolean {
@@ -142,18 +260,8 @@ class WebRtcSessionManager(
     private fun platformName(): String = if (isAndroidTv()) "android_tv" else "android"
 
     private fun buildFactory(): PeerConnectionFactory {
-        ensureFactoryInit(context)
-        val audioModule = JavaAudioDeviceModule.builder(context)
-            .setUseHardwareAcousticEchoCanceler(true)
-            .setUseHardwareNoiseSuppressor(true)
-            .createAudioDeviceModule()
-        val encoderFactory = createUniversalVideoEncoderFactory(eglBase.eglBaseContext)
-        val decoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
-        return PeerConnectionFactory.builder()
-            .setAudioDeviceModule(audioModule)
-            .setVideoEncoderFactory(encoderFactory)
-            .setVideoDecoderFactory(decoderFactory)
-            .createPeerConnectionFactory()
+        sharedCapture?.let { return it.factory }
+        return createSharedFactory(context, eglBase)
     }
 
     private fun buildIceServers(): List<PeerConnection.IceServer> {
@@ -249,9 +357,21 @@ class WebRtcSessionManager(
                         listener.onStateChanged("Прямое P2P-соединение активно")
                         signaling?.close()
                     }
-                    PeerConnection.PeerConnectionState.FAILED,
-                    PeerConnection.PeerConnectionState.DISCONNECTED -> {
+                    PeerConnection.PeerConnectionState.FAILED -> {
                         close("Соединение потеряно")
+                    }
+                    PeerConnection.PeerConnectionState.DISCONNECTED -> {
+                        mainHandler.postDelayed({
+                            executor.execute {
+                                if (closed) return@execute
+                                val cur = peerConnection?.connectionState()
+                                if (cur == PeerConnection.PeerConnectionState.DISCONNECTED ||
+                                    cur == PeerConnection.PeerConnectionState.FAILED
+                                ) {
+                                    close("Соединение потеряно")
+                                }
+                            }
+                        }, 3000L)
                     }
                     else -> {}
                 }
@@ -323,15 +443,8 @@ class WebRtcSessionManager(
                 override fun onBufferedAmountChange(prev: Long) {}
                 override fun onStateChange() {
                     if (dc.state() == DataChannel.State.OPEN && role == "client") {
-                        sendControl(
-                            JSONObject().apply {
-                                put("type", "auth_hello")
-                                put("deviceId", configStore.deviceId)
-                                put("deviceName", configStore.deviceName)
-                                put("pubKeySpkiB64", identity.pubKeySpkiB64)
-                                put("authMode", clientAuthMode)
-                            },
-                        )
+                        sendAuthHello()
+                        scheduleAuthHelloRetry(1)
                     }
                 }
 
@@ -425,6 +538,114 @@ class WebRtcSessionManager(
         pendingIce.clear()
     }
 
+    private fun sendAuthHello() {
+        sendControl(
+            JSONObject().apply {
+                put("type", "auth_hello")
+                put("deviceId", configStore.deviceId)
+                put("deviceName", configStore.deviceName)
+                put("pubKeySpkiB64", identity.pubKeySpkiB64)
+                put("authMode", clientAuthMode)
+            },
+        )
+    }
+
+    private fun scheduleAuthHelloRetry(attempt: Int) {
+        if (attempt > 8 || closed || gotAuthChallenge) return
+        mainHandler.postDelayed({
+            executor.execute {
+                if (!closed && !gotAuthChallenge) {
+                    sendAuthHello()
+                    scheduleAuthHelloRetry(attempt + 1)
+                }
+            }
+        }, 1000L)
+    }
+
+    fun sendSelectScreen(screenId: String) {
+        sendControl(
+            JSONObject().apply {
+                put("type", "select_screen")
+                put("screenId", screenId)
+            },
+        )
+    }
+
+    fun sendStreamConfig(preset: String, maxFps: Int = 60) {
+        sendControl(
+            JSONObject().apply {
+                put("type", "set_stream_config")
+                put("preset", preset)
+                put("maxFps", maxFps)
+            },
+        )
+    }
+
+    fun sendMouseMove(xNorm: Double, yNorm: Double) {
+        sendControl(
+            JSONObject().apply {
+                put("type", "mouse_move")
+                put("xNorm", xNorm)
+                put("yNorm", yNorm)
+            },
+        )
+    }
+
+    fun sendMouseButton(button: String, down: Boolean, xNorm: Double, yNorm: Double) {
+        sendControl(
+            JSONObject().apply {
+                put("type", "mouse_button")
+                put("button", button)
+                put("down", down)
+                put("xNorm", xNorm)
+                put("yNorm", yNorm)
+            },
+        )
+    }
+
+    fun sendMouseWheel(deltaX: Double, deltaY: Double) {
+        sendControl(
+            JSONObject().apply {
+                put("type", "mouse_wheel")
+                put("deltaX", deltaX)
+                put("deltaY", deltaY)
+            },
+        )
+    }
+
+    fun sendKeyEvent(
+        code: String,
+        key: String,
+        down: Boolean,
+        ctrl: Boolean = false,
+        alt: Boolean = false,
+        shift: Boolean = false,
+        meta: Boolean = false,
+    ) {
+        sendControl(
+            JSONObject().apply {
+                put("type", "key_event")
+                put("code", code)
+                put("key", key)
+                put("down", down)
+                put("ctrl", ctrl)
+                put("alt", alt)
+                put("shift", shift)
+                put("meta", meta)
+            },
+        )
+    }
+
+    fun sendTextInput(text: String) {
+        if (text.isEmpty()) return
+        sendControl(
+            JSONObject().apply {
+                put("type", "text_input")
+                put("text", text)
+            },
+        )
+    }
+
     fun sendControl(pkt: JSONObject) {
         val dc = controlChannel ?: return
         if (dc.state() != DataChannel.State.OPEN) return
@@ -435,6 +656,7 @@ class WebRtcSessionManager(
     private fun handleClientControl(pkt: JSONObject) {
         when (pkt.optString("type")) {
             "auth_challenge" -> {
+                gotAuthChallenge = true
                 val nonceB64 = pkt.getString("nonceB64")
                 val nonceBytes = E2eeCrypto.b64Decode(nonceB64)
                 val sigB64 = E2eeCrypto.signWithIdentity(identity.privKeyPkcs8B64, nonceBytes)
@@ -455,9 +677,26 @@ class WebRtcSessionManager(
             }
             "auth_result" -> {
                 if (pkt.optBoolean("ok")) {
+                    val screens = mutableListOf<RemoteScreenInfo>()
+                    val arr = pkt.optJSONArray("screens")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            screens.add(
+                                RemoteScreenInfo(
+                                    id = o.optString("id", ""),
+                                    name = o.optString("name", "Monitor ${i + 1}"),
+                                    width = o.optInt("width", 1920),
+                                    height = o.optInt("height", 1080),
+                                    primary = o.optBoolean("primary", i == 0),
+                                ),
+                            )
+                        }
+                    }
                     listener.onAuthenticated(
                         pkt.optString("platform", "windows"),
                         pkt.optString("deviceName", "Удалённое устройство"),
+                        screens,
                     )
                 } else {
                     val reason = pkt.optString("reason", "Доступ отклонён")
@@ -767,8 +1006,8 @@ class WebRtcSessionManager(
     private fun applyStreamConfig(preset: String, maxFps: Int) {
         try {
             val (capW, capH, bitrateBps) = computeCaptureConfig(preset)
-            videoSource?.adaptOutputFormat(capW, capH, maxFps)
-            screenCapturer?.changeCaptureFormat(capW, capH, maxFps)
+            (sharedCapture?.videoSource ?: videoSource)?.adaptOutputFormat(capW, capH, maxFps)
+            (sharedCapture?.capturer ?: screenCapturer)?.changeCaptureFormat(capW, capH, maxFps)
             val sender = localVideoSender ?: return
             val params = sender.parameters
             params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
@@ -785,34 +1024,51 @@ class WebRtcSessionManager(
 
     private fun startScreenCaptureAndRenegotiate() {
         val pc = peerConnection ?: return
-        val f = factory ?: return
-        val intent = mediaProjectionIntent ?: return
+        val f = sharedCapture?.factory ?: factory ?: return
 
         acquireLowLatencyLocks()
 
-        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        wm.defaultDisplay.getRealMetrics(dm)
-        nativeScreenW = dm.widthPixels.coerceAtLeast(320)
-        nativeScreenH = dm.heightPixels.coerceAtLeast(320)
-        val (capW, capH, bitrateBps) = computeCaptureConfig("auto")
-
-        val capturer = ScreenCapturerAndroid(intent, object : MediaProjection.Callback() {
-            override fun onStop() {
-                close("Захват экрана остановлен")
+        val bitrateBps: Int
+        val vt: VideoTrack
+        val sc = sharedCapture
+        if (sc != null) {
+            nativeScreenW = sc.nativeScreenW
+            nativeScreenH = sc.nativeScreenH
+            val (capW, capH, bps) = computeCaptureConfig("auto")
+            bitrateBps = bps
+            try {
+                sc.videoSource.adaptOutputFormat(capW, capH, 60)
+                sc.capturer.changeCaptureFormat(capW, capH, 60)
+            } catch (_: Exception) {
             }
-        })
-        screenCapturer = capturer
-        val sth = SurfaceTextureHelper.create("DirectDeskCapture", eglBase.eglBaseContext)
-        surfaceTextureHelper = sth
-        val vs = f.createVideoSource(capturer.isScreencast)
-        videoSource = vs
-        capturer.initialize(sth, context, vs.capturerObserver)
-        vs.adaptOutputFormat(capW, capH, 60)
-        capturer.startCapture(capW, capH, 60)
+            vt = f.createVideoTrack("DD_SCREEN", sc.videoSource)
+        } else {
+            val intent = mediaProjectionIntent ?: return
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(dm)
+            nativeScreenW = dm.widthPixels.coerceAtLeast(320)
+            nativeScreenH = dm.heightPixels.coerceAtLeast(320)
+            val (capW, capH, bps) = computeCaptureConfig("auto")
+            bitrateBps = bps
 
-        val vt = f.createVideoTrack("DD_SCREEN", vs)
+            val capturer = ScreenCapturerAndroid(intent, object : MediaProjection.Callback() {
+                override fun onStop() {
+                    close("Захват экрана остановлен")
+                }
+            })
+            screenCapturer = capturer
+            val sth = SurfaceTextureHelper.create("DirectDeskCapture", eglBase.eglBaseContext)
+            surfaceTextureHelper = sth
+            val vs = f.createVideoSource(capturer.isScreencast)
+            videoSource = vs
+            capturer.initialize(sth, context, vs.capturerObserver)
+            vs.adaptOutputFormat(capW, capH, 60)
+            capturer.startCapture(capW, capH, 60)
+            vt = f.createVideoTrack("DD_SCREEN", vs)
+        }
+
         vt.setEnabled(true)
         localVideoTrack = vt
         val sender = pc.addTrack(vt, listOf("DD_STREAM"))
@@ -929,15 +1185,23 @@ class WebRtcSessionManager(
                 )
             } catch (_: Exception) {
             }
-            try {
-                screenCapturer?.stopCapture()
-                screenCapturer?.dispose()
-            } catch (_: Exception) {
+            if (sharedCapture == null) {
+                try {
+                    screenCapturer?.stopCapture()
+                    screenCapturer?.dispose()
+                } catch (_: Exception) {
+                }
             }
             localVideoSender = null
-            localVideoTrack?.dispose()
-            videoSource?.dispose()
-            surfaceTextureHelper?.dispose()
+            try {
+                localVideoTrack?.setEnabled(false)
+                localVideoTrack?.dispose()
+            } catch (_: Exception) {
+            }
+            if (sharedCapture == null) {
+                videoSource?.dispose()
+                surfaceTextureHelper?.dispose()
+            }
             releaseLowLatencyLocks()
             controlChannel?.close()
             fileChannel?.close()
