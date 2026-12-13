@@ -1887,6 +1887,7 @@ impl DirectDeskApp {
                                 );
                             }
                             let mut quick_connect: Option<(String, String)> = None;
+                            let mut remove_contact_id: Option<String> = None;
                             for c in &self.config.contacts {
                                 list_item_frame().show(ui, |ui| {
                                     ui.horizontal(|ui| {
@@ -1912,6 +1913,12 @@ impl DirectDeskApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
+                                                if styled_small_button(ui, "✕", false, true)
+                                                    .on_hover_text(self.t("btnDelete"))
+                                                    .clicked()
+                                                {
+                                                    remove_contact_id = Some(c.device_id.clone());
+                                                }
                                                 if styled_small_button(
                                                     ui,
                                                     &self.t("btnEnter"),
@@ -1929,6 +1936,10 @@ impl DirectDeskApp {
                                         );
                                     });
                                 });
+                            }
+                            if let Some(id) = remove_contact_id {
+                                self.config.contacts.retain(|c| c.device_id != id);
+                                let _ = save_config(&self.config);
                             }
                             if let Some((cid, lbl)) = quick_connect {
                                 self.contact_label = lbl;
@@ -2011,7 +2022,8 @@ impl DirectDeskApp {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .default_width(440.0)
+                .default_width(540.0)
+                .min_width(520.0)
                 .frame(modal_frame())
                 .show(ctx, |ui| {
                     ui.label(RichText::new(self.t("relaysHint")).color(TEXT_MUTED).size(12.0));
@@ -2030,13 +2042,13 @@ impl DirectDeskApp {
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.turn_user)
-                                .desired_width(200.0)
+                                .desired_width(250.0)
                                 .hint_text("Username"),
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.turn_pass)
                                 .password(true)
-                                .desired_width(200.0)
+                                .desired_width(250.0)
                                 .hint_text("Credential"),
                         );
                     });
@@ -2064,6 +2076,9 @@ impl DirectDeskApp {
                         if styled_button(ui, &self.t("btnOpenLogFolder"), false).clicked() {
                             crate::diag_log::open_log_folder();
                         }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if styled_button(ui, &self.t("btnSave"), true).clicked() {
                                 save_clicked = true;
