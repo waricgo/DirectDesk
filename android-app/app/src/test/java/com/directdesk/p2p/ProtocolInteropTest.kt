@@ -3,6 +3,7 @@ package com.directdesk.p2p
 import com.directdesk.p2p.crypto.Bip340Schnorr
 import com.directdesk.p2p.crypto.E2eeCrypto
 import com.directdesk.p2p.webrtc.FileFrameCodec
+import com.directdesk.p2p.webrtc.IncomingFileTransfer
 import com.directdesk.p2p.webrtc.WebRtcSessionManager
 import org.json.JSONArray
 import org.json.JSONObject
@@ -209,15 +210,16 @@ class ProtocolInteropTest {
 
     @Test
     fun fileFrameCodecRoundtripHandlesMultiChunkAndZeroByteEdgeCases() {
-        // Multi-chunk transfer (> 64 KiB)
+        // Multi-chunk transfer (> 48 KiB)
         val payload = ByteArray(150_000) { (it * 31 + 7).toByte() }
         val shaHex = Bip340Schnorr.toHex(E2eeCrypto.sha256(payload))
         val chunks = FileFrameCodec.chunkBytesForTransfer("tx-123", payload, shaHex)
-        assertEquals(3, chunks.size)
+        assertEquals(4, chunks.size)
 
         val reassembled = ByteArray(payload.size)
         var cursor = 0
         chunks.forEachIndexed { idx, (encoded, sentSoFar, total) ->
+            assertTrue("Encoded frame (${encoded.size} bytes) must stay below 64 KiB SCTP limit", encoded.size < 65_536)
             assertEquals(payload.size.toLong(), total)
             val decoded = FileFrameCodec.decode(ByteBuffer.wrap(encoded))
             assertEquals("tx-123", decoded.transferId)
@@ -247,5 +249,16 @@ class ProtocolInteropTest {
         assertTrue(emptyFrame.eof)
         assertEquals(emptySha, emptyFrame.sha256)
         assertEquals(0, emptyFrame.payload.size)
+    }
+
+    @Test
+    fun guessMimeTypeMapsApkExeAndCommonFormats() {
+        assertEquals("application/vnd.android.package-archive", IncomingFileTransfer.guessMimeType("DirectDesk-Android.APK"))
+        assertEquals("application/octet-stream", IncomingFileTransfer.guessMimeType("DirectDesk-Windows.exe"))
+        assertEquals("application/pdf", IncomingFileTransfer.guessMimeType("manual.pdf"))
+        assertEquals("image/png", IncomingFileTransfer.guessMimeType("screenshot.png"))
+        assertEquals("application/zip", IncomingFileTransfer.guessMimeType("archive.zip"))
+        assertEquals("application/octet-stream", IncomingFileTransfer.guessMimeType("no_extension_file"))
+        assertEquals("application/octet-stream", IncomingFileTransfer.guessMimeType("mystery.unknownext123"))
     }
 }

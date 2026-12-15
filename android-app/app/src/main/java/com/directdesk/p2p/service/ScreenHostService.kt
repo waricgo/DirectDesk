@@ -20,7 +20,9 @@ import com.directdesk.p2p.R
 import com.directdesk.p2p.crypto.ConfigStore
 import com.directdesk.p2p.i18n.I18n
 import com.directdesk.p2p.ui.MainActivity
+import com.directdesk.p2p.webrtc.FileTransferNotifier
 import com.directdesk.p2p.webrtc.IncomingAuthPrompt
+import com.directdesk.p2p.webrtc.ReceivedFile
 import com.directdesk.p2p.webrtc.RemoteScreenInfo
 import com.directdesk.p2p.webrtc.SessionListener
 import com.directdesk.p2p.webrtc.SharedScreenCapture
@@ -180,13 +182,14 @@ class ScreenHostService : Service() {
                     mainHandler.post { statusCallback?.invoke(msg) }
                 }
 
-                override fun onFileReceived(file: File) {
+                override fun onFileReceived(received: ReceivedFile) {
                     if (sessionManager !== mgr) return
                     val lang = currentLang()
+                    FileTransferNotifier.notifyFileReceived(this@ScreenHostService, lang, received)
                     mainHandler.post {
                         Toast.makeText(
                             this@ScreenHostService,
-                            I18n.t(lang, "androidToastFileReceived", "name" to file.name),
+                            "${I18n.t(lang, "androidToastFileReceived", "name" to received.displayName)} (${received.locationLabel})",
                             Toast.LENGTH_LONG,
                         ).show()
                     }

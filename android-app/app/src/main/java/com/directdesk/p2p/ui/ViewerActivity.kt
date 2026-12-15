@@ -40,6 +40,8 @@ import com.directdesk.p2p.R
 import com.directdesk.p2p.crypto.ConfigStore
 import com.directdesk.p2p.crypto.E2eeCrypto
 import com.directdesk.p2p.i18n.I18n
+import com.directdesk.p2p.webrtc.FileTransferNotifier
+import com.directdesk.p2p.webrtc.ReceivedFile
 import com.directdesk.p2p.webrtc.RemoteScreenInfo
 import com.directdesk.p2p.webrtc.SessionListener
 import com.directdesk.p2p.webrtc.WebRtcSessionManager
@@ -1477,12 +1479,13 @@ class ViewerActivity : AppCompatActivity() {
                     }
                 }
 
-                override fun onFileReceived(file: File) {
+                override fun onFileReceived(received: ReceivedFile) {
                     runOnUiThread {
                         if (session !== mgr) return@runOnUiThread
+                        FileTransferNotifier.notifyFileReceived(this@ViewerActivity, lang, received)
                         Toast.makeText(
                             this@ViewerActivity,
-                            tr("androidToastFileReceived", "name" to file.name),
+                            "${tr("androidToastFileReceived", "name" to received.displayName)} (${received.locationLabel})",
                             Toast.LENGTH_LONG,
                         ).show()
                     }

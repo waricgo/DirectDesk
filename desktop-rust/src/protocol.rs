@@ -18,7 +18,7 @@ pub const DEFAULT_STUN_SERVERS: &[&str] = &[
 
 pub const NOSTR_EPHEMERAL_KIND: u16 = 25950;
 pub const PBKDF2_ITERATIONS: u32 = 600_000;
-pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
+pub const FILE_CHUNK_SIZE: usize = 48 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

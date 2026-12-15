@@ -86,7 +86,7 @@ interface SessionListener {
     fun onRemoteVideoTrack(track: VideoTrack) {}
     fun onRemoteAudioStateChanged(hasAudio: Boolean) {}
     fun onClipboardReceived(text: String) {}
-    fun onFileReceived(file: File) {}
+    fun onFileReceived(received: ReceivedFile) {}
     fun onFileProgress(name: String, sending: Boolean, progress: Float) {}
     fun onStats(fps: Int, bitrateKbps: Int) {}
     fun onClosed(reason: String?) {}
@@ -775,6 +775,7 @@ class WebRtcSessionManager(
                             listener.onFileProgress(active.fileName, false, 1.0f)
                             listener.onFileReceived(saved)
                         } catch (_: Exception) {
+                            active.abort()
                         }
                     }
                 }
@@ -1716,6 +1717,8 @@ class WebRtcSessionManager(
         mainHandler.post { stopStatsPolling() }
         remoteAudioTrack = null
         outgoingFiles.clear()
+        activeIncomingFiles.values.forEach { it.abort() }
+        activeIncomingFiles.clear()
         fileSendExecutor.shutdownNow()
         if (executor.isShutdown) {
             onComplete?.invoke()

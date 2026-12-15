@@ -1,11 +1,28 @@
 package com.directdesk.p2p.webrtc
 
+import android.app.DownloadManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
+import android.webkit.MimeTypeMap
+import androidx.annotation.RequiresApi
+import androidx.core.app.NotificationCompat
+import androidx.core.content.FileProvider
+import com.directdesk.p2p.R
 import com.directdesk.p2p.crypto.Bip340Schnorr
+import com.directdesk.p2p.i18n.I18n
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.security.MessageDigest
@@ -19,6 +36,13 @@ data class FileFrame(
     val payload: ByteArray,
 )
 
+data class ReceivedFile(
+    val displayName: String,
+    val contentUri: Uri,
+    val mimeType: String,
+    val locationLabel: String,
+)
+
 class IncomingFileTransfer(
     val transferId: String,
     val fileName: String,
@@ -30,11 +54,13 @@ class IncomingFileTransfer(
     private val fos: FileOutputStream
     private val digest = MessageDigest.getInstance("SHA-256")
     private var receivedBytes = 0L
+    @Volatile
+    private var streamClosed = false
 
     init {
-        val dir = getDirectDeskDownloadDir(context)
-        dir.mkdirs()
-        tempFile = File(dir, ".tmp_${transferId}_${sanitizeFileName(fileName)}")
+        val tempDir = File(context.cacheDir, "incoming_transfers")
+        tempDir.mkdirs()
+        tempFile = File(tempDir, ".tmp_${transferId}_${sanitizeFileName(fileName)}")
         fos = FileOutputStream(tempFile)
     }
 
@@ -47,9 +73,29 @@ class IncomingFileTransfer(
         return if (expectedSize > 0) (receivedBytes.toDouble() / expectedSize.toDouble()).coerceIn(0.0, 1.0) else 1.0
     }
 
-    fun finalizeFile(): File {
-        fos.flush()
-        fos.close()
+    fun abort() {
+        closeStreamQuietly()
+        try {
+            tempFile.delete()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun closeStreamQuietly() {
+        if (streamClosed) return
+        streamClosed = true
+        try {
+            fos.flush()
+        } catch (_: Exception) {
+        }
+        try {
+            fos.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun finalizeFile(): ReceivedFile {
+        closeStreamQuietly()
         if (receivedBytes != expectedSize) {
             tempFile.delete()
             error("Size mismatch: expected $expectedSize got $receivedBytes")
@@ -59,20 +105,24 @@ class IncomingFileTransfer(
             tempFile.delete()
             error("SHA-256 mismatch: expected $expectedSha256 got $actualSha")
         }
-        val dir = getDirectDeskDownloadDir(context)
         val cleanName = sanitizeFileName(fileName)
-        var target = File(dir, cleanName)
-        if (target.exists()) {
-            val dot = cleanName.lastIndexOf('.')
-            val stem = if (dot > 0) cleanName.substring(0, dot) else cleanName
-            val ext = if (dot > 0) cleanName.substring(dot) else ""
-            target = File(dir, "${stem}_${System.currentTimeMillis()}$ext")
+        val mimeType = guessMimeType(cleanName)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    saveViaMediaStoreDownloads(context, tempFile, cleanName, mimeType)
+                } catch (_: Exception) {
+                    saveToLegacyFile(context, tempFile, cleanName, mimeType)
+                }
+            } else {
+                saveToLegacyFile(context, tempFile, cleanName, mimeType)
+            }
+        } finally {
+            try {
+                tempFile.delete()
+            } catch (_: Exception) {
+            }
         }
-        if (!tempFile.renameTo(target)) {
-            tempFile.copyTo(target, overwrite = true)
-            tempFile.delete()
-        }
-        return target
     }
 
     companion object {
@@ -81,23 +131,197 @@ class IncomingFileTransfer(
             return base.replace(Regex("[<>:\"/\\\\|?*]"), "_")
         }
 
-        fun getDirectDeskDownloadDir(context: Context): File {
+        fun guessMimeType(fileName: String): String {
+            val ext = fileName.substringAfterLast('.', "").lowercase()
+            if (ext.isEmpty() || ext == fileName.lowercase()) return "application/octet-stream"
+            return when (ext) {
+                "apk" -> "application/vnd.android.package-archive"
+                "exe", "msi", "bin", "dll" -> "application/octet-stream"
+                "pdf" -> "application/pdf"
+                "zip" -> "application/zip"
+                "7z" -> "application/x-7z-compressed"
+                "rar" -> "application/vnd.rar"
+                "txt", "log", "md", "csv" -> "text/plain"
+                "json" -> "application/json"
+                "png" -> "image/png"
+                "jpg", "jpeg" -> "image/jpeg"
+                "webp" -> "image/webp"
+                "gif" -> "image/gif"
+                "mp4" -> "video/mp4"
+                "mkv" -> "video/x-matroska"
+                "mp3" -> "audio/mpeg"
+                "wav" -> "audio/wav"
+                "ogg" -> "audio/ogg"
+                else -> try {
+                    MimeTypeMap.getSingleton()?.getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                } catch (_: Exception) {
+                    "application/octet-stream"
+                }
+            }
+        }
+
+        @RequiresApi(Build.VERSION_CODES.Q)
+        private fun saveViaMediaStoreDownloads(
+            context: Context,
+            sourceFile: File,
+            cleanName: String,
+            mimeType: String,
+        ): ReceivedFile {
+            val resolver = context.contentResolver
+            val relPath = "${Environment.DIRECTORY_DOWNLOADS}/DirectDesk"
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, cleanName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, relPath)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("MediaStore insert returned null")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(sourceFile).use { input ->
+                        input.copyTo(out)
+                    }
+                    out.flush()
+                } ?: error("MediaStore openOutputStream returned null")
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                resolver.update(uri, doneValues, null, null)
+                var finalName = cleanName
+                try {
+                    resolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val idx = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                            if (idx >= 0) {
+                                cursor.getString(idx)?.takeIf { it.isNotBlank() }?.let { finalName = it }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+                return ReceivedFile(
+                    displayName = finalName,
+                    contentUri = uri,
+                    mimeType = mimeType,
+                    locationLabel = "Download/DirectDesk",
+                )
+            } catch (e: Exception) {
+                try {
+                    resolver.delete(uri, null, null)
+                } catch (_: Exception) {
+                }
+                throw e
+            }
+        }
+
+        private fun saveToLegacyFile(
+            context: Context,
+            sourceFile: File,
+            cleanName: String,
+            mimeType: String,
+        ): ReceivedFile {
+            val (dir, isPublic) = getDirectDeskDownloadDirInfo(context)
+            dir.mkdirs()
+            var target = File(dir, cleanName)
+            if (target.exists()) {
+                val dot = cleanName.lastIndexOf('.')
+                val stem = if (dot > 0) cleanName.substring(0, dot) else cleanName
+                val ext = if (dot > 0) cleanName.substring(dot) else ""
+                target = File(dir, "${stem}_${System.currentTimeMillis()}$ext")
+            }
+            if (!sourceFile.renameTo(target)) {
+                sourceFile.copyTo(target, overwrite = true)
+            }
+            try {
+                MediaScannerConnection.scanFile(context, arrayOf(target.absolutePath), arrayOf(mimeType), null)
+            } catch (_: Exception) {
+            }
+            val uri = try {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
+            } catch (_: Exception) {
+                Uri.fromFile(target)
+            }
+            val locationLabel = if (isPublic) {
+                "Download/DirectDesk"
+            } else {
+                "Android/data/${context.packageName}/files/Download/DirectDesk"
+            }
+            return ReceivedFile(
+                displayName = target.name,
+                contentUri = uri,
+                mimeType = mimeType,
+                locationLabel = locationLabel,
+            )
+        }
+
+        private fun getDirectDeskDownloadDirInfo(context: Context): Pair<File, Boolean> {
             @Suppress("DEPRECATION")
             val pub = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             val candidate = File(pub, "DirectDesk")
             return try {
                 candidate.mkdirs()
-                if (candidate.exists() && candidate.canWrite()) candidate
-                else File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "DirectDesk")
+                if (candidate.exists() && candidate.canWrite()) candidate to true
+                else File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "DirectDesk") to false
             } catch (_: Exception) {
-                File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "DirectDesk")
+                File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "DirectDesk") to false
             }
+        }
+
+        fun getDirectDeskDownloadDir(context: Context): File = getDirectDeskDownloadDirInfo(context).first
+    }
+}
+
+object FileTransferNotifier {
+    const val FILES_CHANNEL_ID = "directdesk_files_channel"
+
+    fun notifyFileReceived(context: Context, lang: String, received: ReceivedFile) {
+        try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    FILES_CHANNEL_ID,
+                    "DirectDesk Files",
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                )
+                nm.createNotificationChannel(ch)
+            }
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(received.contentUri, received.mimeType)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val canView = received.mimeType == "application/vnd.android.package-archive" ||
+                (received.mimeType != "application/octet-stream" && viewIntent.resolveActivity(context.packageManager) != null)
+            val chosenIntent = if (canView) {
+                viewIntent
+            } else {
+                Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            val notifId = 7100 + (System.currentTimeMillis() % 900).toInt()
+            val pendingIntent = PendingIntent.getActivity(
+                context,
+                notifId,
+                chosenIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val notification = NotificationCompat.Builder(context, FILES_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_directdesk)
+                .setContentTitle(I18n.t(lang, "androidToastFileReceived", "name" to received.displayName))
+                .setContentText(received.locationLabel)
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+                .build()
+            nm.notify(notifId, notification)
+        } catch (_: SecurityException) {
+        } catch (_: Exception) {
         }
     }
 }
 
 object FileFrameCodec {
-    const val CHUNK_SIZE = 64 * 1024
+    const val CHUNK_SIZE = 48 * 1024
 
     fun encode(
         transferId: String,

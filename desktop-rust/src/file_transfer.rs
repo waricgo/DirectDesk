@@ -129,6 +129,19 @@ impl FileReassembler {
     }
 }
 
+fn resolve_downloads_root(
+    userprofile: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    userprofile
+        .filter(|v| !v.is_empty())
+        .or_else(|| home.filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Downloads")
+        .join("DirectDesk")
+}
+
 pub fn save_received_file(raw_name: &str, bytes: &[u8]) -> Result<String, String> {
     let base_name = std::path::Path::new(raw_name)
         .file_name()
@@ -142,11 +155,9 @@ pub fn save_received_file(raw_name: &str, bytes: &[u8]) -> Result<String, String
         })
         .collect();
 
-    let downloads_root = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Downloads")
-        .join("DirectDesk");
+    let userprofile = std::env::var_os("USERPROFILE");
+    let home = std::env::var_os("HOME");
+    let downloads_root = resolve_downloads_root(userprofile.as_deref(), home.as_deref());
     fs::create_dir_all(&downloads_root).map_err(|e| format!("mkdir failed: {e}"))?;
 
     let mut dest = downloads_root.join(&safe_name);
@@ -182,7 +193,7 @@ mod tests {
         let data: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
         let expected_sha = sha256_hex(&data);
         let frames = chunk_bytes_for_transfer("t-1", &data, FILE_CHUNK_SIZE).unwrap();
-        assert_eq!(frames.len(), 3);
+        assert_eq!(frames.len(), 4);
 
         let mut reasm = FileReassembler::new(
             "t-1".to_string(),
@@ -192,6 +203,11 @@ mod tests {
         );
         let mut done = false;
         for (raw, _, _) in &frames {
+            assert!(
+                raw.len() < 65_536,
+                "framed chunk {} bytes must stay below 64 KiB SCTP max-message-size",
+                raw.len()
+            );
             let (hdr, payload) = decode_file_frame(raw).unwrap();
             let (is_eof, _) = reasm.add_frame(&hdr, payload).unwrap();
             done = is_eof;
@@ -199,5 +215,33 @@ mod tests {
         assert!(done);
         let out = reasm.finalize().unwrap();
         assert_eq!(out, data);
+    }
+
+    #[test]
+    fn resolve_downloads_root_supports_windows_and_unix_home() {
+        let win = resolve_downloads_root(
+            Some(std::ffi::OsStr::new("C:\\Users\\Alice")),
+            Some(std::ffi::OsStr::new("/home/alice")),
+        );
+        assert_eq!(
+            win,
+            PathBuf::from("C:\\Users\\Alice")
+                .join("Downloads")
+                .join("DirectDesk")
+        );
+
+        let unix = resolve_downloads_root(None, Some(std::ffi::OsStr::new("/home/alice")));
+        assert_eq!(
+            unix,
+            PathBuf::from("/home/alice")
+                .join("Downloads")
+                .join("DirectDesk")
+        );
+
+        let fallback = resolve_downloads_root(None, None);
+        assert_eq!(
+            fallback,
+            PathBuf::from(".").join("Downloads").join("DirectDesk")
+        );
     }
 }

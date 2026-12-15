@@ -145,4 +145,4 @@ export const DEFAULT_ICE_SERVERS: IceServerConfig[] = [
 
 export const NOSTR_EPHEMERAL_KIND = 25950;
 export const PBKDF2_ITERATIONS = 600_000;
-export const FILE_CHUNK_SIZE = 64 * 1024;
+export const FILE_CHUNK_SIZE = 48 * 1024;
