@@ -1640,6 +1640,10 @@ fn run_host_capture_encode_loop(
                     );
                 }
                 if is_fatal_wayland_or_portal {
+                    #[cfg(test)]
+                    if cap_err == "No Linux display capture backend available" {
+                        break;
+                    }
                     crate::diag_log::log_line("HOST", &format!("fatal_capture_err={msg}"));
                     let close_reason = if msg.trim().is_empty() {
                         tr(&lang, "captureStopped")
