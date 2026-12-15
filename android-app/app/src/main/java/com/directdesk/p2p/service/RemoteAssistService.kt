@@ -116,11 +116,14 @@ class RemoteAssistService : AccessibilityService() {
     }
 
     fun performTap(xNorm: Double, yNorm: Double, durationMs: Long = 85L) {
+        if (!xNorm.isFinite() || !yNorm.isFinite()) return
         val (realW, realH) = getRealDisplaySize()
-        val maxX = (realW - 2).coerceAtLeast(1).toFloat()
-        val maxY = (realH - 2).coerceAtLeast(1).toFloat()
-        val x = (xNorm.coerceIn(0.0, 1.0) * realW).toFloat().coerceIn(1f, maxX)
-        val y = (yNorm.coerceIn(0.0, 1.0) * realH).toFloat().coerceIn(1f, maxY)
+        val maxX = (realW - 1).coerceAtLeast(0).toFloat()
+        val maxY = (realH - 1).coerceAtLeast(0).toFloat()
+        val minX = if (maxX >= 2f) 1f else 0f
+        val minY = if (maxY >= 2f) 1f else 0f
+        val x = (xNorm.coerceIn(0.0, 1.0) * realW).toFloat().coerceIn(minX, maxX.coerceAtLeast(minX))
+        val y = (yNorm.coerceIn(0.0, 1.0) * realH).toFloat().coerceIn(minY, maxY.coerceAtLeast(minY))
         val dur = durationMs.coerceIn(60L, 1200L)
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
@@ -135,13 +138,16 @@ class RemoteAssistService : AccessibilityService() {
         y2Norm: Double,
         durationMs: Long = 220L,
     ) {
+        if (!x1Norm.isFinite() || !y1Norm.isFinite() || !x2Norm.isFinite() || !y2Norm.isFinite()) return
         val (realW, realH) = getRealDisplaySize()
-        val maxX = (realW - 2).coerceAtLeast(1).toFloat()
-        val maxY = (realH - 2).coerceAtLeast(1).toFloat()
-        val x1 = (x1Norm.coerceIn(0.0, 1.0) * realW).toFloat().coerceIn(1f, maxX)
-        val y1 = (y1Norm.coerceIn(0.0, 1.0) * realH).toFloat().coerceIn(1f, maxY)
-        val x2 = (x2Norm.coerceIn(0.0, 1.0) * realW).toFloat().coerceIn(1f, maxX)
-        val y2 = (y2Norm.coerceIn(0.0, 1.0) * realH).toFloat().coerceIn(1f, maxY)
+        val maxX = (realW - 1).coerceAtLeast(0).toFloat()
+        val maxY = (realH - 1).coerceAtLeast(0).toFloat()
+        val minX = if (maxX >= 2f) 1f else 0f
+        val minY = if (maxY >= 2f) 1f else 0f
+        val x1 = (x1Norm.coerceIn(0.0, 1.0) * realW).toFloat().coerceIn(minX, maxX.coerceAtLeast(minX))
+        val y1 = (y1Norm.coerceIn(0.0, 1.0) * realH).toFloat().coerceIn(minY, maxY.coerceAtLeast(minY))
+        val x2 = (x2Norm.coerceIn(0.0, 1.0) * realW).toFloat().coerceIn(minX, maxX.coerceAtLeast(minX))
+        val y2 = (y2Norm.coerceIn(0.0, 1.0) * realH).toFloat().coerceIn(minY, maxY.coerceAtLeast(minY))
         val dur = durationMs.coerceIn(80L, 1500L)
         val path = Path().apply {
             moveTo(x1, y1)
@@ -201,7 +207,11 @@ class RemoteAssistService : AccessibilityService() {
         val target = findEditableNode(root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT))
             ?: findEditableNode(root)
             ?: return
-        val current = target.text?.toString() ?: ""
+        val current = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText) {
+            ""
+        } else {
+            target.text?.toString() ?: ""
+        }
         val combined = if (text.length == 1) current + text else text
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined)

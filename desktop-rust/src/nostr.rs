@@ -8,7 +8,7 @@ use k256::schnorr::{Signature, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
@@ -110,6 +110,7 @@ struct SignalingInner {
     seen_events: Mutex<HashSet<String>>,
     peer_eph_keys: Mutex<HashMap<String, String>>,
     closed: Mutex<bool>,
+    close_notify: Notify,
     event_tx: mpsc::UnboundedSender<SignalingEvent>,
 }
 
@@ -181,6 +182,9 @@ impl SignalingInner {
         }
         {
             let mut seen = self.seen_events.lock().await;
+            if seen.len() >= 4096 {
+                seen.clear();
+            }
             if !seen.insert(ev.id.clone()) {
                 return;
             }
@@ -290,6 +294,7 @@ impl NostrSignalingClient {
             seen_events: Mutex::new(HashSet::new()),
             peer_eph_keys: Mutex::new(HashMap::new()),
             closed: Mutex::new(false),
+            close_notify: Notify::new(),
             event_tx,
         });
 
@@ -337,18 +342,23 @@ impl NostrSignalingClient {
                 break;
             }
 
-            let conn_res = tokio::time::timeout(
-                Duration::from_secs(8),
-                tokio_tungstenite::connect_async(&url),
-            )
-            .await;
+            let conn_res = tokio::select! {
+                res = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    tokio_tungstenite::connect_async(&url),
+                ) => res,
+                _ = inner.close_notify.notified() => break,
+            };
 
             let Ok(Ok((ws_stream, _))) = conn_res else {
                 inner.report_status().await;
                 if *inner.closed.lock().await {
                     break;
                 }
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    _ = inner.close_notify.notified() => break,
+                }
                 attempt = attempt.saturating_add(1);
                 continue;
             };
@@ -409,10 +419,17 @@ impl NostrSignalingClient {
                 let _ = write.close().await;
             });
 
-            while let Some(msg_res) = read.next().await {
+            loop {
                 if *inner.closed.lock().await {
                     break;
                 }
+                let next_msg = tokio::select! {
+                    res = tokio::time::timeout(Duration::from_secs(65), read.next()) => res,
+                    _ = inner.close_notify.notified() => break,
+                };
+                let Ok(Some(msg_res)) = next_msg else {
+                    break;
+                };
                 match msg_res {
                     Ok(Message::Text(txt)) => {
                         inner.handle_relay_text(&txt).await;
@@ -432,7 +449,10 @@ impl NostrSignalingClient {
             if *inner.closed.lock().await {
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                _ = inner.close_notify.notified() => break,
+            }
             attempt = attempt.saturating_add(1);
         }
     }
@@ -468,6 +488,8 @@ impl NostrSignalingClient {
             let _ = tx.send(close_frame.clone());
         }
         senders.clear();
+        drop(senders);
+        self.inner.close_notify.notify_waiters();
     }
 }
 

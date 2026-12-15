@@ -155,9 +155,9 @@ pub enum SignalingPayload {
     },
     Ice {
         candidate: String,
-        #[serde(rename = "sdpMid")]
+        #[serde(rename = "sdpMid", skip_serializing_if = "Option::is_none")]
         sdp_mid: Option<String>,
-        #[serde(rename = "sdpMLineIndex")]
+        #[serde(rename = "sdpMLineIndex", skip_serializing_if = "Option::is_none")]
         sdp_mline_index: Option<u16>,
     },
     Bye {
@@ -324,4 +324,52 @@ pub struct FileChunkHeader {
     pub eof: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ice_payload_omits_none_fields_on_serialize_and_accepts_null_on_deserialize() {
+        let ice_none = SignalingPayload::Ice {
+            candidate: "candidate:1 1 udp 2130706431 192.168.1.2 50000 typ host".to_string(),
+            sdp_mid: None,
+            sdp_mline_index: None,
+        };
+        let json_str = serde_json::to_string(&ice_none).expect("serialize Ice");
+        assert!(
+            !json_str.contains("sdpMid"),
+            "sdpMid must be omitted when None, got: {json_str}"
+        );
+        assert!(
+            !json_str.contains("sdpMLineIndex"),
+            "sdpMLineIndex must be omitted when None, got: {json_str}"
+        );
+
+        let ice_some = SignalingPayload::Ice {
+            candidate: "candidate:1 1 udp 2130706431 192.168.1.2 50000 typ host".to_string(),
+            sdp_mid: Some("0".to_string()),
+            sdp_mline_index: Some(0),
+        };
+        let json_some = serde_json::to_string(&ice_some).expect("serialize Ice with mid");
+        assert!(json_some.contains("\"sdpMid\":\"0\""));
+        assert!(json_some.contains("\"sdpMLineIndex\":0"));
+
+        let legacy_null_json = r#"{"type":"ice","candidate":"candidate:1 1 udp 1 127.0.0.1 9 typ host","sdpMid":null,"sdpMLineIndex":null}"#;
+        let parsed: SignalingPayload =
+            serde_json::from_str(legacy_null_json).expect("deserialize legacy null Ice");
+        match parsed {
+            SignalingPayload::Ice {
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+            } => {
+                assert!(candidate.contains("candidate:1"));
+                assert_eq!(sdp_mid, None);
+                assert_eq!(sdp_mline_index, None);
+            }
+            _ => panic!("expected Ice variant"),
+        }
+    }
 }

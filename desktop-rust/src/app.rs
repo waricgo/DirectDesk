@@ -93,6 +93,7 @@ pub struct DirectDeskApp {
 
     // Viewport state
     zoom_override: Option<f32>,
+    last_viewport_zoom: f32,
     hand_mode: bool,
     scroll_offset: Vec2,
     pending_segment: Option<usize>,
@@ -192,6 +193,7 @@ impl DirectDeskApp {
             android_text: String::new(),
             muted_audio: false,
             zoom_override: None,
+            last_viewport_zoom: 1.0,
             hand_mode: false,
             scroll_offset: Vec2::ZERO,
             pending_segment: None,
@@ -235,6 +237,33 @@ impl DirectDeskApp {
 
     fn show_toast(&mut self, msg: String) {
         self.toast = Some((msg, Instant::now() + Duration::from_secs(4)));
+    }
+
+    fn reset_settings_draft(&mut self) {
+        self.turn_url = self
+            .config
+            .turn_config
+            .as_ref()
+            .map(|t| t.urls.clone())
+            .unwrap_or_default();
+        self.turn_user = self
+            .config
+            .turn_config
+            .as_ref()
+            .map(|t| t.username.clone())
+            .unwrap_or_default();
+        self.turn_pass = self
+            .config
+            .turn_config
+            .as_ref()
+            .map(|t| t.credential.clone())
+            .unwrap_or_default();
+        self.relays_text = if self.config.relays.is_empty() {
+            DEFAULT_RELAYS.join("\n")
+        } else {
+            self.config.relays.join("\n")
+        };
+        self.update_url = self.config.update_url.clone().unwrap_or_default();
     }
 
     fn build_session_config(&self) -> Option<SessionConfig> {
@@ -306,6 +335,9 @@ impl DirectDeskApp {
         self.touch_start = None;
         self.remote_mouse_down = false;
         self.stats = SessionStats::default();
+        self.zoom_override = None;
+        self.last_viewport_zoom = 1.0;
+        self.pending_segment = None;
         self.scroll_offset = Vec2::ZERO;
         self.client_state = Some(self.t("stateSearching"));
         self.target_code = format_device_id(&code);
@@ -464,11 +496,15 @@ impl DirectDeskApp {
                     } else {
                         format_device_id(&code)
                     };
+                    let selected_screen_idx = screens
+                        .iter()
+                        .position(|s| s.is_primary)
+                        .unwrap_or(0);
                     self.viewer_info = Some(ViewerSessionInfo {
                         platform,
                         device_name: label.clone(),
                         screens,
-                        selected_screen_idx: 0,
+                        selected_screen_idx,
                     });
                     self.config.contacts.retain(|c| c.device_id != code);
                     self.config.contacts.insert(
@@ -508,6 +544,10 @@ impl DirectDeskApp {
                     self.client_handle = None;
                     self.video_tex = None;
                     self.video_dims = (0, 0);
+                    self.zoom_override = None;
+                    self.last_viewport_zoom = 1.0;
+                    self.pending_segment = None;
+                    self.scroll_offset = Vec2::ZERO;
                     self.hand_mode = false;
                     if let Some(r) = reason {
                         self.show_toast(r);
@@ -757,7 +797,7 @@ impl DirectDeskApp {
                         }
 
                         // Zoom - % +
-                        let cur_zoom = self.zoom_override.unwrap_or(1.0);
+                        let cur_zoom = self.zoom_override.unwrap_or(self.last_viewport_zoom);
                         if styled_small_button(ui, " - ", false, false).clicked() {
                             self.adjust_zoom(-0.15, cur_zoom);
                         }
@@ -907,6 +947,10 @@ impl DirectDeskApp {
                         }
                         self.video_tex = None;
                         self.video_dims = (0, 0);
+                        self.zoom_override = None;
+                        self.last_viewport_zoom = 1.0;
+                        self.pending_segment = None;
+                        self.scroll_offset = Vec2::ZERO;
                         self.hand_mode = false;
                         self.viewer_info = None;
                         self.touch_start = None;
@@ -988,7 +1032,7 @@ impl DirectDeskApp {
                             ui.add_space(6.0);
                             ui.label(RichText::new(self.t("connectingSubtext")).color(TEXT_MUTED));
                             ui.add_space(12.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if styled_small_button(ui, &self.t("btnCopyLog"), false, false)
                                     .clicked()
                                 {
@@ -1020,6 +1064,7 @@ impl DirectDeskApp {
                     stage_h,
                     self.zoom_override,
                 );
+                self.last_viewport_zoom = geom.zoom;
 
                 // Apply deferred Surround segment jump
                 if let Some(seg_idx) = self.pending_segment.take() {
@@ -1304,6 +1349,7 @@ impl DirectDeskApp {
                         } else {
                             (true, false)
                         };
+                        let clip_presence = detect_clipboard_events(&events);
 
                         for ev in &events {
                             match ev {
@@ -1377,6 +1423,17 @@ impl DirectDeskApp {
                                     let key = *key;
                                     let pressed = *pressed;
                                     let effective_key = physical_key.unwrap_or(key);
+                                    if !is_android
+                                        && should_skip_duplicate_clipboard_key(
+                                            clip_presence,
+                                            key,
+                                            *physical_key,
+                                            pressed,
+                                            *modifiers,
+                                        )
+                                    {
+                                        continue;
+                                    }
                                     if is_android {
                                         if !pressed {
                                             continue;
@@ -1457,53 +1514,75 @@ impl DirectDeskApp {
                     .stroke(Stroke::new(1.0_f32, BORDER)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    paint_brand_badge(ui, 30.0);
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("DirectDesk P2P")
-                            .size(18.0)
-                            .strong()
-                            .color(TEXT_MAIN),
-                    );
-                    pill_badge(ui, &self.t("badgeServerless"), GREEN);
-                    pill_badge(ui, &format!("v{APP_VERSION} • Rust"), ACCENT);
+                let compact_topbar = ui.available_width() < 740.0;
+                let render_right_controls = |app: &mut DirectDeskApp, ui: &mut egui::Ui| {
+                    if styled_small_button(ui, &app.t("btnNetworkSettings"), false, false)
+                        .clicked()
+                    {
+                        app.reset_settings_draft();
+                        app.show_settings = true;
+                    }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if styled_small_button(ui, &self.t("btnNetworkSettings"), false, false)
-                            .clicked()
-                        {
-                            self.show_settings = true;
-                        }
+                    // 20-language dropdown
+                    let current_native = supported_languages()
+                        .iter()
+                        .find(|l| l.code == app.lang)
+                        .map(|l| l.native_name.as_str())
+                        .unwrap_or("Русский");
+                    let prev_lang = app.lang.clone();
+                    egui::ComboBox::from_id_salt("lang_picker")
+                        .selected_text(format!("🌐 {current_native}"))
+                        .show_ui(ui, |ui| {
+                            for l in supported_languages() {
+                                ui.selectable_value(
+                                    &mut app.lang,
+                                    l.code.clone(),
+                                    &l.native_name,
+                                );
+                            }
+                        });
+                    if app.lang != prev_lang {
+                        app.config.language = Some(app.lang.clone());
+                        let _ = save_config(&app.config);
+                    }
+                };
 
-                        // 20-language dropdown
-                        let current_native = supported_languages()
-                            .iter()
-                            .find(|l| l.code == self.lang)
-                            .map(|l| l.native_name.as_str())
-                            .unwrap_or("Русский");
-                        let prev_lang = self.lang.clone();
-                        egui::ComboBox::from_id_salt("lang_picker")
-                            .selected_text(format!("🌐 {current_native}"))
-                            .show_ui(ui, |ui| {
-                                for l in supported_languages() {
-                                    ui.selectable_value(
-                                        &mut self.lang,
-                                        l.code.clone(),
-                                        &l.native_name,
-                                    );
-                                }
-                            });
-                        if self.lang != prev_lang {
-                            self.config.language = Some(self.lang.clone());
-                            let _ = save_config(&self.config);
-                        }
-
-                        if let Some((msg, _)) = &self.toast {
-                            pill_badge(ui, msg, AMBER);
-                        }
+                if compact_topbar {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        paint_brand_badge(ui, 30.0);
+                        ui.label(
+                            RichText::new("DirectDesk P2P")
+                                .size(18.0)
+                                .strong()
+                                .color(TEXT_MAIN),
+                        );
+                        pill_badge(ui, &self.t("badgeServerless"), GREEN);
+                        pill_badge(ui, &format!("v{APP_VERSION} • Rust"), ACCENT);
                     });
-                });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        render_right_controls(self, ui);
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        paint_brand_badge(ui, 30.0);
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("DirectDesk P2P")
+                                .size(18.0)
+                                .strong()
+                                .color(TEXT_MAIN),
+                        );
+                        pill_badge(ui, &self.t("badgeServerless"), GREEN);
+                        pill_badge(ui, &format!("v{APP_VERSION} • Rust"), ACCENT);
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            render_right_controls(self, ui);
+                        });
+                    });
+                }
             });
 
         egui::CentralPanel::default()
@@ -1517,11 +1596,15 @@ impl DirectDeskApp {
                 if let Some(peer) = self.host_connected_peer.clone() {
                     Frame::none()
                         .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 32))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(16, 185, 129, 140)))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(16, 185, 129, 140),
+                        ))
                         .rounding(Rounding::same(12.0))
                         .inner_margin(egui::Margin::symmetric(16.0, 10.0))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
                                 ui.label(
                                     RichText::new(self.tv("hostActiveSession", &[("peer", peer)]))
                                         .strong()
@@ -1532,447 +1615,465 @@ impl DirectDeskApp {
                                         .color(TEXT_MUTED)
                                         .size(12.0),
                                 );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if styled_small_button(
-                                            ui,
-                                            &self.t("btnEndSession"),
-                                            false,
-                                            true,
-                                        )
-                                        .clicked()
-                                        {
-                                            if let Some(h) = self.host_handle.take() {
-                                                h.close(Some(self.t("btnEndSession")));
-                                            }
-                                        }
-                                    },
-                                );
+                                if styled_small_button(
+                                    ui,
+                                    &self.t("btnEndSession"),
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    if let Some(h) = self.host_handle.take() {
+                                        h.close(Some(self.t("btnEndSession")));
+                                    }
+                                }
                             });
                         });
                     ui.add_space(14.0);
                 }
 
                 ScrollArea::vertical().drag_to_scroll(false).show(ui, |ui| {
-                    ui.columns(2, |cols| {
-                        // LEFT CARD: This Device (Host)
-                        card_frame().show(&mut cols[0], |ui| {
-                            ui.horizontal(|ui| {
-                                let dev_title = match current_platform() {
-                                    PlatformKind::Macos => self.t("thisDeviceMac"),
-                                    PlatformKind::Linux => self.t("thisDeviceLinux"),
-                                    _ => self.t("thisDeviceWindows"),
-                                };
-                                ui.heading(
-                                    RichText::new(dev_title)
-                                        .size(16.0)
-                                        .color(TEXT_MAIN),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let st = if self.host_status.is_empty() {
-                                            self.t("stateInit")
-                                        } else {
-                                            self.host_status.clone()
-                                        };
-                                        pill_badge(ui, &st, TEXT_MUTED);
-                                    },
-                                );
-                            });
-                            ui.add_space(8.0);
-
-                            // macOS TCC Permissions status card when missing
-                            if current_platform().is_macos()
-                                && (!self.cached_perms.0 || !self.cached_perms.1)
-                            {
-                                list_item_frame().show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(self.t("permScreenLabel"))
-                                                .color(TEXT_MAIN)
-                                                .size(12.0),
-                                        );
-                                        pill_badge(
-                                            ui,
-                                            &self.t(if self.cached_perms.0 {
-                                                "permGranted"
-                                            } else {
-                                                "permMissing"
-                                            }),
-                                            if self.cached_perms.0 { GREEN } else { AMBER },
-                                        );
-                                        if !self.cached_perms.0
-                                            && styled_small_button(
-                                                ui,
-                                                &self.t("btnGrantAccess"),
-                                                true,
-                                                false,
-                                            )
-                                            .clicked()
-                                        {
-                                            request_screen_permission();
-                                        }
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(self.t("permInputLabel"))
-                                                .color(TEXT_MAIN)
-                                                .size(12.0),
-                                        );
-                                        pill_badge(
-                                            ui,
-                                            &self.t(if self.cached_perms.1 {
-                                                "permGranted"
-                                            } else {
-                                                "permMissing"
-                                            }),
-                                            if self.cached_perms.1 { GREEN } else { AMBER },
-                                        );
-                                        if !self.cached_perms.1
-                                            && styled_small_button(
-                                                ui,
-                                                &self.t("btnGrantAccess"),
-                                                true,
-                                                false,
-                                            )
-                                            .clicked()
-                                        {
-                                            request_input_permission();
-                                        }
-                                    });
-                                });
-                                ui.add_space(8.0);
-                            }
-
-                            // 9-digit device code box
-                            Frame::none()
-                                .fill(BG_DARK)
-                                .stroke(Stroke::new(1.0_f32, BORDER))
-                                .rounding(Rounding::same(12.0))
-                                .inner_margin(egui::Margin::same(14.0))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new(self.t("yourCodeHint"))
-                                                    .color(TEXT_MUTED)
-                                                    .size(12.0),
-                                            );
-                                            ui.label(
-                                                RichText::new(format_device_id(
-                                                    &self.config.device_id,
-                                                ))
-                                                .size(32.0)
-                                                .strong()
-                                                .color(Color32::from_rgb(96, 165, 250)),
-                                            );
-                                            ui.label(
-                                                RichText::new(self.tv(
-                                                    "keyFingerprint",
-                                                    &[("fp", self.fingerprint.clone())],
-                                                ))
-                                                .color(TEXT_MUTED)
-                                                .size(12.0),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if styled_button(ui, &self.t("btnCopy"), false)
-                                                    .clicked()
-                                                {
-                                                    write_clipboard_text(&self.config.device_id);
-                                                    self.show_toast(self.t("toastCodeCopied"));
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
-
-                            ui.add_space(10.0);
-
-                            // Permanent password section
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(self.t("permanentPasswordLabel"))
-                                        .color(TEXT_MUTED)
-                                        .size(12.0),
-                                );
-                                let pwd_state = if self.config.password_record.is_some() {
-                                    self.t("passwordSet")
-                                } else {
-                                    self.t("passwordNotSet")
-                                };
-                                ui.label(RichText::new(pwd_state).strong().color(TEXT_MAIN).size(12.0));
-                            });
-                            ui.horizontal(|ui| {
-                                let pwd_hint = self.t("passwordPlaceholder");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.new_password)
-                                        .password(true)
-                                        .desired_width(ui.available_width() - 105.0)
-                                        .hint_text(pwd_hint),
-                                );
-                                if styled_button(ui, &self.t("btnSave"), false).clicked() {
-                                    let trimmed = self.new_password.trim().to_string();
-                                    if trimmed.is_empty() {
-                                        self.config.password_record = None;
-                                        let _ = save_config(&self.config);
-                                        self.show_toast(self.t("toastPasswordDisabled"));
-                                    } else {
-                                        self.config.password_record =
-                                            Some(create_password_record(&trimmed));
-                                        let _ = save_config(&self.config);
-                                        self.new_password.clear();
-                                        self.show_toast(self.t("toastPasswordSaved"));
-                                    }
-                                    self.start_host_listener(ctx);
-                                }
-                            });
-
-                            ui.add_space(10.0);
-
-                            // Trusted devices list
-                            ui.label(
-                                RichText::new(self.tv(
-                                    "trustedDevicesCount",
-                                    &[("count", self.config.trusted_peers.len().to_string())],
-                                ))
-                                .color(TEXT_MUTED)
-                                .size(12.0),
-                            );
-                            let mut remove_pub: Option<String> = None;
-                            for peer in &self.config.trusted_peers {
-                                list_item_frame().show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} ({})",
-                                                    peer.device_name,
-                                                    format_device_id(&peer.device_id)
-                                                ))
-                                                .strong()
-                                                .color(TEXT_MAIN),
-                                            );
-                                            ui.label(
-                                                RichText::new(self.tv(
-                                                    "keyLabel",
-                                                    &[("fp", peer.fingerprint.clone())],
-                                                ))
-                                                .color(TEXT_MUTED)
-                                                .size(11.0),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if styled_small_button(
-                                                    ui,
-                                                    &self.t("btnDelete"),
-                                                    false,
-                                                    true,
-                                                )
-                                                .clicked()
-                                                {
-                                                    remove_pub =
-                                                        Some(peer.pub_key_spki_b64.clone());
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
-                            }
-                            if let Some(pk) = remove_pub {
-                                self.config
-                                    .trusted_peers
-                                    .retain(|p| p.pub_key_spki_b64 != pk);
-                                let _ = save_config(&self.config);
-                                self.start_host_listener(ctx);
-                            }
+                    if ui.available_width() < 840.0 {
+                        self.render_host_card(ui, ctx);
+                        ui.add_space(14.0);
+                        self.render_connect_card(ui, ctx);
+                    } else {
+                        ui.columns(2, |cols| {
+                            self.render_host_card(&mut cols[0], ctx);
+                            self.render_connect_card(&mut cols[1], ctx);
                         });
+                    }
+                });
+            });
+    }
 
-                        // RIGHT CARD: Connect to Remote Device
-                        card_frame().show(&mut cols[1], |ui| {
-                            ui.heading(
-                                RichText::new(self.t("connectTitle"))
-                                    .size(16.0)
-                                    .color(TEXT_MAIN),
-                            );
-                            ui.add_space(6.0);
+    fn render_host_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        card_frame().show(ui, |ui| {
+            let dev_title = match current_platform() {
+                PlatformKind::Macos => self.t("thisDeviceMac"),
+                PlatformKind::Linux => self.t("thisDeviceLinux"),
+                _ => self.t("thisDeviceWindows"),
+            };
+            let st = if self.host_status.is_empty() {
+                self.t("stateInit")
+            } else {
+                self.host_status.clone()
+            };
+            let title_w = ui.fonts(|f| {
+                f.layout_no_wrap(dev_title.clone(), egui::FontId::proportional(16.0), TEXT_MAIN)
+                    .size()
+                    .x
+            });
+            let badge_w = ui.fonts(|f| {
+                f.layout_no_wrap(st.clone(), egui::FontId::proportional(11.5), TEXT_MUTED)
+                    .size()
+                    .x
+            }) + 20.0;
+            if title_w + badge_w + 16.0 <= ui.available_width() {
+                ui.horizontal(|ui| {
+                    ui.heading(
+                        RichText::new(dev_title)
+                            .size(16.0)
+                            .color(TEXT_MAIN),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        pill_badge(ui, &st, TEXT_MUTED);
+                    });
+                });
+            } else {
+                ui.heading(
+                    RichText::new(dev_title)
+                        .size(16.0)
+                        .color(TEXT_MAIN),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    pill_badge(ui, &st, TEXT_MUTED);
+                });
+            }
+            ui.add_space(8.0);
 
-                            let code_hint = self.t("codeInputPlaceholder");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.target_code)
-                                    .desired_width(f32::INFINITY)
-                                    .font(egui::FontId::proportional(22.0))
-                                    .horizontal_align(egui::Align::Center)
-                                    .hint_text(code_hint),
-                            );
-                            ui.add_space(6.0);
+            // macOS TCC Permissions status card when missing
+            if current_platform().is_macos() && (!self.cached_perms.0 || !self.cached_perms.1) {
+                list_item_frame().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                        ui.label(
+                            RichText::new(self.t("permScreenLabel"))
+                                .color(TEXT_MAIN)
+                                .size(12.0),
+                        );
+                        pill_badge(
+                            ui,
+                            &self.t(if self.cached_perms.0 {
+                                "permGranted"
+                            } else {
+                                "permMissing"
+                            }),
+                            if self.cached_perms.0 { GREEN } else { AMBER },
+                        );
+                        if !self.cached_perms.0
+                            && styled_small_button(ui, &self.t("btnGrantAccess"), true, false)
+                                .clicked()
+                        {
+                            request_screen_permission();
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                        ui.label(
+                            RichText::new(self.t("permInputLabel"))
+                                .color(TEXT_MAIN)
+                                .size(12.0),
+                        );
+                        pill_badge(
+                            ui,
+                            &self.t(if self.cached_perms.1 {
+                                "permGranted"
+                            } else {
+                                "permMissing"
+                            }),
+                            if self.cached_perms.1 { GREEN } else { AMBER },
+                        );
+                        if !self.cached_perms.1
+                            && styled_small_button(ui, &self.t("btnGrantAccess"), true, false)
+                                .clicked()
+                        {
+                            request_input_permission();
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+            }
 
-                            let tp_hint = self.t("targetPasswordPlaceholder");
-                            let cl_hint = self.t("contactLabelPlaceholder");
-                            ui.columns(2, |c| {
-                                c[0].add(
-                                    egui::TextEdit::singleline(&mut self.target_password)
-                                        .password(true)
-                                        .desired_width(f32::INFINITY)
-                                        .hint_text(tp_hint),
-                                );
-                                c[1].add(
-                                    egui::TextEdit::singleline(&mut self.contact_label)
-                                        .desired_width(f32::INFINITY)
-                                        .hint_text(cl_hint),
-                                );
-                            });
-                            ui.add_space(6.0);
-
-                            // Pre-connect resolution preset
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("{}:", self.t("resLabel")))
-                                        .color(TEXT_MUTED),
-                                );
-                                let prev = self.config.stream_preset;
-                                egui::ComboBox::from_id_salt("preconnect_preset")
-                                    .width(150.0)
-                                    .selected_text(preset_label(
-                                        &self.lang,
-                                        self.config.stream_preset,
-                                    ))
-                                    .show_ui(ui, |ui| {
-                                        for p in StreamResolutionPreset::ALL {
-                                            ui.selectable_value(
-                                                &mut self.config.stream_preset,
-                                                p,
-                                                preset_label(&self.lang, p),
-                                            );
-                                        }
-                                    });
-                                if self.config.stream_preset != prev {
-                                    let _ = save_config(&self.config);
-                                }
-                            });
-                            ui.add_space(8.0);
-
-                            let connect_btn = ui.add_sized(
-                                [ui.available_width(), 38.0],
-                                egui::Button::new(
-                                    RichText::new(self.t("btnConnectP2P"))
-                                        .strong()
-                                        .size(14.0)
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(ACCENT)
-                                .rounding(Rounding::same(10.0)),
-                            );
-                            if connect_btn.clicked() {
-                                self.start_client_connect(ctx, None);
+            // 9-digit device code box
+            Frame::none()
+                .fill(BG_DARK)
+                .stroke(Stroke::new(1.0_f32, BORDER))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(egui::Margin::same(14.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if styled_button(ui, &self.t("btnCopy"), false).clicked() {
+                                write_clipboard_text(&self.config.device_id);
+                                self.show_toast(self.t("toastCodeCopied"));
                             }
-
-                            ui.add_space(12.0);
-                            ui.label(
-                                RichText::new(self.t("recentDevices"))
-                                    .color(TEXT_MUTED)
-                                    .size(12.0),
-                            );
-                            if self.config.contacts.is_empty() {
+                            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(self.t("yourCodeHint"))
+                                            .color(TEXT_MUTED)
+                                            .size(12.0),
+                                    )
+                                    .wrap(),
+                                );
                                 ui.label(
-                                    RichText::new(self.t("recentEmpty"))
+                                    RichText::new(format_device_id(&self.config.device_id))
+                                        .size(32.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(96, 165, 250)),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(self.tv(
+                                            "keyFingerprint",
+                                            &[("fp", self.fingerprint.clone())],
+                                        ))
                                         .color(TEXT_MUTED)
                                         .size(12.0),
+                                    )
+                                    .wrap(),
                                 );
-                            }
-                            let mut quick_connect: Option<(String, String)> = None;
-                            let mut remove_contact_id: Option<String> = None;
-                            for c in &self.config.contacts {
-                                list_item_frame().show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(&c.label)
-                                                        .strong()
-                                                        .color(TEXT_MAIN),
-                                                );
-                                                let p_lbl = c
-                                                    .platform
-                                                    .map(|p| p.label())
-                                                    .unwrap_or("p2p");
-                                                pill_badge(ui, p_lbl, TEXT_MUTED);
-                                            });
-                                            ui.label(
-                                                RichText::new(format_device_id(&c.device_id))
-                                                    .color(TEXT_MUTED)
-                                                    .size(12.0),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if styled_small_button(ui, "✕", false, true)
-                                                    .on_hover_text(self.t("btnDelete"))
-                                                    .clicked()
-                                                {
-                                                    remove_contact_id = Some(c.device_id.clone());
-                                                }
-                                                if styled_small_button(
-                                                    ui,
-                                                    &self.t("btnEnter"),
-                                                    true,
-                                                    false,
-                                                )
-                                                .clicked()
-                                                {
-                                                    quick_connect = Some((
-                                                        c.device_id.clone(),
-                                                        c.label.clone(),
-                                                    ));
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
-                            }
-                            if let Some(id) = remove_contact_id {
-                                self.config.contacts.retain(|c| c.device_id != id);
-                                let _ = save_config(&self.config);
-                            }
-                            if let Some((cid, lbl)) = quick_connect {
-                                self.contact_label = lbl;
-                                self.start_client_connect(ctx, Some(cid));
-                            }
+                            });
                         });
                     });
                 });
+
+            ui.add_space(10.0);
+
+            // Permanent password section
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.label(
+                    RichText::new(self.t("permanentPasswordLabel"))
+                        .color(TEXT_MUTED)
+                        .size(12.0),
+                );
+                let pwd_state = if self.config.password_record.is_some() {
+                    self.t("passwordSet")
+                } else {
+                    self.t("passwordNotSet")
+                };
+                ui.label(RichText::new(pwd_state).strong().color(TEXT_MAIN).size(12.0));
+            });
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if styled_button(ui, &self.t("btnSave"), false).clicked() {
+                        let trimmed = self.new_password.trim().to_string();
+                        if trimmed.is_empty() {
+                            self.config.password_record = None;
+                            let _ = save_config(&self.config);
+                            self.show_toast(self.t("toastPasswordDisabled"));
+                        } else {
+                            self.config.password_record = Some(create_password_record(&trimmed));
+                            let _ = save_config(&self.config);
+                            self.new_password.clear();
+                            self.show_toast(self.t("toastPasswordSaved"));
+                        }
+                        self.start_host_listener(ctx);
+                    }
+                    let pwd_hint = self.t("passwordPlaceholder");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_password)
+                            .password(true)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(pwd_hint),
+                    );
+                });
             });
 
-        self.render_modals(ctx);
+            ui.add_space(10.0);
+
+            // Trusted devices list
+            ui.label(
+                RichText::new(self.tv(
+                    "trustedDevicesCount",
+                    &[("count", self.config.trusted_peers.len().to_string())],
+                ))
+                .color(TEXT_MUTED)
+                .size(12.0),
+            );
+            let mut remove_pub: Option<String> = None;
+            for peer in &self.config.trusted_peers {
+                list_item_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if styled_small_button(ui, &self.t("btnDelete"), false, true).clicked()
+                            {
+                                remove_pub = Some(peer.pub_key_spki_b64.clone());
+                            }
+                            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{} ({})",
+                                            peer.device_name,
+                                            format_device_id(&peer.device_id)
+                                        ))
+                                        .strong()
+                                        .color(TEXT_MAIN),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(self.tv(
+                                            "keyLabel",
+                                            &[("fp", peer.fingerprint.clone())],
+                                        ))
+                                        .color(TEXT_MUTED)
+                                        .size(11.0),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                    });
+                });
+            }
+            if let Some(pk) = remove_pub {
+                self.config
+                    .trusted_peers
+                    .retain(|p| p.pub_key_spki_b64 != pk);
+                let _ = save_config(&self.config);
+                self.start_host_listener(ctx);
+            }
+        });
+    }
+
+    fn render_connect_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        card_frame().show(ui, |ui| {
+            ui.heading(
+                RichText::new(self.t("connectTitle"))
+                    .size(16.0)
+                    .color(TEXT_MAIN),
+            );
+            ui.add_space(6.0);
+
+            let code_hint = self.t("codeInputPlaceholder");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.target_code)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::FontId::proportional(22.0))
+                    .horizontal_align(egui::Align::Center)
+                    .hint_text(code_hint),
+            );
+            ui.add_space(6.0);
+
+            let tp_hint = self.t("targetPasswordPlaceholder");
+            let cl_hint = self.t("contactLabelPlaceholder");
+            ui.columns(2, |c| {
+                c[0].add(
+                    egui::TextEdit::singleline(&mut self.target_password)
+                        .password(true)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(tp_hint),
+                );
+                c[1].add(
+                    egui::TextEdit::singleline(&mut self.contact_label)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(cl_hint),
+                );
+            });
+            ui.add_space(6.0);
+
+            // Pre-connect resolution preset
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                ui.label(
+                    RichText::new(format!("{}:", self.t("resLabel"))).color(TEXT_MUTED),
+                );
+                let prev = self.config.stream_preset;
+                egui::ComboBox::from_id_salt("preconnect_preset")
+                    .width(150.0)
+                    .selected_text(preset_label(&self.lang, self.config.stream_preset))
+                    .show_ui(ui, |ui| {
+                        for p in StreamResolutionPreset::ALL {
+                            ui.selectable_value(
+                                &mut self.config.stream_preset,
+                                p,
+                                preset_label(&self.lang, p),
+                            );
+                        }
+                    });
+                if self.config.stream_preset != prev {
+                    let _ = save_config(&self.config);
+                }
+            });
+            ui.add_space(8.0);
+
+            let connect_btn = ui.add_sized(
+                [ui.available_width(), 38.0],
+                egui::Button::new(
+                    RichText::new(self.t("btnConnectP2P"))
+                        .strong()
+                        .size(14.0)
+                        .color(Color32::WHITE),
+                )
+                .fill(ACCENT)
+                .rounding(Rounding::same(10.0)),
+            );
+            if connect_btn.clicked() {
+                self.start_client_connect(ctx, None);
+            }
+
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(self.t("recentDevices"))
+                    .color(TEXT_MUTED)
+                    .size(12.0),
+            );
+            if self.config.contacts.is_empty() {
+                ui.label(
+                    RichText::new(self.t("recentEmpty"))
+                        .color(TEXT_MUTED)
+                        .size(12.0),
+                );
+            }
+            let mut quick_connect: Option<(String, String)> = None;
+            let mut remove_contact_id: Option<String> = None;
+            for c in &self.config.contacts {
+                list_item_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if styled_small_button(ui, "✕", false, true)
+                                .on_hover_text(self.t("btnDelete"))
+                                .clicked()
+                            {
+                                remove_contact_id = Some(c.device_id.clone());
+                            }
+                            if styled_small_button(ui, &self.t("btnEnter"), true, false).clicked()
+                            {
+                                quick_connect = Some((c.device_id.clone(), c.label.clone()));
+                            }
+                            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                let p_lbl = c.platform.map(|p| p.label()).unwrap_or("p2p");
+                                let badge_w = ui.fonts(|f| {
+                                    f.layout_no_wrap(
+                                        p_lbl.to_string(),
+                                        egui::FontId::proportional(11.5),
+                                        TEXT_MUTED,
+                                    )
+                                    .size()
+                                    .x
+                                }) + 20.0
+                                    + ui.spacing().item_spacing.x;
+                                ui.horizontal(|ui| {
+                                    let max_label_w = (ui.available_width() - badge_w).max(24.0);
+                                    ui.scope(|ui| {
+                                        ui.set_max_width(max_label_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&c.label)
+                                                    .strong()
+                                                    .color(TEXT_MAIN),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    pill_badge(ui, p_lbl, TEXT_MUTED);
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format_device_id(&c.device_id))
+                                            .color(TEXT_MUTED)
+                                            .size(12.0),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                    });
+                });
+            }
+            if let Some(id) = remove_contact_id {
+                self.config.contacts.retain(|c| c.device_id != id);
+                let _ = save_config(&self.config);
+            }
+            if let Some((cid, lbl)) = quick_connect {
+                self.contact_label = lbl;
+                self.start_client_connect(ctx, Some(cid));
+            }
+        });
     }
 
     fn render_modals(&mut self, ctx: &egui::Context) {
         // Incoming Auth Prompt Modal
         if self.auth_prompt.is_some() {
             let mut chosen: Option<AuthDecision> = None;
+            let max_w = (ctx.screen_rect().width() - 32.0).max(300.0);
             egui::Window::new(self.t("incomingTitle"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .default_width(440.0)
+                .max_width(max_w)
                 .frame(modal_frame())
                 .show(ctx, |ui| {
                     if let Some(p) = &self.auth_prompt {
-                        ui.label(
-                            RichText::new(self.tv(
-                                "incomingBody",
-                                &[
-                                    ("name", p.device_name.clone()),
-                                    ("id", format_device_id(&p.device_id)),
-                                ],
-                            ))
-                            .color(TEXT_MAIN),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(self.tv(
+                                    "incomingBody",
+                                    &[
+                                        ("name", p.device_name.clone()),
+                                        ("id", format_device_id(&p.device_id)),
+                                    ],
+                                ))
+                                .color(TEXT_MAIN),
+                            )
+                            .wrap(),
                         );
                         ui.add_space(6.0);
                         ui.label(
@@ -1985,13 +2086,17 @@ impl DirectDeskApp {
                             .strong()
                             .color(GREEN),
                         );
-                        ui.label(
-                            RichText::new(self.tv("keyLabel", &[("fp", p.fingerprint.clone())]))
-                                .color(TEXT_MUTED)
-                                .size(12.0),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(self.tv("keyLabel", &[("fp", p.fingerprint.clone())]))
+                                    .color(TEXT_MUTED)
+                                    .size(12.0),
+                            )
+                            .wrap(),
                         );
                         ui.add_space(12.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                             if styled_button(ui, &self.t("btnAllowOnce"), true).clicked() {
                                 chosen = Some(AuthDecision::Allow);
                             }
@@ -2015,81 +2120,126 @@ impl DirectDeskApp {
 
         // Network & TURN Settings Modal
         if self.show_settings {
+            let mut open = true;
             let mut close_modal = false;
             let mut save_clicked = false;
             let mut check_update_clicked = false;
+            let max_w = (ctx.screen_rect().width() - 32.0).max(320.0);
+            let max_h = (ctx.screen_rect().height() - 90.0).max(260.0);
             egui::Window::new(self.t("networkModalTitle"))
+                .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .default_width(540.0)
-                .min_width(520.0)
+                .max_width(max_w)
                 .frame(modal_frame())
                 .show(ctx, |ui| {
-                    ui.label(RichText::new(self.t("relaysHint")).color(TEXT_MUTED).size(12.0));
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.relays_text)
-                            .desired_rows(4)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(self.t("turnHint")).color(TEXT_MUTED).size(12.0));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.turn_url)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("turn:host:3478"),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.turn_user)
-                                .desired_width(250.0)
-                                .hint_text("Username"),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.turn_pass)
-                                .password(true)
-                                .desired_width(250.0)
-                                .hint_text("Credential"),
-                        );
-                    });
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(self.t("updateManifestHint"))
-                            .color(TEXT_MUTED)
-                            .size(12.0),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.update_url)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("https://api.github.com/repos/.../releases"),
-                    );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if styled_button(ui, &self.t("updateBtnCheck"), false).clicked() {
-                            check_update_clicked = true;
-                        }
-                        if styled_button(ui, &self.t("btnCopyLog"), false).clicked() {
-                            let log = crate::diag_log::read_recent_log(32 * 1024);
-                            write_clipboard_text(&log);
-                            self.show_toast(self.t("toastLogCopied"));
-                        }
-                        if styled_button(ui, &self.t("btnOpenLogFolder"), false).clicked() {
-                            crate::diag_log::open_log_folder();
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if styled_button(ui, &self.t("btnSave"), true).clicked() {
-                                save_clicked = true;
-                            }
-                            if styled_button(ui, &self.t("btnCancel"), false).clicked() {
-                                close_modal = true;
-                            }
+                    ScrollArea::vertical()
+                        .drag_to_scroll(false)
+                        .max_height(max_h)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(self.t("relaysHint"))
+                                    .color(TEXT_MUTED)
+                                    .size(12.0),
+                            );
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.relays_text)
+                                    .desired_rows(4)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(self.t("turnHint"))
+                                    .color(TEXT_MUTED)
+                                    .size(12.0),
+                            );
+                            let turn_srv_lbl = self.t("lblTurnServer");
+                            ui.label(
+                                RichText::new(&turn_srv_lbl)
+                                    .color(TEXT_MUTED)
+                                    .size(11.0),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.turn_url)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("turn:host:3478"),
+                            );
+                            ui.add_space(4.0);
+                            let turn_user_lbl = self.t("lblTurnUser");
+                            let turn_pass_lbl = self.t("lblTurnPass");
+                            ui.columns(2, |cols| {
+                                cols[0].label(
+                                    RichText::new(&turn_user_lbl)
+                                        .color(TEXT_MUTED)
+                                        .size(11.0),
+                                );
+                                cols[0].add(
+                                    egui::TextEdit::singleline(&mut self.turn_user)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text(&turn_user_lbl),
+                                );
+                                cols[1].label(
+                                    RichText::new(&turn_pass_lbl)
+                                        .color(TEXT_MUTED)
+                                        .size(11.0),
+                                );
+                                cols[1].add(
+                                    egui::TextEdit::singleline(&mut self.turn_pass)
+                                        .password(true)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text(&turn_pass_lbl),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(self.t("updateManifestHint"))
+                                    .color(TEXT_MUTED)
+                                    .size(12.0),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.update_url)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("https://api.github.com/repos/.../releases"),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                if styled_button(ui, &self.t("updateBtnCheck"), false).clicked() {
+                                    check_update_clicked = true;
+                                }
+                                if styled_button(ui, &self.t("btnCopyLog"), false).clicked() {
+                                    let log = crate::diag_log::read_recent_log(32 * 1024);
+                                    write_clipboard_text(&log);
+                                    self.show_toast(self.t("toastLogCopied"));
+                                }
+                                if styled_button(ui, &self.t("btnOpenLogFolder"), false).clicked()
+                                {
+                                    crate::diag_log::open_log_folder();
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if styled_button(ui, &self.t("btnSave"), true).clicked() {
+                                            save_clicked = true;
+                                        }
+                                        if styled_button(ui, &self.t("btnCancel"), false).clicked()
+                                        {
+                                            close_modal = true;
+                                        }
+                                    },
+                                );
+                            });
                         });
-                    });
                 });
 
+            if !open {
+                close_modal = true;
+            }
             if check_update_clicked {
                 self.trigger_update_check(true);
             }
@@ -2121,10 +2271,12 @@ impl DirectDeskApp {
                     Some(self.update_url.trim().to_string())
                 };
                 let _ = save_config(&self.config);
+                self.reset_settings_draft();
                 self.show_settings = false;
                 self.show_toast(self.t("toastNetworkUpdated"));
                 self.start_host_listener(ctx);
             } else if close_modal {
+                self.reset_settings_draft();
                 self.show_settings = false;
             }
         }
@@ -2134,6 +2286,7 @@ impl DirectDeskApp {
             let progress = self.update_progress.lock().ok().and_then(|g| *g);
             let mut dismiss = false;
             let mut install = false;
+            let max_w = (ctx.screen_rect().width() - 32.0).max(300.0);
             egui::Window::new(self.tv(
                 "updateAvailableTitle",
                 &[("version", upd.latest_version.clone())],
@@ -2142,16 +2295,20 @@ impl DirectDeskApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .default_width(420.0)
+            .max_width(max_w)
             .frame(modal_frame())
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} (v{} → v{})",
-                        self.t("updateAvailableBody"),
-                        upd.current_version,
-                        upd.latest_version
-                    ))
-                    .color(TEXT_MAIN),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{} (v{} → v{})",
+                            self.t("updateAvailableBody"),
+                            upd.current_version,
+                            upd.latest_version
+                        ))
+                        .color(TEXT_MAIN),
+                    )
+                    .wrap(),
                 );
                 if !upd.notes.is_empty() {
                     ui.add_space(6.0);
@@ -2159,8 +2316,8 @@ impl DirectDeskApp {
                         .drag_to_scroll(false)
                         .max_height(140.0)
                         .show(ui, |ui| {
-                        ui.label(RichText::new(&upd.notes).color(TEXT_MUTED).size(12.0));
-                    });
+                            ui.label(RichText::new(&upd.notes).color(TEXT_MUTED).size(12.0));
+                        });
                 }
                 ui.add_space(10.0);
                 if let Some(pct) = progress {
@@ -2170,7 +2327,8 @@ impl DirectDeskApp {
                             .animate(true),
                     );
                 } else {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                         if styled_button(ui, &self.t("updateBtnOk"), true).clicked() {
                             install = true;
                         }
@@ -2207,6 +2365,39 @@ impl DirectDeskApp {
             }
         }
     }
+
+    fn render_toast_overlay(&self, ctx: &egui::Context) {
+        let Some((msg, _)) = &self.toast else {
+            return;
+        };
+        let is_android_viewer = self
+            .viewer_info
+            .as_ref()
+            .map(|v| v.platform.is_android())
+            .unwrap_or(false);
+        let bottom_offset = if is_android_viewer { -76.0 } else { -24.0 };
+        let max_w = (ctx.screen_rect().width() - 48.0).clamp(240.0, 560.0);
+        egui::Area::new(egui::Id::new("toast_overlay"))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, bottom_offset))
+            .show(ctx, |ui| {
+                Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(19, 27, 46, 244))
+                    .stroke(Stroke::new(1.0_f32, AMBER))
+                    .rounding(Rounding::same(16.0))
+                    .inner_margin(egui::Margin::symmetric(16.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.set_max_width(max_w);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(msg).color(AMBER).strong().size(13.0),
+                            )
+                            .wrap(),
+                        );
+                    });
+            });
+    }
 }
 
 impl eframe::App for DirectDeskApp {
@@ -2218,6 +2409,8 @@ impl eframe::App for DirectDeskApp {
         } else {
             self.render_dashboard(ctx);
         }
+        self.render_modals(ctx);
+        self.render_toast_overlay(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2613,6 +2806,43 @@ fn classify_android_gesture(
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ClipboardShortcutPresence {
+    has_copy: bool,
+    has_cut: bool,
+    has_paste: bool,
+}
+
+fn detect_clipboard_events(events: &[egui::Event]) -> ClipboardShortcutPresence {
+    let mut out = ClipboardShortcutPresence::default();
+    for ev in events {
+        match ev {
+            egui::Event::Copy => out.has_copy = true,
+            egui::Event::Cut => out.has_cut = true,
+            egui::Event::Paste(text) if !text.is_empty() => out.has_paste = true,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn should_skip_duplicate_clipboard_key(
+    presence: ClipboardShortcutPresence,
+    key: Key,
+    physical_key: Option<Key>,
+    pressed: bool,
+    modifiers: egui::Modifiers,
+) -> bool {
+    if !pressed || modifiers.alt || modifiers.shift || !(modifiers.ctrl || modifiers.mac_cmd) {
+        return false;
+    }
+    let effective = physical_key.unwrap_or(key);
+    let matches_key = |target: Key| key == target || effective == target;
+    (presence.has_copy && matches_key(Key::C))
+        || (presence.has_cut && matches_key(Key::X))
+        || (presence.has_paste && matches_key(Key::V))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2693,5 +2923,101 @@ mod tests {
             }
             other => panic!("unexpected packet: {other:?}"),
         }
+    }
+
+    #[test]
+    fn paste_deduplicates_same_frame_ctrl_v_key_event() {
+        let events = vec![
+            egui::Event::Paste("hello world".to_string()),
+            egui::Event::Key {
+                key: Key::V,
+                physical_key: Some(Key::V),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            },
+        ];
+        let presence = detect_clipboard_events(&events);
+        assert!(presence.has_paste);
+        assert!(!presence.has_copy);
+        assert!(!presence.has_cut);
+
+        assert!(should_skip_duplicate_clipboard_key(
+            presence,
+            Key::V,
+            Some(Key::V),
+            true,
+            egui::Modifiers::CTRL,
+        ));
+        assert!(!should_skip_duplicate_clipboard_key(
+            presence,
+            Key::V,
+            Some(Key::V),
+            false,
+            egui::Modifiers::CTRL,
+        ));
+        assert!(!should_skip_duplicate_clipboard_key(
+            presence,
+            Key::V,
+            Some(Key::V),
+            true,
+            egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+        ));
+        assert!(!should_skip_duplicate_clipboard_key(
+            presence,
+            Key::A,
+            Some(Key::A),
+            true,
+            egui::Modifiers::CTRL,
+        ));
+    }
+
+    #[test]
+    fn paste_deduplicates_non_latin_key_with_physical_v() {
+        let events = vec![egui::Event::Paste("тест".to_string())];
+        let presence = detect_clipboard_events(&events);
+        assert!(should_skip_duplicate_clipboard_key(
+            presence,
+            Key::M,
+            Some(Key::V),
+            true,
+            egui::Modifiers::CTRL,
+        ));
+    }
+
+    #[test]
+    fn empty_paste_does_not_suppress_ctrl_v() {
+        let events = vec![egui::Event::Paste(String::new())];
+        let presence = detect_clipboard_events(&events);
+        assert!(!presence.has_paste);
+        assert!(!should_skip_duplicate_clipboard_key(
+            presence,
+            Key::V,
+            Some(Key::V),
+            true,
+            egui::Modifiers::CTRL,
+        ));
+    }
+
+    #[test]
+    fn copy_and_cut_deduplicate_same_frame_ctrl_and_cmd_keys() {
+        let events = vec![egui::Event::Copy, egui::Event::Cut];
+        let presence = detect_clipboard_events(&events);
+        assert!(presence.has_copy);
+        assert!(presence.has_cut);
+        assert!(should_skip_duplicate_clipboard_key(
+            presence,
+            Key::C,
+            Some(Key::C),
+            true,
+            egui::Modifiers::CTRL,
+        ));
+        assert!(should_skip_duplicate_clipboard_key(
+            presence,
+            Key::X,
+            Some(Key::X),
+            true,
+            egui::Modifiers::MAC_CMD,
+        ));
     }
 }

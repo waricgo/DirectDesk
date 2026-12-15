@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::fd::IntoRawFd;
 use std::os::unix::process::CommandExt;
@@ -22,8 +22,14 @@ use x11rb::rust_connection::RustConnection;
 pub use crate::audio_cpal::{run_host_audio_loop, spawn_client_audio_player};
 pub use crate::codec_openh264::{H264Decoder, H264Encoder};
 use crate::config::{load_or_init_config, update_wayland_restore_token};
-use crate::media_types::{CapturedBgra, HostMouseArbitrator, MonitorDescriptor, MouseArbitration};
+use crate::media_types::{
+    build_x11_keysym_table, clamp_pointer_to_bounds, clamp_x11_capture_rect,
+    lookup_x11_keysym_for_group, validate_x11_bgra_reply, CapturedBgra, HostMouseArbitrator,
+    MonitorDescriptor, MouseArbitration, X11KeysymMatch,
+};
 use crate::protocol::PlatformKind;
+
+const X11_SHIFT_LEFT_KC: u8 = 50;
 
 static CONTROL_AUTHORIZED: AtomicBool = AtomicBool::new(false);
 static SELECTED_DISPLAY_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -31,6 +37,17 @@ static CLIPBOARD_HOLDER: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock:
 static WAYLAND_STATE: OnceLock<Mutex<Option<WaylandHandle>>> = OnceLock::new();
 static LAST_CAPTURE_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static MOUSE_ARBITRATOR: OnceLock<Mutex<HostMouseArbitrator>> = OnceLock::new();
+static ACTIVE_SHORTCUT_MODS: OnceLock<Mutex<HashMap<String, (bool, bool, bool, bool)>>> =
+    OnceLock::new();
+static HELD_MOD_EVDEV: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+
+fn active_shortcut_mods() -> &'static Mutex<HashMap<String, (bool, bool, bool, bool)>> {
+    ACTIVE_SHORTCUT_MODS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn held_mod_evdev() -> &'static Mutex<HashSet<i32>> {
+    HELD_MOD_EVDEV.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 fn mouse_arbitrator() -> &'static Mutex<HostMouseArbitrator> {
     MOUSE_ARBITRATOR.get_or_init(|| Mutex::new(HostMouseArbitrator::new()))
@@ -95,6 +112,31 @@ pub fn set_control_authorized(authorized: bool) {
     if !authorized {
         if let Ok(mut arb) = mouse_arbitrator().lock() {
             arb.reset();
+        }
+        if let Ok(mut map) = active_shortcut_mods().lock() {
+            map.clear();
+        }
+        let dangling: Vec<i32> = held_mod_evdev()
+            .lock()
+            .map(|mut s| s.drain().collect())
+            .unwrap_or_default();
+        if !dangling.is_empty() {
+            if let Some(wh) = active_wayland_handle() {
+                for kc in dangling {
+                    let _ = wh.input_tx.send(WaylandCmd::KeyCode {
+                        evdev_code: kc,
+                        down: false,
+                    });
+                }
+            } else if let Ok(guard) = x11_conn().lock() {
+                if let Some((conn, root, _, _)) = guard.as_ref() {
+                    for kc in dangling {
+                        let x11_kc = (kc + 8) as u8;
+                        let _ = conn.xtest_fake_input(3, x11_kc, x11rb::CURRENT_TIME, *root, 0, 0, 0);
+                    }
+                    let _ = conn.flush();
+                }
+            }
         }
     }
 }
@@ -266,35 +308,43 @@ pub fn compute_span_bounds() -> Option<(i32, i32, i32, i32)> {
     }
 }
 
-fn spawn_gst_pipewire_reader(
+fn spawn_gst_process(
     raw_fd: i32,
     node_id: u32,
     sw: u32,
     sh: u32,
-    latest_frame: Arc<Mutex<Option<CapturedBgra>>>,
-    frame_seq: Arc<AtomicU64>,
-    shutdown: Arc<AtomicBool>,
-) -> Result<(), String> {
+    always_copy: bool,
+) -> Result<Child, String> {
+    let fd_arg = format!("fd={raw_fd}");
+    let path_arg = format!("path={node_id}");
+    let caps_arg = format!("video/x-raw,format=BGRA,width={sw},height={sh}");
+    let mut args = vec![
+        "-q".to_string(),
+        "pipewiresrc".to_string(),
+        fd_arg,
+        path_arg,
+        "do-timestamp=true".to_string(),
+    ];
+    if always_copy {
+        args.push("always-copy=true".to_string());
+    }
+    args.extend([
+        "!".to_string(),
+        "videoconvert".to_string(),
+        "!".to_string(),
+        "videoscale".to_string(),
+        "!".to_string(),
+        caps_arg,
+        "!".to_string(),
+        "fdsink".to_string(),
+        "fd=1".to_string(),
+    ]);
+
     let mut gst_cmd = Command::new("gst-launch-1.0");
     gst_cmd
-        .args([
-            "-q",
-            "pipewiresrc",
-            &format!("fd={raw_fd}"),
-            &format!("path={node_id}"),
-            "do-timestamp=true",
-            "!",
-            "videoconvert",
-            "!",
-            "videoscale",
-            "!",
-            &format!("video/x-raw,format=BGRA,width={sw},height={sh}"),
-            "!",
-            "fdsink",
-            "fd=1",
-        ])
+        .args(&args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     unsafe {
         gst_cmd.pre_exec(move || {
             let flags = libc::fcntl(raw_fd, libc::F_GETFD);
@@ -307,34 +357,157 @@ fn spawn_gst_pipewire_reader(
 
     let spawn_res = gst_cmd.spawn();
     unsafe { libc::close(raw_fd) };
-    let mut child: Child =
-        spawn_res.map_err(|e| format!("spawn gst-launch-1.0 failed: {e}"))?;
+    spawn_res.map_err(|e| format!("spawn gst-launch-1.0 failed: {e}"))
+}
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "gst-launch stdout missing".to_string())?;
+fn spawn_gst_stderr_tail_reader(
+    stderr_opt: Option<std::process::ChildStderr>,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let Some(mut stderr) = stderr_opt else {
+            return String::new();
+        };
+        let mut collected: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 512];
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            collected.extend_from_slice(&buf[..n]);
+            if collected.len() > 2048 {
+                let drop_n = collected.len() - 1024;
+                collected.drain(..drop_n);
+            }
+        }
+        let tail_start = collected.len().saturating_sub(512);
+        let s = String::from_utf8_lossy(&collected[tail_start..]);
+        s.replace(['\r', '\n'], " ").trim().to_string()
+    })
+}
+
+fn spawn_gst_pipewire_reader(
+    raw_fd: i32,
+    node_id: u32,
+    sw: u32,
+    sh: u32,
+    latest_frame: Arc<Mutex<Option<CapturedBgra>>>,
+    frame_seq: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut backup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    let mut child = match spawn_gst_process(raw_fd, node_id, sw, sh, false) {
+        Ok(c) => c,
+        Err(e) => {
+            if backup_fd >= 0 {
+                unsafe { libc::close(backup_fd) };
+            }
+            return Err(e);
+        }
+    };
+
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            if backup_fd >= 0 {
+                unsafe { libc::close(backup_fd) };
+            }
+            return Err("gst-launch stdout missing".to_string());
+        }
+    };
+    let mut stderr_handle = spawn_gst_stderr_tail_reader(child.stderr.take());
+
     std::thread::spawn(move || {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let frame_bytes = (sw as usize) * (sh as usize) * 4;
             let mut frame_buf = vec![0u8; frame_bytes];
-            while !shutdown.load(Ordering::SeqCst) {
-                if stdout.read_exact(&mut frame_buf).is_err() {
+            let mut always_copy = false;
+            let mut emitted_frames = 0u64;
+
+            loop {
+                while !shutdown.load(Ordering::SeqCst) {
+                    if stdout.read_exact(&mut frame_buf).is_err() {
+                        break;
+                    }
+                    emitted_frames += 1;
+                    if emitted_frames == 1 && backup_fd >= 0 {
+                        unsafe { libc::close(backup_fd) };
+                        backup_fd = -1;
+                    }
+                    if let Ok(mut g) = latest_frame.lock() {
+                        *g = Some(CapturedBgra {
+                            width: sw,
+                            height: sh,
+                            stride: (sw as usize) * 4,
+                            data: frame_buf.clone(),
+                            is_duplicate: false,
+                        });
+                        frame_seq.fetch_add(1, Ordering::Release);
+                    }
+                }
+
+                let _ = child.kill();
+                let status = child.wait().ok();
+                let stderr_tail = stderr_handle.join().unwrap_or_default();
+
+                if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                if let Ok(mut g) = latest_frame.lock() {
-                    *g = Some(CapturedBgra {
-                        width: sw,
-                        height: sh,
-                        stride: (sw as usize) * 4,
-                        data: frame_buf.clone(),
-                        is_duplicate: false,
-                    });
-                    frame_seq.fetch_add(1, Ordering::Release);
+
+                crate::diag_log::log_line(
+                    "HOST",
+                    &format!(
+                        "gst_pipewire_exit frames={emitted_frames} always_copy={always_copy} status={status:?} stderr={stderr_tail}"
+                    ),
+                );
+
+                // Retry once with always-copy=true if DMA-BUF caps failed with 0 frames
+                if emitted_frames == 0 && !always_copy && backup_fd >= 0 {
+                    always_copy = true;
+                    let retry_fd = backup_fd;
+                    backup_fd = -1;
+                    match spawn_gst_process(retry_fd, node_id, sw, sh, true) {
+                        Ok(mut next_child) => {
+                            if let Some(next_out) = next_child.stdout.take() {
+                                stderr_handle =
+                                    spawn_gst_stderr_tail_reader(next_child.stderr.take());
+                                stdout = next_out;
+                                child = next_child;
+                                continue;
+                            } else {
+                                let _ = next_child.kill();
+                                let _ = next_child.wait();
+                                set_last_capture_error(Some(
+                                    "Wayland PipeWire retry stdout missing".to_string(),
+                                ));
+                                shutdown.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            set_last_capture_error(Some(format!(
+                                "Wayland PipeWire retry failed: {e}"
+                            )));
+                            shutdown.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
                 }
+
+                let err_msg = if stderr_tail.is_empty() {
+                    format!("Wayland PipeWire capture exited unexpectedly (frames={emitted_frames})")
+                } else {
+                    format!("Wayland PipeWire capture error: {stderr_tail}")
+                };
+                set_last_capture_error(Some(err_msg));
+                shutdown.store(true, Ordering::SeqCst);
+                break;
             }
-            let _ = child.kill();
-            let _ = child.wait();
+
+            if backup_fd >= 0 {
+                unsafe { libc::close(backup_fd) };
+            }
         }));
     });
     Ok(())
@@ -359,7 +532,7 @@ async fn run_remote_desktop_portal_attempt(
     let session = rd
         .create_session(Default::default())
         .await
-        .map_err(|e| format!("create_session: {e}"))?;
+        .map_err(|e| format!("Wayland portal create_session: {e}"))?;
 
     let mut dev_opts = ashpd::desktop::remote_desktop::SelectDevicesOptions::default()
         .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
@@ -371,9 +544,9 @@ async fn run_remote_desktop_portal_attempt(
     }
     rd.select_devices(&session, dev_opts)
         .await
-        .map_err(|e| format!("select_devices: {e}"))?
+        .map_err(|e| format!("Wayland portal select_devices: {e}"))?
         .response()
-        .map_err(|e| format!("select_devices resp: {e}"))?;
+        .map_err(|e| format!("Wayland portal select_devices resp: {e}"))?;
 
     // Per XDG Desktop Portal v2 spec, persistence (persist_mode / restore_token) for combined
     // RemoteDesktop + ScreenCast sessions MUST only be set on RemoteDesktop.SelectDevices,
@@ -384,16 +557,16 @@ async fn run_remote_desktop_portal_attempt(
         .set_multiple(false);
     sc.select_sources(&session, sc_opts)
         .await
-        .map_err(|e| format!("select_sources: {e}"))?
+        .map_err(|e| format!("Wayland portal select_sources: {e}"))?
         .response()
-        .map_err(|e| format!("select_sources resp: {e}"))?;
+        .map_err(|e| format!("Wayland portal select_sources resp: {e}"))?;
 
     let selected = rd
         .start(&session, None, Default::default())
         .await
-        .map_err(|e| format!("remote_desktop start: {e}"))?
+        .map_err(|e| format!("Wayland portal remote_desktop start: {e}"))?
         .response()
-        .map_err(|e| format!("remote_desktop start resp: {e}"))?;
+        .map_err(|e| format!("Wayland portal remote_desktop start resp: {e}"))?;
 
     let devices = selected.devices();
     let has_pointer = devices.contains(DeviceType::POINTER);
@@ -443,7 +616,7 @@ async fn run_remote_desktop_portal_attempt(
     let pw_fd = sc
         .open_pipe_wire_remote(&session, Default::default())
         .await
-        .map_err(|e| format!("open_pipe_wire_remote: {e}"))?;
+        .map_err(|e| format!("Wayland portal open_pipe_wire_remote: {e}"))?;
     let raw_fd = pw_fd.into_raw_fd();
 
     spawn_gst_pipewire_reader(
@@ -529,11 +702,11 @@ async fn run_screencast_only_portal(
 ) -> Result<(), String> {
     let sc = Screencast::new()
         .await
-        .map_err(|e| format!("Screencast portal unavailable: {e}"))?;
+        .map_err(|e| format!("Wayland screencast portal unavailable: {e}"))?;
     let session = sc
         .create_session(Default::default())
         .await
-        .map_err(|e| format!("screencast create_session: {e}"))?;
+        .map_err(|e| format!("Wayland screencast create_session: {e}"))?;
 
     let sc_opts = ashpd::desktop::screencast::SelectSourcesOptions::default()
         .set_sources(SourceType::MONITOR)
@@ -542,16 +715,16 @@ async fn run_screencast_only_portal(
         .set_persist_mode(PersistMode::DoNot);
     sc.select_sources(&session, sc_opts)
         .await
-        .map_err(|e| format!("screencast select_sources: {e}"))?
+        .map_err(|e| format!("Wayland screencast select_sources: {e}"))?
         .response()
-        .map_err(|e| format!("screencast select_sources resp: {e}"))?;
+        .map_err(|e| format!("Wayland screencast select_sources resp: {e}"))?;
 
     let selected = sc
         .start(&session, None, Default::default())
         .await
-        .map_err(|e| format!("screencast start: {e}"))?
+        .map_err(|e| format!("Wayland screencast start: {e}"))?
         .response()
-        .map_err(|e| format!("screencast start resp: {e}"))?;
+        .map_err(|e| format!("Wayland screencast start resp: {e}"))?;
 
     let stream = selected
         .streams()
@@ -571,7 +744,7 @@ async fn run_screencast_only_portal(
     let pw_fd = sc
         .open_pipe_wire_remote(&session, Default::default())
         .await
-        .map_err(|e| format!("screencast open_pipe_wire_remote: {e}"))?;
+        .map_err(|e| format!("Wayland screencast open_pipe_wire_remote: {e}"))?;
     let raw_fd = pw_fd.into_raw_fd();
 
     spawn_gst_pipewire_reader(
@@ -705,6 +878,7 @@ fn ensure_wayland_session_started() -> Result<WaylandHandle, String> {
             Ok(handle)
         }
         Ok(Err(e)) => {
+            crate::diag_log::log_line("HOST", &format!("wayland_portal_err={e}"));
             if let Ok(mut guard) = lock.lock() {
                 if let Some(wh) = guard.take() {
                     wh.shutdown.store(true, Ordering::SeqCst);
@@ -713,6 +887,7 @@ fn ensure_wayland_session_started() -> Result<WaylandHandle, String> {
             Err(e)
         }
         Err(_) => {
+            crate::diag_log::log_line("HOST", "wayland_portal_timeout_60s");
             if let Ok(mut guard) = lock.lock() {
                 if let Some(wh) = guard.take() {
                     wh.shutdown.store(true, Ordering::SeqCst);
@@ -723,11 +898,25 @@ fn ensure_wayland_session_started() -> Result<WaylandHandle, String> {
     }
 }
 
+fn connect_x11_capture() -> Option<(RustConnection, xproto::Window, (u16, u16))> {
+    let (conn, sn) = x11rb::connect(None).ok()?;
+    let screen = &conn.setup().roots[sn];
+    let root = screen.root;
+    let fallback_dims = (screen.width_in_pixels.max(1), screen.height_in_pixels.max(1));
+    let dims = conn
+        .get_geometry(root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|g| (g.width.max(1), g.height.max(1)))
+        .unwrap_or(fallback_dims);
+    Some((conn, root, dims))
+}
+
 pub struct ScreenCapturer {
     monitor: MonitorDescriptor,
     wayland: Option<WaylandHandle>,
     last_wayland_seq: u64,
-    x11: Option<(RustConnection, xproto::Window)>,
+    x11: Option<(RustConnection, xproto::Window, (u16, u16))>,
 }
 
 impl ScreenCapturer {
@@ -741,10 +930,7 @@ impl ScreenCapturer {
                 }
             }
         } else {
-            let x11_conn = x11rb::connect(None).ok().map(|(c, sn)| {
-                let root = c.setup().roots[sn].root;
-                (c, root)
-            });
+            let x11_conn = connect_x11_capture();
             if x11_conn.is_none() {
                 set_last_capture_error(Some("Failed to connect to X11 display".to_string()));
             }
@@ -760,6 +946,11 @@ impl ScreenCapturer {
 
     pub fn switch_monitor(&mut self, monitor: MonitorDescriptor) {
         self.monitor = monitor;
+        if let Some((conn, root, dims)) = &mut self.x11 {
+            if let Ok(Ok(geom)) = conn.get_geometry(*root).map(|c| c.reply()) {
+                *dims = (geom.width.max(1), geom.height.max(1));
+            }
+        }
     }
 
     pub fn capture_bgra(&mut self, _timeout_ms: u32) -> Result<CapturedBgra, String> {
@@ -780,30 +971,60 @@ impl ScreenCapturer {
             return Err("Wayland screen-share session closed".to_string());
         }
 
-        if let Some((conn, root)) = &self.x11 {
-            let w = self.monitor.width.clamp(1, i16::MAX as i32) as u16;
-            let h = self.monitor.height.clamp(1, i16::MAX as i32) as u16;
-            let reply = conn
-                .get_image(
-                    ImageFormat::Z_PIXMAP,
-                    *root,
-                    self.monitor.x as i16,
-                    self.monitor.y as i16,
-                    w,
-                    h,
-                    !0,
-                )
-                .map_err(|e| format!("X11 GetImage send failed: {e}"))?
-                .reply()
-                .map_err(|e| format!("X11 GetImage reply failed: {e}"))?;
+        if self.x11.is_none() && !is_wayland_session() {
+            self.x11 = connect_x11_capture();
+        }
 
-            return Ok(CapturedBgra {
-                width: w as u32,
-                height: h as u32,
-                stride: (w as usize) * 4,
-                data: reply.data,
-                is_duplicate: false,
-            });
+        if self.x11.is_some() {
+            for attempt in 0..2 {
+                let Some((conn, root, root_dims)) = &mut self.x11 else {
+                    break;
+                };
+                if attempt == 1 {
+                    if let Ok(Ok(geom)) = conn.get_geometry(*root).map(|c| c.reply()) {
+                        *root_dims = (geom.width.max(1), geom.height.max(1));
+                    }
+                }
+                let Some((rx, ry, rw, rh)) = clamp_x11_capture_rect(
+                    self.monitor.x,
+                    self.monitor.y,
+                    self.monitor.width,
+                    self.monitor.height,
+                    root_dims.0,
+                    root_dims.1,
+                ) else {
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err("X11 monitor rectangle outside root window bounds".to_string());
+                };
+
+                match conn
+                    .get_image(ImageFormat::Z_PIXMAP, *root, rx, ry, rw, rh, !0)
+                    .map_err(|e| format!("X11 GetImage send failed: {e}"))
+                    .and_then(|c| c.reply().map_err(|e| format!("X11 GetImage reply failed: {e}")))
+                {
+                    Ok(reply) => {
+                        let stride =
+                            validate_x11_bgra_reply(reply.depth, reply.data.len(), rw, rh)?;
+                        return Ok(CapturedBgra {
+                            width: rw as u32,
+                            height: rh as u32,
+                            stride,
+                            data: reply.data,
+                            is_duplicate: false,
+                        });
+                    }
+                    Err(e) if attempt == 0 => {
+                        crate::diag_log::log_line("HOST", &format!("x11_capture_reconnect err={e}"));
+                        self.x11 = connect_x11_capture();
+                        if self.x11.is_none() {
+                            return Err(e);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
 
         Err("No Linux display capture backend available".to_string())
@@ -824,36 +1045,40 @@ fn active_wayland_handle() -> Option<WaylandHandle> {
     }
 }
 
-fn x11_conn() -> &'static Mutex<Option<(RustConnection, xproto::Window, HashMap<u32, u8>)>> {
-    static CONN: OnceLock<Mutex<Option<(RustConnection, xproto::Window, HashMap<u32, u8>)>>> =
-        OnceLock::new();
-    CONN.get_or_init(|| {
-        let init = x11rb::connect(None).ok().map(|(conn, sn)| {
-            let root = conn.setup().roots[sn].root;
-            let min_kc = conn.setup().min_keycode;
-            let max_kc = conn.setup().max_keycode;
-            let mut keysym_map = HashMap::new();
-            if let Ok(cookie) =
-                conn.get_keyboard_mapping(min_kc, max_kc.wrapping_sub(min_kc).saturating_add(1))
-            {
-                if let Ok(reply) = cookie.reply() {
-                    let per = reply.keysyms_per_keycode as usize;
-                    if per > 0 {
-                        for (idx, chunk) in reply.keysyms.chunks(per).enumerate() {
-                            let kc = min_kc.saturating_add(idx as u8);
-                            for &sym in chunk.iter().take(2) {
-                                if sym != 0 {
-                                    keysym_map.entry(sym).or_insert(kc);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            (conn, root, keysym_map)
-        });
-        Mutex::new(init)
-    })
+type X11InputConn = (
+    RustConnection,
+    xproto::Window,
+    (u16, u16),
+    HashMap<u32, Vec<X11KeysymMatch>>,
+);
+
+fn connect_x11_input() -> Option<X11InputConn> {
+    let (conn, sn) = x11rb::connect(None).ok()?;
+    let screen = &conn.setup().roots[sn];
+    let root = screen.root;
+    let fallback_dims = (screen.width_in_pixels.max(1), screen.height_in_pixels.max(1));
+    let dims = conn
+        .get_geometry(root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|g| (g.width.max(1), g.height.max(1)))
+        .unwrap_or(fallback_dims);
+    let min_kc = conn.setup().min_keycode;
+    let max_kc = conn.setup().max_keycode;
+    let mut keysym_map = HashMap::new();
+    if let Ok(cookie) =
+        conn.get_keyboard_mapping(min_kc, max_kc.wrapping_sub(min_kc).saturating_add(1))
+    {
+        if let Ok(reply) = cookie.reply() {
+            keysym_map = build_x11_keysym_table(min_kc, reply.keysyms_per_keycode, &reply.keysyms);
+        }
+    }
+    Some((conn, root, dims, keysym_map))
+}
+
+fn x11_conn() -> &'static Mutex<Option<X11InputConn>> {
+    static CONN: OnceLock<Mutex<Option<X11InputConn>>> = OnceLock::new();
+    CONN.get_or_init(|| Mutex::new(connect_x11_input()))
 }
 
 pub fn inject_mouse_move(x_norm: f64, y_norm: f64) {
@@ -865,10 +1090,22 @@ pub fn inject_mouse_move(x_norm: f64, y_norm: f64) {
         return;
     }
     let mon = get_selected_monitor();
-    let ax = (mon.x as f64 + x_norm.clamp(0.0, 1.0) * (mon.width - 1).max(1) as f64).round() as i16;
-    let ay = (mon.y as f64 + y_norm.clamp(0.0, 1.0) * (mon.height - 1).max(1) as f64).round() as i16;
-    if let Ok(guard) = x11_conn().lock() {
-        if let Some((conn, root, _)) = guard.as_ref() {
+    if let Ok(mut guard) = x11_conn().lock() {
+        if guard.is_none() {
+            *guard = connect_x11_input();
+        }
+        if let Some((conn, root, dims, _)) = guard.as_ref() {
+            let (px, py) = clamp_pointer_to_bounds(
+                x_norm,
+                y_norm,
+                mon.x,
+                mon.y,
+                mon.width,
+                mon.height,
+                Some((0, 0, dims.0 as i32, dims.1 as i32)),
+            );
+            let ax = px.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let ay = py.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
             let actual = conn
                 .query_pointer(*root)
                 .ok()
@@ -884,7 +1121,9 @@ pub fn inject_mouse_move(x_norm: f64, y_norm: f64) {
                 return;
             }
             let _ = conn.xtest_fake_input(6, 0, x11rb::CURRENT_TIME, *root, ax, ay, 0);
-            let _ = conn.flush();
+            if conn.flush().is_err() {
+                *guard = None;
+            }
         }
     }
 }
@@ -904,16 +1143,28 @@ pub fn inject_mouse_button(button: &str, down: bool, x_norm: f64, y_norm: f64) {
         return;
     }
     let mon = get_selected_monitor();
-    let ax = (mon.x as f64 + x_norm.clamp(0.0, 1.0) * (mon.width - 1).max(1) as f64).round() as i16;
-    let ay = (mon.y as f64 + y_norm.clamp(0.0, 1.0) * (mon.height - 1).max(1) as f64).round() as i16;
     let xbtn = match button {
         "middle" => 2u8,
         "right" => 3u8,
         _ => 1u8,
     };
     let ev_type = if down { 4u8 } else { 5u8 };
-    if let Ok(guard) = x11_conn().lock() {
-        if let Some((conn, root, _)) = guard.as_ref() {
+    if let Ok(mut guard) = x11_conn().lock() {
+        if guard.is_none() {
+            *guard = connect_x11_input();
+        }
+        if let Some((conn, root, dims, _)) = guard.as_ref() {
+            let (px, py) = clamp_pointer_to_bounds(
+                x_norm,
+                y_norm,
+                mon.x,
+                mon.y,
+                mon.width,
+                mon.height,
+                Some((0, 0, dims.0 as i32, dims.1 as i32)),
+            );
+            let ax = px.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let ay = py.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
             let actual = conn
                 .query_pointer(*root)
                 .ok()
@@ -932,7 +1183,9 @@ pub fn inject_mouse_button(button: &str, down: bool, x_norm: f64, y_norm: f64) {
                 let _ = conn.xtest_fake_input(6, 0, x11rb::CURRENT_TIME, *root, ax, ay, 0);
             }
             let _ = conn.xtest_fake_input(ev_type, xbtn, x11rb::CURRENT_TIME, *root, 0, 0, 0);
-            let _ = conn.flush();
+            if conn.flush().is_err() {
+                *guard = None;
+            }
         }
     }
 }
@@ -958,8 +1211,11 @@ pub fn inject_mouse_wheel(delta_x: f64, delta_y: f64) {
         }
         return;
     }
-    if let Ok(guard) = x11_conn().lock() {
-        if let Some((conn, root, _)) = guard.as_ref() {
+    if let Ok(mut guard) = x11_conn().lock() {
+        if guard.is_none() {
+            *guard = connect_x11_input();
+        }
+        if let Some((conn, root, _, _)) = guard.as_ref() {
             let actual = conn
                 .query_pointer(*root)
                 .ok()
@@ -982,7 +1238,9 @@ pub fn inject_mouse_wheel(delta_x: f64, delta_y: f64) {
                 let _ = conn.xtest_fake_input(4, btn, x11rb::CURRENT_TIME, *root, 0, 0, 0);
                 let _ = conn.xtest_fake_input(5, btn, x11rb::CURRENT_TIME, *root, 0, 0, 0);
             }
-            let _ = conn.flush();
+            if conn.flush().is_err() {
+                *guard = None;
+            }
         }
     }
 }
@@ -1078,6 +1336,44 @@ fn dom_code_to_evdev(code: &str) -> Option<i32> {
     })
 }
 
+fn is_modifier_code(code: &str) -> bool {
+    matches!(
+        code,
+        "ControlLeft"
+            | "ControlRight"
+            | "AltLeft"
+            | "AltRight"
+            | "ShiftLeft"
+            | "ShiftRight"
+            | "MetaLeft"
+            | "MetaRight"
+    )
+}
+
+fn resolve_effective_key_mods(
+    shortcuts: &mut HashMap<String, (bool, bool, bool, bool)>,
+    code: &str,
+    down: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    meta: bool,
+) -> (bool, bool, bool, bool) {
+    if is_modifier_code(code) {
+        return (false, false, false, false);
+    }
+    if down {
+        if ctrl || alt || meta {
+            shortcuts.insert(code.to_string(), (ctrl, alt, shift, meta));
+        }
+        (ctrl, alt, shift, meta)
+    } else if let Some((pc, pa, ps, pm)) = shortcuts.remove(code) {
+        (ctrl || pc, alt || pa, shift || ps, meta || pm)
+    } else {
+        (ctrl, alt, shift, meta)
+    }
+}
+
 pub fn inject_key_event(
     code: &str,
     key: &str,
@@ -1090,8 +1386,14 @@ pub fn inject_key_event(
     if !is_control_authorized() {
         return;
     }
-    let has_shortcut_mod = ctrl || alt || meta;
-    if !has_shortcut_mod && key.chars().count() == 1 {
+    let is_mod_key = is_modifier_code(code);
+    let (eff_ctrl, eff_alt, eff_shift, eff_meta) = active_shortcut_mods()
+        .lock()
+        .map(|mut map| resolve_effective_key_mods(&mut map, code, down, ctrl, alt, shift, meta))
+        .unwrap_or((ctrl, alt, shift, meta));
+
+    let has_shortcut_mod = eff_ctrl || eff_alt || eff_meta;
+    if !is_mod_key && !has_shortcut_mod && key.chars().count() == 1 {
         if down {
             inject_text(key);
         }
@@ -1100,30 +1402,37 @@ pub fn inject_key_event(
     let Some(evdev_code) = dom_code_to_evdev(code) else {
         return;
     };
-    let is_mod_key = matches!(
-        code,
-        "ControlLeft"
-            | "ControlRight"
-            | "AltLeft"
-            | "AltRight"
-            | "ShiftLeft"
-            | "ShiftRight"
-            | "MetaLeft"
-            | "MetaRight"
-    );
     let mut mod_evdev: Vec<i32> = Vec::new();
     if !is_mod_key {
-        if ctrl {
+        if eff_ctrl {
             mod_evdev.push(29);
         }
-        if alt {
+        if eff_alt {
             mod_evdev.push(56);
         }
-        if shift {
+        if eff_shift {
             mod_evdev.push(42);
         }
-        if meta {
+        if eff_meta {
             mod_evdev.push(125);
+        }
+    }
+
+    if let Ok(mut held) = held_mod_evdev().lock() {
+        if is_mod_key {
+            if down {
+                held.insert(evdev_code);
+            } else {
+                held.remove(&evdev_code);
+            }
+        } else if down {
+            for &mc in &mod_evdev {
+                held.insert(mc);
+            }
+        } else {
+            for &mc in &mod_evdev {
+                held.remove(&mc);
+            }
         }
     }
 
@@ -1149,15 +1458,20 @@ pub fn inject_key_event(
         }
         return;
     }
-    if let Ok(guard) = x11_conn().lock() {
-        if let Some((conn, root, _)) = guard.as_ref() {
+    if let Ok(mut guard) = x11_conn().lock() {
+        if guard.is_none() {
+            *guard = connect_x11_input();
+        }
+        if let Some((conn, root, _, _)) = guard.as_ref() {
             for (kc, kd) in seq {
                 let x11_kc = (kc + 8) as u8;
                 let ev_type = if kd { 2u8 } else { 3u8 };
                 let _ =
                     conn.xtest_fake_input(ev_type, x11_kc, x11rb::CURRENT_TIME, *root, 0, 0, 0);
             }
-            let _ = conn.flush();
+            if conn.flush().is_err() {
+                *guard = None;
+            }
         }
     }
 }
@@ -1261,6 +1575,53 @@ fn unicode_to_xkb_keysym(ch: char) -> i32 {
     }
 }
 
+fn flush_x11_unmapped_text(conn: &RustConnection, root: xproto::Window, buf: &mut String) {
+    if buf.is_empty() {
+        return;
+    }
+    let _ = conn.flush();
+    let xdotool_ok = Command::new("xdotool")
+        .args(["type", "--clearmodifiers", "--delay", "0", "--", buf])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !xdotool_ok {
+        for ch in buf.chars() {
+            if let Some((evdev_code, needs_shift)) = ascii_to_evdev(ch) {
+                let kc = (evdev_code + 8) as u8;
+                if needs_shift {
+                    let _ = conn.xtest_fake_input(
+                        2,
+                        X11_SHIFT_LEFT_KC,
+                        x11rb::CURRENT_TIME,
+                        root,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+                let _ = conn.xtest_fake_input(2, kc, x11rb::CURRENT_TIME, root, 0, 0, 0);
+                let _ = conn.xtest_fake_input(3, kc, x11rb::CURRENT_TIME, root, 0, 0, 0);
+                if needs_shift {
+                    let _ = conn.xtest_fake_input(
+                        3,
+                        X11_SHIFT_LEFT_KC,
+                        x11rb::CURRENT_TIME,
+                        root,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+            }
+        }
+        let _ = conn.flush();
+    }
+    buf.clear();
+}
+
 pub fn inject_text(text: &str) {
     if !is_control_authorized() || text.is_empty() {
         return;
@@ -1302,16 +1663,55 @@ pub fn inject_text(text: &str) {
         }
         return;
     }
-    if let Ok(guard) = x11_conn().lock() {
-        if let Some((conn, root, keysyms)) = guard.as_ref() {
+    if let Ok(mut guard) = x11_conn().lock() {
+        if guard.is_none() {
+            *guard = connect_x11_input();
+        }
+        if let Some((conn, root, _, keysyms)) = guard.as_ref() {
+            let active_group = conn
+                .query_pointer(*root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| ((u16::from(r.mask) >> 13) & 0x03) as usize)
+                .unwrap_or(0);
+            let mut unmapped_buf = String::new();
             for ch in text.chars() {
                 let sym = unicode_to_xkb_keysym(ch) as u32;
-                if let Some(&kc) = keysyms.get(&sym) {
+                if let Some((kc, needs_shift)) = lookup_x11_keysym_for_group(keysyms, sym, active_group)
+                {
+                    flush_x11_unmapped_text(conn, *root, &mut unmapped_buf);
+                    if needs_shift {
+                        let _ = conn.xtest_fake_input(
+                            2,
+                            X11_SHIFT_LEFT_KC,
+                            x11rb::CURRENT_TIME,
+                            *root,
+                            0,
+                            0,
+                            0,
+                        );
+                    }
                     let _ = conn.xtest_fake_input(2, kc, x11rb::CURRENT_TIME, *root, 0, 0, 0);
                     let _ = conn.xtest_fake_input(3, kc, x11rb::CURRENT_TIME, *root, 0, 0, 0);
+                    if needs_shift {
+                        let _ = conn.xtest_fake_input(
+                            3,
+                            X11_SHIFT_LEFT_KC,
+                            x11rb::CURRENT_TIME,
+                            *root,
+                            0,
+                            0,
+                            0,
+                        );
+                    }
+                } else {
+                    unmapped_buf.push(ch);
                 }
             }
-            let _ = conn.flush();
+            flush_x11_unmapped_text(conn, *root, &mut unmapped_buf);
+            if conn.flush().is_err() {
+                *guard = None;
+            }
         }
     }
 }
@@ -1367,5 +1767,29 @@ mod tests {
         assert_eq!(unicode_to_xkb_keysym('Я'), 0x06F1);
         assert_eq!(unicode_to_xkb_keysym('ё'), 0x06A3);
         assert_eq!(unicode_to_xkb_keysym('Ё'), 0x06B3);
+    }
+
+    #[test]
+    fn test_linux_x11_keymap_shift_and_modifier_release() {
+        let keysyms = vec![
+            0x0061, 0x0041, 0x06c6, 0x06e6, // keycode 38
+        ];
+        let table = build_x11_keysym_table(38, 4, &keysyms);
+        assert_eq!(lookup_x11_keysym_for_group(&table, 0x0041, 0), Some((38, true)));
+        assert_eq!(lookup_x11_keysym_for_group(&table, 0x06e6, 1), Some((38, true)));
+        assert_eq!(lookup_x11_keysym_for_group(&table, 0x0061, 1), None);
+
+        assert_eq!(validate_x11_bgra_reply(24, 640 * 480 * 4, 640, 480), Ok(640 * 4));
+        assert!(validate_x11_bgra_reply(24, 100, 640, 480).is_err());
+
+        let mut shortcuts = HashMap::new();
+        assert_eq!(
+            resolve_effective_key_mods(&mut shortcuts, "KeyV", true, true, false, false, false),
+            (true, false, false, false)
+        );
+        assert_eq!(
+            resolve_effective_key_mods(&mut shortcuts, "KeyV", false, false, false, false, false),
+            (true, false, false, false)
+        );
     }
 }

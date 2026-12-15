@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::protocol::ScreenInfo;
@@ -19,6 +20,7 @@ pub enum MouseArbitration {
 #[derive(Default)]
 pub struct HostMouseArbitrator {
     expected_pos: Option<(i32, i32)>,
+    prev_actual_pos: Option<(i32, i32)>,
     last_remote_at: Option<Instant>,
     yield_until: Option<Instant>,
 }
@@ -35,6 +37,7 @@ impl HostMouseArbitrator {
 
     pub fn reset(&mut self) {
         self.expected_pos = None;
+        self.prev_actual_pos = None;
         self.last_remote_at = None;
         self.yield_until = None;
     }
@@ -63,6 +66,9 @@ impl HostMouseArbitrator {
                         self.expected_pos = Some((ax, ay));
                     }
                 }
+                if let Some(a) = actual_pos {
+                    self.prev_actual_pos = Some(a);
+                }
                 return if is_release {
                     MouseArbitration::AllowReleaseOnly
                 } else {
@@ -76,11 +82,18 @@ impl HostMouseArbitrator {
         if let (Some((ax, ay)), Some((ex, ey)), Some(last_t)) =
             (actual_pos, self.expected_pos, self.last_remote_at)
         {
+            let diverged_from_expected =
+                (ax - ex).abs().max((ay - ey).abs()) > Self::OVERRIDE_THRESHOLD_PX;
+            let moved_since_prev = self.prev_actual_pos.map_or(true, |(px, py)| {
+                (ax - px).abs().max((ay - py).abs()) > Self::MOTION_KEEPALIVE_PX
+            });
             if now.saturating_duration_since(last_t) <= Self::ACTIVE_WINDOW
-                && (ax - ex).abs().max((ay - ey).abs()) > Self::OVERRIDE_THRESHOLD_PX
+                && diverged_from_expected
+                && moved_since_prev
             {
                 self.yield_until = Some(now + Self::YIELD_DURATION);
                 self.expected_pos = Some((ax, ay));
+                self.prev_actual_pos = Some((ax, ay));
                 return if is_release {
                     MouseArbitration::AllowReleaseOnly
                 } else {
@@ -94,9 +107,168 @@ impl HostMouseArbitrator {
         } else if let Some(a) = actual_pos {
             self.expected_pos = Some(a);
         }
+        if let Some(a) = actual_pos {
+            self.prev_actual_pos = Some(a);
+        }
         self.last_remote_at = Some(now);
         MouseArbitration::Allow
     }
+}
+
+/// Maps normalized `[0.0, 1.0]` monitor coordinates to pixel coordinates clamped to both the
+/// selected monitor bounds and optional virtual desktop bounds `(left, top, width, height)`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn clamp_pointer_to_bounds(
+    x_norm: f64,
+    y_norm: f64,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: i32,
+    mon_h: i32,
+    virt_bounds: Option<(i32, i32, i32, i32)>,
+) -> (i32, i32) {
+    let cx = if x_norm.is_finite() {
+        x_norm.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let cy = if y_norm.is_finite() {
+        y_norm.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let mon_max_x = mon_x.saturating_add(mon_w.saturating_sub(1).max(0));
+    let mon_max_y = mon_y.saturating_add(mon_h.saturating_sub(1).max(0));
+
+    let raw_x = (mon_x as f64 + cx * mon_w.saturating_sub(1).max(0) as f64).round() as i32;
+    let raw_y = (mon_y as f64 + cy * mon_h.saturating_sub(1).max(0) as f64).round() as i32;
+
+    let mut px = raw_x.clamp(mon_x, mon_max_x);
+    let mut py = raw_y.clamp(mon_y, mon_max_y);
+
+    if let Some((vl, vt, vw, vh)) = virt_bounds {
+        let v_max_x = vl.saturating_add(vw.saturating_sub(1).max(0));
+        let v_max_y = vt.saturating_add(vh.saturating_sub(1).max(0));
+        px = px.clamp(vl, v_max_x);
+        py = py.clamp(vt, v_max_y);
+    }
+    (px, py)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct X11KeysymMatch {
+    pub keycode: u8,
+    pub needs_shift: bool,
+    pub group: usize,
+}
+
+/// Indexes all columns/levels of an X11 `GetKeyboardMapping` reply so group + Shift state
+/// can be resolved accurately across Latin and non-Latin (e.g. Russian) layouts.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn build_x11_keysym_table(
+    min_keycode: u8,
+    keysyms_per_keycode: u8,
+    keysyms: &[u32],
+) -> HashMap<u32, Vec<X11KeysymMatch>> {
+    let mut table: HashMap<u32, Vec<X11KeysymMatch>> = HashMap::new();
+    let per = keysyms_per_keycode as usize;
+    if per == 0 {
+        return table;
+    }
+    for (idx, chunk) in keysyms.chunks(per).enumerate() {
+        let Some(kc) = u8::try_from(min_keycode as usize + idx).ok() else {
+            break;
+        };
+        for (col, &sym) in chunk.iter().enumerate() {
+            if sym == 0 {
+                continue;
+            }
+            let group = col / 2;
+            let needs_shift = (col % 2) == 1;
+            let entry = table.entry(sym).or_default();
+            let candidate = X11KeysymMatch {
+                keycode: kc,
+                needs_shift,
+                group,
+            };
+            if !entry.contains(&candidate) {
+                entry.push(candidate);
+            }
+        }
+    }
+    table
+}
+
+/// Finds `(keycode, needs_shift)` for `keysym` within `active_group` (e.g. `((mask >> 13) & 3)`).
+/// Returns `None` if the keysym is not mapped in the active group so the caller can fall back.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn lookup_x11_keysym_for_group(
+    table: &HashMap<u32, Vec<X11KeysymMatch>>,
+    keysym: u32,
+    active_group: usize,
+) -> Option<(u8, bool)> {
+    let matches = table.get(&keysym)?;
+    matches
+        .iter()
+        .filter(|m| m.group == active_group)
+        .min_by_key(|m| m.needs_shift as u8)
+        .map(|m| (m.keycode, m.needs_shift))
+}
+
+/// Clamps an X11 monitor capture rectangle to the root window bounds to prevent `BadMatch`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn clamp_x11_capture_rect(
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: i32,
+    mon_h: i32,
+    root_w: u16,
+    root_h: u16,
+) -> Option<(i16, i16, u16, u16)> {
+    let rw = root_w as i32;
+    let rh = root_h as i32;
+    if rw <= 0 || rh <= 0 {
+        return None;
+    }
+    let x0 = mon_x.max(0);
+    let y0 = mon_y.max(0);
+    if x0 >= rw || y0 >= rh {
+        return None;
+    }
+    let x1 = mon_x.saturating_add(mon_w.max(1)).clamp(0, rw);
+    let y1 = mon_y.saturating_add(mon_h.max(1)).clamp(0, rh);
+    let w = (x1 - x0).min(i16::MAX as i32);
+    let h = (y1 - y0).min(i16::MAX as i32);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((x0 as i16, y0 as i16, w as u16, h as u16))
+}
+
+/// Validates X11 `GetImage` reply depth (`24` or `32`) and byte length before reading BGRA pixels.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn validate_x11_bgra_reply(
+    depth: u8,
+    data_len: usize,
+    width: u16,
+    height: u16,
+) -> Result<usize, String> {
+    if depth != 24 && depth != 32 {
+        return Err(format!("Unsupported X11 pixel depth: {depth}"));
+    }
+    let stride = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "X11 stride overflow".to_string())?;
+    let needed = stride
+        .checked_mul(height as usize)
+        .ok_or_else(|| "X11 frame size overflow".to_string())?;
+    if data_len < needed {
+        return Err(format!(
+            "X11 GetImage buffer too short: got {data_len} bytes, need {needed}"
+        ));
+    }
+    Ok(stride)
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +342,7 @@ pub fn compute_encode_dimensions(
 }
 
 /// Fast scaled BGRA -> NV12 converter (BT.601 studio-swing integer math).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn bgra_to_nv12_scaled(
     src: &[u8],
     src_stride: usize,
@@ -422,5 +595,124 @@ mod tests {
             ),
             MouseArbitration::Allow
         );
+    }
+
+    #[test]
+    fn test_host_mouse_arbitrator_ignores_unmoved_uac_or_clamped_cursor() {
+        let mut arb = HostMouseArbitrator::new();
+        let t0 = Instant::now();
+
+        // 1. UAC / elevated window blocks SendInput: cursor remains stuck at (200, 200)
+        assert_eq!(
+            arb.check_remote_event_at(t0, Some((200, 200)), Some((600, 500)), false),
+            MouseArbitration::Allow
+        );
+        // Next remote move: actual_pos did not move from prev_actual_pos (200, 200) -> MUST NOT falsely yield
+        assert_eq!(
+            arb.check_remote_event_at(
+                t0 + Duration::from_millis(20),
+                Some((200, 200)),
+                Some((620, 510)),
+                false,
+            ),
+            MouseArbitration::Allow
+        );
+        assert_eq!(
+            arb.check_remote_event_at(
+                t0 + Duration::from_millis(40),
+                Some((200, 200)),
+                Some((640, 520)),
+                false,
+            ),
+            MouseArbitration::Allow
+        );
+
+        // 2. Clamped monitor edge cursor: actual stays at (1919, 500) without drifting -> Allow
+        arb.reset();
+        assert_eq!(
+            arb.check_remote_event_at(t0, Some((1919, 500)), Some((1940, 500)), false),
+            MouseArbitration::Allow
+        );
+        assert_eq!(
+            arb.check_remote_event_at(
+                t0 + Duration::from_millis(20),
+                Some((1919, 500)),
+                Some((1950, 500)),
+                false,
+            ),
+            MouseArbitration::Allow
+        );
+
+        // 3. Genuine local user motion while cursor diverges -> Yield immediately
+        assert_eq!(
+            arb.check_remote_event_at(
+                t0 + Duration::from_millis(40),
+                Some((1500, 300)),
+                Some((1950, 500)),
+                false,
+            ),
+            MouseArbitration::Yield
+        );
+    }
+
+    #[test]
+    fn test_pointer_clamp_x11_bounds_and_reply_validation() {
+        // Clamp pointer inside selected monitor and virtual desktop bounds
+        assert_eq!(
+            clamp_pointer_to_bounds(1.5, -0.2, 0, 0, 1920, 1080, Some((0, 0, 1920, 1080))),
+            (1919, 0)
+        );
+        assert_eq!(
+            clamp_pointer_to_bounds(0.5, 0.5, 1920, 0, 1920, 1080, Some((0, 0, 3840, 1080))),
+            (2880, 540)
+        );
+        assert_eq!(
+            clamp_pointer_to_bounds(f64::NAN, 1.0, 0, 0, 1, 1, None),
+            (0, 0)
+        );
+
+        // X11 capture bounds clamp
+        assert_eq!(
+            clamp_x11_capture_rect(1920, 0, 1920, 1200, 3840, 1080),
+            Some((1920, 0, 1920, 1080))
+        );
+        assert_eq!(
+            clamp_x11_capture_rect(-100, -50, 500, 300, 1920, 1080),
+            Some((0, 0, 400, 250))
+        );
+        assert_eq!(clamp_x11_capture_rect(2000, 0, 500, 500, 1920, 1080), None);
+
+        // X11 reply validation
+        assert_eq!(validate_x11_bgra_reply(24, 1920 * 1080 * 4, 1920, 1080), Ok(1920 * 4));
+        assert_eq!(validate_x11_bgra_reply(32, 100 * 100 * 4, 100, 100), Ok(400));
+        assert!(validate_x11_bgra_reply(16, 100 * 100 * 4, 100, 100).is_err());
+        assert!(validate_x11_bgra_reply(24, 100, 100, 100).is_err());
+    }
+
+    #[test]
+    fn test_x11_multi_column_keysym_lookup_and_shift_state() {
+        // Keycode 38 (evdev KEY_A=30 + 8):
+        // Group 0: 'a' (0x61), 'A' (0x41)
+        // Group 1 (Russian): 'ф' (0x06c6), 'Ф' (0x06e6)
+        // Keycode 10 (Digit1):
+        // Group 0: '1' (0x31), '!' (0x21)
+        // Group 1: '1' (0x31), '!' (0x21)
+        let keysyms = vec![
+            0x0031, 0x0021, 0x0031, 0x0021, // kc 37? No, let min_keycode = 37 for test:
+            0x0061, 0x0041, 0x06c6, 0x06e6, // kc 38
+        ];
+        let table = build_x11_keysym_table(37, 4, &keysyms);
+
+        // Active group 0 (US): Latin mapped with Shift state, Cyrillic unmapped in active group
+        assert_eq!(lookup_x11_keysym_for_group(&table, 0x0061, 0), Some((38, false)));
+        assert_eq!(lookup_x11_keysym_for_group(&table, 0x0041, 0), Some((38, true)));
+        assert_eq!(lookup_x11_keysym_for_group(&table, 0x0021, 0), Some((37, true)));
+        assert_eq!(lookup_x11_keysym_for_group(&table, 0x06c6, 0), None);
+
+        // Active group 1 (Russian): Cyrillic mapped with Shift state, Latin 'a' unmapped in active group
+        assert_eq!(lookup_x11_keysym_for_group(&table, 0x06c6, 1), Some((38, false)));
+        assert_eq!(lookup_x11_keysym_for_group(&table, 0x06e6, 1), Some((38, true)));
+        assert_eq!(lookup_x11_keysym_for_group(&table, 0x0061, 1), None);
+        assert_eq!(lookup_x11_keysym_for_group(&table, 0x0021, 1), Some((37, true)));
     }
 }

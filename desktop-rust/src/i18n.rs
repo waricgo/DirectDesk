@@ -154,4 +154,60 @@ mod tests {
             assert!(en.contains_key(k), "Missing 'en' locale key: {k}");
         }
     }
+
+    #[test]
+    fn all_20_languages_have_complete_non_empty_translations() {
+        let b = bundle();
+        assert_eq!(b.languages.len(), 20);
+        let en = b.strings.get("en").expect("en dict");
+        for lang_meta in &b.languages {
+            let dict = b
+                .strings
+                .get(&lang_meta.code)
+                .unwrap_or_else(|| panic!("Missing dict for language {}", lang_meta.code));
+            assert_eq!(
+                dict.len(),
+                en.len(),
+                "Language '{}' key count {} != 'en' key count {}",
+                lang_meta.code,
+                dict.len(),
+                en.len()
+            );
+            for key in en.keys() {
+                let val = dict.get(key).unwrap_or_else(|| {
+                    panic!("Language '{}' missing key '{}'", lang_meta.code, key)
+                });
+                assert!(
+                    !val.trim().is_empty(),
+                    "Language '{}' has empty translation for key '{}'",
+                    lang_meta.code,
+                    key
+                );
+            }
+        }
+        for required in [
+            "modeTouchpad",
+            "modeDirectTouch",
+            "modeHandPan",
+            "btnCursorFollow",
+            "btnRightClickShort",
+            "btnMiddleClickShort",
+            "btnKeyboard",
+            "titleMonitors",
+            "titleStreamQuality",
+            "hintKeyboardInput",
+            "toastPressBackAgain",
+            "captureStopped",
+            "androidRestrictedHint",
+            "btnTrustedDevices",
+            "btnRotateScreen",
+            "titleAndroidNav",
+            "toastFileSent",
+            "lblTurnServer",
+            "lblTurnUser",
+            "lblTurnPass",
+        ] {
+            assert!(en.contains_key(required), "Missing key in locales.json: {required}");
+        }
+    }
 }

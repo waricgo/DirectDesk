@@ -527,9 +527,10 @@ pub fn start_host_session(
         let active_transfers: Arc<Mutex<HashMap<String, FileReassembler>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let remote_peer_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let pc_peer_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let pending_ice: Arc<Mutex<Vec<RTCIceCandidateInit>>> = Arc::new(Mutex::new(Vec::new()));
         let trusted_set = Arc::new(Mutex::new(cfg.trusted_pub_keys.clone()));
-        let initial_sdp_sent = Arc::new(AtomicBool::new(false));
+        let ice_buf = Arc::new(Mutex::new(IceCandidateBuffer::default()));
 
         while let Some(ev) = sig_rx.recv().await {
             if h.closed.load(Ordering::SeqCst) {
@@ -550,15 +551,15 @@ pub fn start_host_session(
                     }
                 }
                 SignalingEvent::PeerReady { peer_session_id } => {
-                    *remote_peer_id.lock().await = Some(peer_session_id.clone());
-                    let _ = ui_tx.send(UiEvent::HostState(tr(&cfg.lang, "stateIncomingP2P")));
-                    egui_ctx.request_repaint();
-                    let _ = ensure_host_pc(
+                    if ensure_host_pc(
                         &h,
                         &cfg,
                         &sig,
+                        &peer_session_id,
                         &remote_peer_id,
-                        &initial_sdp_sent,
+                        &pc_peer_id,
+                        &pending_ice,
+                        &ice_buf,
                         &rate_limiter,
                         &host_state,
                         &trusted_set,
@@ -566,19 +567,35 @@ pub fn start_host_session(
                         &ui_tx,
                         &egui_ctx,
                     )
-                    .await;
+                    .await
+                    .is_ok()
+                    {
+                        let _ = ui_tx.send(UiEvent::HostState(tr(&cfg.lang, "stateIncomingP2P")));
+                        egui_ctx.request_repaint();
+                    }
                 }
                 SignalingEvent::Payload {
                     peer_session_id,
                     payload,
                 } => {
-                    *remote_peer_id.lock().await = Some(peer_session_id.clone());
+                    if let SignalingPayload::Bye { reason } = payload {
+                        let cur_pc_peer = pc_peer_id.lock().await.clone();
+                        if cur_pc_peer.is_none() || cur_pc_peer.as_deref() == Some(&peer_session_id)
+                        {
+                            h.close(reason);
+                            break;
+                        }
+                        continue;
+                    }
                     let Ok(pc) = ensure_host_pc(
                         &h,
                         &cfg,
                         &sig,
+                        &peer_session_id,
                         &remote_peer_id,
-                        &initial_sdp_sent,
+                        &pc_peer_id,
+                        &pending_ice,
+                        &ice_buf,
                         &rate_limiter,
                         &host_state,
                         &trusted_set,
@@ -626,12 +643,22 @@ pub fn start_host_session(
                                                             crate::diag_log::summarize_sdp(&sdp_str)
                                                         ),
                                                     );
-                                                    initial_sdp_sent.store(true, Ordering::SeqCst);
                                                     sig.send_encrypted(
                                                         &peer_session_id,
                                                         &SignalingPayload::Answer { sdp: sdp_str },
                                                     )
                                                     .await;
+                                                    let buffered = ice_buf
+                                                        .lock()
+                                                        .await
+                                                        .mark_sent_and_drain();
+                                                    for cand_payload in buffered {
+                                                        sig.send_encrypted(
+                                                            &peer_session_id,
+                                                            &cand_payload,
+                                                        )
+                                                        .await;
+                                                    }
                                                 }
                                                 Err(e) => {
                                                     crate::diag_log::log_line(
@@ -681,11 +708,7 @@ pub fn start_host_session(
                                 pending_ice.lock().await.push(cand);
                             }
                         }
-                        SignalingPayload::Bye { reason } => {
-                            h.close(reason);
-                            break;
-                        }
-                        SignalingPayload::Answer { .. } => {}
+                        SignalingPayload::Bye { .. } | SignalingPayload::Answer { .. } => {}
                     }
                 }
             }
@@ -693,6 +716,42 @@ pub fn start_host_session(
     });
 
     Ok(handle)
+}
+
+#[derive(Default)]
+struct IceCandidateBuffer {
+    initial_sdp_sent: bool,
+    buffered: Vec<SignalingPayload>,
+}
+
+impl IceCandidateBuffer {
+    fn reset(&mut self) {
+        self.initial_sdp_sent = false;
+        self.buffered.clear();
+    }
+
+    fn push_or_ready(&mut self, payload: SignalingPayload) -> Option<SignalingPayload> {
+        if self.initial_sdp_sent {
+            Some(payload)
+        } else {
+            if self.buffered.len() < 64 {
+                self.buffered.push(payload);
+            }
+            None
+        }
+    }
+
+    fn mark_sent_and_drain(&mut self) -> Vec<SignalingPayload> {
+        self.initial_sdp_sent = true;
+        std::mem::take(&mut self.buffered)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AuthHelloAction {
+    Ignore,
+    NewChallenge { nonce_b64: String },
+    ResendChallenge { nonce_b64: String },
 }
 
 #[derive(Default)]
@@ -704,13 +763,61 @@ struct HostAuthState {
     capture_started: bool,
 }
 
+impl HostAuthState {
+    fn evaluate_auth_hello(
+        &mut self,
+        device_id: String,
+        device_name: String,
+        pub_key_spki_b64: String,
+        auth_mode: String,
+    ) -> AuthHelloAction {
+        if self.authenticated || self.prompt_open {
+            return AuthHelloAction::Ignore;
+        }
+        if let (Some(existing_nonce), Some((_, _, existing_pk, _))) =
+            (&self.nonce_b64, &self.peer_hello)
+        {
+            if existing_pk == &pub_key_spki_b64 {
+                return AuthHelloAction::ResendChallenge {
+                    nonce_b64: existing_nonce.clone(),
+                };
+            }
+        }
+        let nonce_b64 = b64_encode(&random_bytes(32));
+        self.nonce_b64 = Some(nonce_b64.clone());
+        self.peer_hello = Some((device_id, device_name, pub_key_spki_b64, auth_mode));
+        AuthHelloAction::NewChallenge { nonce_b64 }
+    }
+}
+
+fn should_reset_stale_host_pc(
+    has_pc: bool,
+    current_pc_peer_id: Option<&str>,
+    incoming_peer_id: &str,
+    authenticated: bool,
+) -> Result<bool, &'static str> {
+    if !has_pc {
+        return Ok(false);
+    }
+    if current_pc_peer_id == Some(incoming_peer_id) {
+        return Ok(false);
+    }
+    if authenticated {
+        return Err("Host session already authenticated with another peer");
+    }
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ensure_host_pc(
     h: &PeerSessionHandle,
     cfg: &SessionConfig,
     sig: &NostrSignalingClient,
+    target_peer_id: &str,
     remote_peer_id: &Arc<Mutex<Option<String>>>,
-    initial_sdp_sent: &Arc<AtomicBool>,
+    pc_peer_id: &Arc<Mutex<Option<String>>>,
+    pending_ice: &Arc<Mutex<Vec<RTCIceCandidateInit>>>,
+    ice_buf: &Arc<Mutex<IceCandidateBuffer>>,
     rate_limiter: &Arc<Mutex<AuthRateLimiter>>,
     host_state: &Arc<Mutex<HostAuthState>>,
     trusted_set: &Arc<Mutex<HashSet<String>>>,
@@ -718,9 +825,42 @@ async fn ensure_host_pc(
     ui_tx: &mpsc::UnboundedSender<UiEvent>,
     egui_ctx: &eframe::egui::Context,
 ) -> Result<Arc<RTCPeerConnection>, String> {
-    if let Some(pc) = h.pc.lock().await.clone() {
-        return Ok(pc);
+    let existing_pc = h.pc.lock().await.clone();
+    if let Some(pc) = existing_pc {
+        let cur_pid = pc_peer_id.lock().await.clone();
+        let is_authed = host_state.lock().await.authenticated;
+        match should_reset_stale_host_pc(true, cur_pid.as_deref(), target_peer_id, is_authed) {
+            Ok(false) => {
+                *remote_peer_id.lock().await = Some(target_peer_id.to_string());
+                return Ok(pc);
+            }
+            Ok(true) => {
+                crate::diag_log::log_line(
+                    "HOST",
+                    "resetting stale unauthenticated PeerConnection for new peer",
+                );
+                if let Some(old_pc) = h.pc.lock().await.take() {
+                    let _ = old_pc.close().await;
+                }
+                if let Some(old_dc) = h.control_dc.lock().await.take() {
+                    let _ = old_dc.close().await;
+                }
+                if let Some(old_fdc) = h.file_dc.lock().await.take() {
+                    let _ = old_fdc.close().await;
+                }
+                *host_state.lock().await = HostAuthState::default();
+                pending_ice.lock().await.clear();
+                ice_buf.lock().await.reset();
+                *pc_peer_id.lock().await = None;
+            }
+            Err(reason) => return Err(reason.to_string()),
+        }
     }
+
+    *remote_peer_id.lock().await = Some(target_peer_id.to_string());
+    *pc_peer_id.lock().await = Some(target_peer_id.to_string());
+    ice_buf.lock().await.reset();
+
     let api = build_webrtc_api()?;
     let pc = Arc::new(
         api.new_peer_connection(build_rtc_config(&cfg.turn_config))
@@ -731,31 +871,26 @@ async fn ensure_host_pc(
 
     let sig_ice = sig.clone();
     let peer_ice = remote_peer_id.clone();
-    let sent_ice = initial_sdp_sent.clone();
+    let ice_buf_c = ice_buf.clone();
     pc.on_ice_candidate(Box::new(move |cand| {
         let sig_c = sig_ice.clone();
         let peer_c = peer_ice.clone();
-        let sent_c = sent_ice.clone();
+        let buf_c = ice_buf_c.clone();
         Box::pin(async move {
-            if !sent_c.load(Ordering::SeqCst) {
-                return;
-            }
             if let Some(c) = cand {
                 if let Ok(init) = c.to_json() {
                     if init.candidate.trim().is_empty() {
                         return;
                     }
-                    if let Some(pid) = peer_c.lock().await.clone() {
-                        sig_c
-                            .send_encrypted(
-                                &pid,
-                                &SignalingPayload::Ice {
-                                    candidate: init.candidate,
-                                    sdp_mid: init.sdp_mid,
-                                    sdp_mline_index: init.sdp_mline_index,
-                                },
-                            )
-                            .await;
+                    let payload = SignalingPayload::Ice {
+                        candidate: init.candidate,
+                        sdp_mid: init.sdp_mid,
+                        sdp_mline_index: init.sdp_mline_index,
+                    };
+                    if let Some(ready_payload) = buf_c.lock().await.push_or_ready(payload) {
+                        if let Some(pid) = peer_c.lock().await.clone() {
+                            sig_c.send_encrypted(&pid, &ready_payload).await;
+                        }
                     }
                 }
             }
@@ -777,21 +912,52 @@ async fn ensure_host_pc(
             crate::diag_log::log_line("HOST", &format!("pc_state={st:?}"));
             match st {
                 RTCPeerConnectionState::Connected => {
+                    if let Some(pc_ref) = pc_w.upgrade() {
+                        let is_cur = h_c
+                            .pc
+                            .lock()
+                            .await
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &pc_ref));
+                        if !is_cur {
+                            return;
+                        }
+                    }
                     let _ = ui_c.send(UiEvent::HostState(tr(&lang_c, "stateConnected")));
                     ctx_c.request_repaint();
                 }
                 RTCPeerConnectionState::Failed => {
+                    if let Some(pc_ref) = pc_w.upgrade() {
+                        let is_cur = h_c
+                            .pc
+                            .lock()
+                            .await
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &pc_ref));
+                        if !is_cur {
+                            return;
+                        }
+                    }
                     h_c.close(Some(tr(&lang_c, "stateConnectionLost")));
                     ctx_c.request_repaint();
                 }
                 RTCPeerConnectionState::Disconnected => {
-                    // Allow brief transient ICE glitches to recover before dropping session
+                    // Allow brief transient ICE glitches (8s) to recover before dropping session
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        tokio::time::sleep(Duration::from_secs(8)).await;
                         if h_c.closed.load(Ordering::SeqCst) {
                             return;
                         }
                         if let Some(pc_ref) = pc_w.upgrade() {
+                            let is_cur = h_c
+                                .pc
+                                .lock()
+                                .await
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &pc_ref));
+                            if !is_cur {
+                                return;
+                            }
                             let cur = pc_ref.connection_state();
                             if cur == RTCPeerConnectionState::Disconnected
                                 || cur == RTCPeerConnectionState::Failed
@@ -913,12 +1079,6 @@ async fn handle_host_control_packet(
             pub_key_spki_b64,
             auth_mode,
         } => {
-            {
-                let st = host_state.lock().await;
-                if st.authenticated || st.prompt_open {
-                    return;
-                }
-            }
             let (blocked, rem) = rate_limiter
                 .lock()
                 .await
@@ -933,12 +1093,17 @@ async fn handle_host_control_packet(
                 });
                 return;
             }
-            let nonce_b64 = b64_encode(&random_bytes(32));
-            {
-                let mut st = host_state.lock().await;
-                st.nonce_b64 = Some(nonce_b64.clone());
-                st.peer_hello = Some((device_id, device_name, pub_key_spki_b64, auth_mode));
-            }
+            let action = host_state.lock().await.evaluate_auth_hello(
+                device_id,
+                device_name,
+                pub_key_spki_b64,
+                auth_mode,
+            );
+            let nonce_b64 = match action {
+                AuthHelloAction::Ignore => return,
+                AuthHelloAction::NewChallenge { nonce_b64 }
+                | AuthHelloAction::ResendChallenge { nonce_b64 } => nonce_b64,
+            };
             h.send_control(ControlPacket::AuthChallenge {
                 nonce_b64,
                 salt_b64: cfg.password_record.as_ref().map(|r| r.salt_b64.clone()),
@@ -1060,15 +1225,27 @@ async fn handle_host_control_packet(
             };
 
             if should_start_capture {
-                if let Err(err) = start_host_media_tracks_and_renegotiate(h, pc).await {
+                if let Err(err) =
+                    start_host_media_tracks_and_renegotiate(h, pc, cfg.lang.clone(), egui_ctx.clone())
+                        .await
+                {
                     let _ = ui_tx.send(UiEvent::HostState(format!("Media init error: {err}")));
                 }
             }
 
-            let screens: Vec<ScreenInfo> = enumerate_monitors()
+            let mut screens: Vec<ScreenInfo> = enumerate_monitors()
                 .iter()
                 .map(|m| m.to_screen_info())
                 .collect();
+            if screens.is_empty() {
+                screens.push(ScreenInfo {
+                    id: "primary".to_string(),
+                    name: "Screen 1 (1920x1080)".to_string(),
+                    width: 1920,
+                    height: 1080,
+                    is_primary: true,
+                });
+            }
             crate::diag_log::log_line(
                 "HOST",
                 &format!("auth_result ok=true screens={}", screens.len()),
@@ -1202,6 +1379,8 @@ async fn handle_host_control_packet(
 async fn start_host_media_tracks_and_renegotiate(
     h: &PeerSessionHandle,
     pc: &Arc<RTCPeerConnection>,
+    lang: String,
+    egui_ctx: eframe::egui::Context,
 ) -> Result<(), String> {
     let track = Arc::new(TrackLocalStaticRTP::new(
         RTCRtpCodecCapability {
@@ -1286,14 +1465,14 @@ async fn start_host_media_tracks_and_renegotiate(
     h.send_control(ControlPacket::RenegotiateOffer { sdp });
 
     // Dedicated OS thread for screen capture + H.264 low-latency encoding + smooth RTP pacing
-    let ctrl = h.capture_ctrl.clone();
+    let h_cap = h.clone();
     let rt_handle = h.rt.clone();
     let ui_tx_cap = h.ui_tx.clone();
     std::thread::spawn(move || {
         let ui_tx_panic = ui_tx_cap.clone();
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _guard = rt_handle.enter();
-            run_host_capture_encode_loop(ctrl, track, rt_handle.clone(), ui_tx_cap);
+            run_host_capture_encode_loop(h_cap, track, rt_handle.clone(), ui_tx_cap, lang, egui_ctx);
         })) {
             let msg = payload
                 .downcast_ref::<&str>()
@@ -1336,12 +1515,40 @@ fn write_host_video_diag(
     }
 }
 
+pub(crate) fn is_fatal_capture_error(cap_err: &str) -> bool {
+    if cap_err == "Waiting for first Wayland PipeWire frame" {
+        return false;
+    }
+    if cap_err == "No Linux display capture backend available" {
+        return true;
+    }
+    let lower = cap_err.to_ascii_lowercase();
+    [
+        "wayland",
+        "portal",
+        "remotedesktop",
+        "remote_desktop",
+        "screencast",
+        "pipewire",
+        "gst-launch",
+        "create_session",
+        "select_devices",
+        "select_sources",
+        "open_pipe_wire_remote",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
+}
+
 fn run_host_capture_encode_loop(
-    ctrl: Arc<HostCaptureControl>,
+    h: PeerSessionHandle,
     track: Arc<TrackLocalStaticRTP>,
     rt: tokio::runtime::Handle,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
+    lang: String,
+    egui_ctx: eframe::egui::Context,
 ) {
+    let ctrl = h.capture_ctrl.clone();
     let mut capturer = ScreenCapturer::new(get_selected_monitor());
     let mut encoder: Option<H264Encoder> = None;
     let mut packetizer = new_packetizer(
@@ -1405,11 +1612,23 @@ fn run_host_capture_encode_loop(
         let bgra = match capturer.capture_bgra(16) {
             Ok(frame) => frame,
             Err(cap_err) => {
-                let msg = take_last_capture_error()
-                    .unwrap_or_else(|| format!("Screen capture error: {cap_err}"));
+                let extra_err = take_last_capture_error();
+                let is_wayland_warmup = cap_err == "Waiting for first Wayland PipeWire frame";
+                if is_wayland_warmup && start_instant.elapsed() < Duration::from_secs(4) {
+                    if let Some(warn) = extra_err {
+                        let _ = ui_tx.send(UiEvent::HostWarning(warn));
+                        egui_ctx.request_repaint();
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                let msg = extra_err.unwrap_or_else(|| format!("Screen capture error: {cap_err}"));
+                let is_fatal_wayland_or_portal =
+                    is_fatal_capture_error(&cap_err) || is_fatal_capture_error(&msg);
                 last_diag_err = msg.clone();
                 if !reported_capture_err {
-                    let _ = ui_tx.send(UiEvent::HostWarning(msg));
+                    let _ = ui_tx.send(UiEvent::HostWarning(msg.clone()));
+                    egui_ctx.request_repaint();
                     reported_capture_err = true;
                     write_host_video_diag(
                         last_src_dims,
@@ -1419,6 +1638,16 @@ fn run_host_capture_encode_loop(
                         rtp_pkts_sent,
                         &last_diag_err,
                     );
+                }
+                if is_fatal_wayland_or_portal {
+                    crate::diag_log::log_line("HOST", &format!("fatal_capture_err={msg}"));
+                    let close_reason = if msg.trim().is_empty() {
+                        tr(&lang, "captureStopped")
+                    } else {
+                        msg
+                    };
+                    h.close(Some(close_reason));
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
@@ -1757,7 +1986,7 @@ pub fn start_client_session(
             Arc::new(Mutex::new(HashMap::new()));
         let rx_frames_counter = Arc::new(AtomicU32::new(0));
         let rx_bytes_counter = Arc::new(AtomicU64::new(0));
-        let initial_sdp_sent = Arc::new(AtomicBool::new(false));
+        let ice_buf = Arc::new(Mutex::new(IceCandidateBuffer::default()));
 
         // Live stats ticker (FPS + bitrate)
         {
@@ -1802,7 +2031,7 @@ pub fn start_client_session(
                         &cfg,
                         &sig,
                         &remote_peer_id,
-                        &initial_sdp_sent,
+                        &ice_buf,
                         &password,
                         initial_preset,
                         &latest_frame,
@@ -1826,12 +2055,15 @@ pub fn start_client_session(
                                     "CLIENT",
                                     &format!("offer_tx {}", crate::diag_log::summarize_sdp(&sdp)),
                                 );
-                                initial_sdp_sent.store(true, Ordering::SeqCst);
                                 sig.send_encrypted(
                                     &peer_session_id,
                                     &SignalingPayload::Offer { sdp },
                                 )
                                 .await;
+                                let buffered = ice_buf.lock().await.mark_sent_and_drain();
+                                for cand_payload in buffered {
+                                    sig.send_encrypted(&peer_session_id, &cand_payload).await;
+                                }
                             }
                             Err(e) => {
                                 crate::diag_log::log_line("CLIENT", &format!("offer_gather_err={e}"));
@@ -1913,7 +2145,7 @@ async fn setup_client_pc(
     cfg: &SessionConfig,
     sig: &NostrSignalingClient,
     remote_peer_id: &Arc<Mutex<Option<String>>>,
-    initial_sdp_sent: &Arc<AtomicBool>,
+    ice_buf: &Arc<Mutex<IceCandidateBuffer>>,
     password: &str,
     initial_preset: StreamResolutionPreset,
     latest_frame: &SharedLatestFrame,
@@ -1955,31 +2187,26 @@ async fn setup_client_pc(
 
     let sig_ice = sig.clone();
     let peer_ice = remote_peer_id.clone();
-    let sent_ice = initial_sdp_sent.clone();
+    let ice_buf_c = ice_buf.clone();
     pc.on_ice_candidate(Box::new(move |cand| {
         let sig_c = sig_ice.clone();
         let peer_c = peer_ice.clone();
-        let sent_c = sent_ice.clone();
+        let buf_c = ice_buf_c.clone();
         Box::pin(async move {
-            if !sent_c.load(Ordering::SeqCst) {
-                return;
-            }
             if let Some(c) = cand {
                 if let Ok(init) = c.to_json() {
                     if init.candidate.trim().is_empty() {
                         return;
                     }
-                    if let Some(pid) = peer_c.lock().await.clone() {
-                        sig_c
-                            .send_encrypted(
-                                &pid,
-                                &SignalingPayload::Ice {
-                                    candidate: init.candidate,
-                                    sdp_mid: init.sdp_mid,
-                                    sdp_mline_index: init.sdp_mline_index,
-                                },
-                            )
-                            .await;
+                    let payload = SignalingPayload::Ice {
+                        candidate: init.candidate,
+                        sdp_mid: init.sdp_mid,
+                        sdp_mline_index: init.sdp_mline_index,
+                    };
+                    if let Some(ready_payload) = buf_c.lock().await.push_or_ready(payload) {
+                        if let Some(pid) = peer_c.lock().await.clone() {
+                            sig_c.send_encrypted(&pid, &ready_payload).await;
+                        }
                     }
                 }
             }
@@ -2001,20 +2228,51 @@ async fn setup_client_pc(
             crate::diag_log::log_line("CLIENT", &format!("pc_state={st:?}"));
             match st {
                 RTCPeerConnectionState::Connected => {
+                    if let Some(pc_ref) = pc_w.upgrade() {
+                        let is_cur = h_c
+                            .pc
+                            .lock()
+                            .await
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &pc_ref));
+                        if !is_cur {
+                            return;
+                        }
+                    }
                     let _ = ui_c.send(UiEvent::ClientState(tr(&lang_c, "stateConnected")));
                     ctx_c.request_repaint();
                 }
                 RTCPeerConnectionState::Failed => {
+                    if let Some(pc_ref) = pc_w.upgrade() {
+                        let is_cur = h_c
+                            .pc
+                            .lock()
+                            .await
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &pc_ref));
+                        if !is_cur {
+                            return;
+                        }
+                    }
                     h_c.close(Some(tr(&lang_c, "stateConnectionLost")));
                     ctx_c.request_repaint();
                 }
                 RTCPeerConnectionState::Disconnected => {
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        tokio::time::sleep(Duration::from_secs(8)).await;
                         if h_c.closed.load(Ordering::SeqCst) {
                             return;
                         }
                         if let Some(pc_ref) = pc_w.upgrade() {
+                            let is_cur = h_c
+                                .pc
+                                .lock()
+                                .await
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &pc_ref));
+                            if !is_cur {
+                                return;
+                            }
                             let cur = pc_ref.connection_state();
                             if cur == RTCPeerConnectionState::Disconnected
                                 || cur == RTCPeerConnectionState::Failed
@@ -3143,5 +3401,131 @@ mod tests {
             got_video.load(Ordering::SeqCst),
             "video track must not be deadlocked by audio on_track"
         );
+    }
+
+    #[test]
+    fn test_stale_unauthenticated_pc_reset_and_ice_buffering() {
+        // Stale unauthenticated PC reset rules
+        assert_eq!(
+            should_reset_stale_host_pc(false, None, "peer-a", false),
+            Ok(false)
+        );
+        assert_eq!(
+            should_reset_stale_host_pc(true, Some("peer-a"), "peer-a", false),
+            Ok(false)
+        );
+        assert_eq!(
+            should_reset_stale_host_pc(true, Some("peer-a"), "peer-b", false),
+            Ok(true)
+        );
+        assert!(should_reset_stale_host_pc(true, Some("peer-a"), "peer-b", true).is_err());
+
+        // ICE candidate buffering before initial_sdp_sent
+        let mut buf = IceCandidateBuffer::default();
+        let cand1 = SignalingPayload::Ice {
+            candidate: "candidate:1 1 udp 1 10.0.0.1 5000 typ host".to_string(),
+            sdp_mid: Some("0".to_string()),
+            sdp_mline_index: Some(0),
+        };
+        let cand2 = SignalingPayload::Ice {
+            candidate: "candidate:2 1 udp 1 10.0.0.2 5001 typ host".to_string(),
+            sdp_mid: Some("0".to_string()),
+            sdp_mline_index: Some(0),
+        };
+        assert!(buf.push_or_ready(cand1).is_none());
+        assert!(buf.push_or_ready(cand2).is_none());
+
+        let flushed = buf.mark_sent_and_drain();
+        assert_eq!(flushed.len(), 2);
+
+        let cand3 = SignalingPayload::Ice {
+            candidate: "candidate:3 1 udp 1 10.0.0.3 5002 typ host".to_string(),
+            sdp_mid: Some("0".to_string()),
+            sdp_mline_index: Some(0),
+        };
+        assert!(buf.push_or_ready(cand3).is_some());
+
+        buf.reset();
+        let cand4 = SignalingPayload::Ice {
+            candidate: "candidate:4 1 udp 1 10.0.0.4 5003 typ host".to_string(),
+            sdp_mid: None,
+            sdp_mline_index: None,
+        };
+        assert!(buf.push_or_ready(cand4).is_none());
+        assert_eq!(buf.mark_sent_and_drain().len(), 1);
+    }
+
+    #[test]
+    fn test_auth_hello_duplicate_idempotency() {
+        let mut st = HostAuthState::default();
+        let nonce1 = match st.evaluate_auth_hello(
+            "111222333".to_string(),
+            "Phone".to_string(),
+            "PK_A".to_string(),
+            "prompt".to_string(),
+        ) {
+            AuthHelloAction::NewChallenge { nonce_b64 } => nonce_b64,
+            other => panic!("expected NewChallenge, got {other:?}"),
+        };
+
+        // Duplicate AuthHello from same pubkey before AuthResponse must reuse the exact same nonce
+        assert_eq!(
+            st.evaluate_auth_hello(
+                "111222333".to_string(),
+                "Phone".to_string(),
+                "PK_A".to_string(),
+                "prompt".to_string(),
+            ),
+            AuthHelloAction::ResendChallenge {
+                nonce_b64: nonce1.clone()
+            }
+        );
+
+        // Different pubkey before authentication issues a fresh challenge
+        let nonce2 = match st.evaluate_auth_hello(
+            "444555666".to_string(),
+            "Laptop".to_string(),
+            "PK_B".to_string(),
+            "password".to_string(),
+        ) {
+            AuthHelloAction::NewChallenge { nonce_b64 } => nonce_b64,
+            other => panic!("expected NewChallenge for PK_B, got {other:?}"),
+        };
+        assert_ne!(nonce1, nonce2);
+
+        // Once prompt_open or authenticated, subsequent AuthHello packets are ignored
+        st.prompt_open = true;
+        assert_eq!(
+            st.evaluate_auth_hello(
+                "444555666".to_string(),
+                "Laptop".to_string(),
+                "PK_B".to_string(),
+                "password".to_string(),
+            ),
+            AuthHelloAction::Ignore
+        );
+        st.prompt_open = false;
+        st.authenticated = true;
+        assert_eq!(
+            st.evaluate_auth_hello(
+                "444555666".to_string(),
+                "Laptop".to_string(),
+                "PK_B".to_string(),
+                "password".to_string(),
+            ),
+            AuthHelloAction::Ignore
+        );
+    }
+
+    #[test]
+    fn test_is_fatal_capture_error_classifies_wayland_portal_errors_and_warmup() {
+        assert!(!is_fatal_capture_error("Waiting for first Wayland PipeWire frame"));
+        assert!(!is_fatal_capture_error("GDI BitBlt failed"));
+        assert!(is_fatal_capture_error("screencast start resp: Request cancelled"));
+        assert!(is_fatal_capture_error("create_session: Cancelled"));
+        assert!(is_fatal_capture_error("No Linux display capture backend available"));
+        assert!(is_fatal_capture_error("Wayland screen-share session closed"));
+        assert!(is_fatal_capture_error("select_sources resp: Denied"));
+        assert!(is_fatal_capture_error("open_pipe_wire_remote: permission denied"));
     }
 }

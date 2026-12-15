@@ -2,18 +2,22 @@ package com.directdesk.p2p.ui
 
 import android.Manifest
 import android.app.Activity
+import android.app.UiModeManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -145,6 +149,7 @@ class MainActivity : AppCompatActivity() {
             textSize = 14f
             setTextColor(Color.parseColor("#CBD5E1"))
             setPadding(0, dp(4), 0, 0)
+            setOnClickListener { showTrustedDevicesDialog() }
         }
         codeCard.addView(codeText)
         codeCard.addView(statusText)
@@ -165,7 +170,7 @@ class MainActivity : AppCompatActivity() {
             refreshUi()
         }
         val btnAccessibility = makeTvButton(tr("androidBtnAccessibility")) {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            openAccessibilityWithGuidance()
         }
         val btnPassword = makeTvButton(tr("androidBtnPassword")) {
             showPasswordDialog()
@@ -177,6 +182,12 @@ class MainActivity : AppCompatActivity() {
         }
         val btnViewer = makeTvButton(tr("androidBtnViewer")) {
             startActivity(Intent(this, ViewerActivity::class.java))
+        }
+        val btnTrustedDevices = makeTvButton(tr("btnTrustedDevices")) {
+            showTrustedDevicesDialog()
+        }
+        val btnNetworkSettings = makeTvButton(tr("btnNetworkSettings")) {
+            showNetworkSettingsDialog()
         }
         val btnLanguage = makeTvButton(tr("androidBtnLanguage", "lang" to I18n.nativeName(lang))) {
             showLanguageDialog()
@@ -191,6 +202,8 @@ class MainActivity : AppCompatActivity() {
         root.addView(btnPassword, btnParams())
         root.addView(btnCopy, btnParams())
         root.addView(btnViewer, btnParams())
+        root.addView(btnTrustedDevices, btnParams())
+        root.addView(btnNetworkSettings, btnParams())
         root.addView(btnLanguage, btnParams())
         root.addView(btnCheckUpdate, btnParams())
 
@@ -343,6 +356,222 @@ class MainActivity : AppCompatActivity() {
             "${tr("permanentPasswordLabel")} ${if (hasPw) tr("passwordSet") else tr("passwordNotSet")}"
         val trustedCount = configStore.getTrustedPeers().size
         trustedText.text = tr("trustedDevicesCount", "count" to trustedCount.toString())
+    }
+
+    private fun isTvDevice(): Boolean {
+        val uiMode = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        return uiMode?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+    }
+
+    private fun launchAccessibilitySettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_SETTINGS))
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun openAccessibilityWithGuidance() {
+        if (!RemoteAssistService.isEnabled() &&
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU || isTvDevice())
+        ) {
+            AlertDialog.Builder(this)
+                .setTitle(tr("androidBtnAccessibility"))
+                .setMessage("${tr("androidAccessOff")}\n\n${tr("androidRestrictedHint")}")
+                .setPositiveButton(tr("btnGrantAccess")) { _, _ -> launchAccessibilitySettings() }
+                .setNegativeButton(tr("btnCancel"), null)
+                .show()
+        } else {
+            launchAccessibilitySettings()
+        }
+    }
+
+    private fun showNetworkSettingsDialog() {
+        val scroll = ScrollView(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+        }
+        scroll.addView(container)
+
+        fun addLabel(textStr: String, topPad: Int = 8) {
+            container.addView(
+                TextView(this).apply {
+                    text = textStr
+                    textSize = 13f
+                    setTextColor(Color.parseColor("#CBD5E1"))
+                    setPadding(0, dp(topPad), 0, dp(4))
+                },
+            )
+        }
+
+        addLabel(tr("relaysHint"), 0)
+        val relaysEdit = EditText(this).apply {
+            setText(configStore.getRelays().joinToString("\n"))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            minLines = 3
+            maxLines = 6
+            gravity = Gravity.TOP or Gravity.START
+        }
+        container.addView(relaysEdit)
+
+        addLabel(tr("turnHint"), 12)
+        val currentTurn = configStore.getTurnConfig()
+
+        addLabel(tr("lblTurnServer"), 4)
+        val turnUrlEdit = EditText(this).apply {
+            hint = "turn:turn.example.com:3478"
+            setText(currentTurn?.first ?: "")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        container.addView(turnUrlEdit)
+
+        addLabel(tr("lblTurnUser"), 4)
+        val turnUserEdit = EditText(this).apply {
+            setText(currentTurn?.second ?: "")
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        container.addView(turnUserEdit)
+
+        addLabel(tr("lblTurnPass"), 4)
+        val turnPassEdit = EditText(this).apply {
+            setText(currentTurn?.third ?: "")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        container.addView(turnPassEdit)
+
+        addLabel(tr("updateManifestHint"), 12)
+        val updateUrlEdit = EditText(this).apply {
+            hint = "https://..."
+            setText(configStore.updateUrl ?: "")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        container.addView(updateUrlEdit)
+
+        AlertDialog.Builder(this)
+            .setTitle(tr("networkModalTitle"))
+            .setView(scroll)
+            .setPositiveButton(tr("btnSave")) { _, _ ->
+                val relays = relaysEdit.text.toString()
+                    .split("\n")
+                    .map { it.trim() }
+                    .filter { it.startsWith("wss://") }
+                    .ifEmpty { ConfigStore.DEFAULT_RELAYS }
+                configStore.saveNetworkConfig(
+                    relays = relays,
+                    turnUrl = turnUrlEdit.text.toString(),
+                    turnUser = turnUserEdit.text.toString(),
+                    turnPass = turnPassEdit.text.toString(),
+                )
+                configStore.updateUrl = updateUrlEdit.text.toString().trim().takeIf { it.isNotEmpty() }
+                Toast.makeText(this, tr("toastNetworkUpdated"), Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton(tr("btnCancel"), null)
+            .show()
+    }
+
+    private fun showTrustedDevicesDialog() {
+        val scroll = ScrollView(this)
+        val listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(8))
+        }
+        scroll.addView(listContainer)
+
+        var dialog: AlertDialog? = null
+
+        fun rebuildList() {
+            listContainer.removeAllViews()
+            val peers = configStore.getTrustedPeers()
+            dialog?.setTitle(tr("trustedDevicesCount", "count" to peers.size.toString()))
+            if (peers.isEmpty()) {
+                listContainer.addView(
+                    TextView(this).apply {
+                        text = tr("recentEmpty")
+                        textSize = 14f
+                        setTextColor(Color.parseColor("#94A3B8"))
+                        setPadding(0, dp(8), 0, dp(8))
+                    },
+                )
+                return
+            }
+            for (peer in peers) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#131B2E"))
+                        cornerRadius = dp(10).toFloat()
+                        setStroke(dp(1), Color.parseColor("#2A395C"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { bottomMargin = dp(8) }
+                }
+                val infoCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = dp(8)
+                    }
+                }
+                infoCol.addView(
+                    TextView(this).apply {
+                        text = peer.deviceName.ifBlank { E2eeCrypto.formatDeviceId(peer.deviceId) }
+                        textSize = 15f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    },
+                )
+                infoCol.addView(
+                    TextView(this).apply {
+                        text = "${E2eeCrypto.formatDeviceId(peer.deviceId)} • ${tr("keyLabel", "fp" to peer.fingerprint)}"
+                        textSize = 12f
+                        setTextColor(Color.parseColor("#94A3B8"))
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    },
+                )
+                val btnDel = Button(this).apply {
+                    text = "✕ ${tr("btnDelete")}"
+                    textSize = 12f
+                    isAllCaps = false
+                    setTextColor(Color.WHITE)
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#B91C1C"))
+                        cornerRadius = dp(8).toFloat()
+                    }
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    minWidth = 0
+                    minimumWidth = 0
+                    minHeight = 0
+                    minimumHeight = 0
+                    setOnClickListener {
+                        configStore.deleteTrustedKey(peer.pubKeySpkiB64)
+                        refreshUi()
+                        rebuildList()
+                    }
+                }
+                row.addView(infoCol)
+                row.addView(btnDel)
+                listContainer.addView(row)
+            }
+        }
+
+        rebuildList()
+        val initialCount = configStore.getTrustedPeers().size
+        dialog = AlertDialog.Builder(this)
+            .setTitle(tr("trustedDevicesCount", "count" to initialCount.toString()))
+            .setView(scroll)
+            .setNegativeButton(tr("btnCancel"), null)
+            .create()
+        dialog.show()
     }
 
     private fun showLanguageDialog() {

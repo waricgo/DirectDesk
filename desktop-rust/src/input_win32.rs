@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,13 +28,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub use crate::media_types::MonitorDescriptor;
-use crate::media_types::{HostMouseArbitrator, MouseArbitration};
+use crate::media_types::{clamp_pointer_to_bounds, HostMouseArbitrator, MouseArbitration};
 
 const CF_UNICODETEXT_U32: u32 = 13;
 
 static CONTROL_AUTHORIZED: AtomicBool = AtomicBool::new(false);
 static SELECTED_DISPLAY_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static MOUSE_ARBITRATOR: OnceLock<Mutex<HostMouseArbitrator>> = OnceLock::new();
+static ACTIVE_SHORTCUT_MODS: OnceLock<Mutex<HashMap<String, (bool, bool, bool, bool)>>> =
+    OnceLock::new();
+static HELD_MOD_KEYS: OnceLock<Mutex<HashSet<(u16, bool)>>> = OnceLock::new();
+
+fn active_shortcut_mods() -> &'static Mutex<HashMap<String, (bool, bool, bool, bool)>> {
+    ACTIVE_SHORTCUT_MODS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn held_mod_keys() -> &'static Mutex<HashSet<(u16, bool)>> {
+    HELD_MOD_KEYS.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 fn mouse_arbitrator() -> &'static Mutex<HostMouseArbitrator> {
     MOUSE_ARBITRATOR.get_or_init(|| Mutex::new(HostMouseArbitrator::new()))
@@ -56,6 +68,37 @@ pub fn set_control_authorized(authorized: bool) {
     if !authorized {
         if let Ok(mut arb) = mouse_arbitrator().lock() {
             arb.reset();
+        }
+        if let Ok(mut map) = active_shortcut_mods().lock() {
+            map.clear();
+        }
+        let dangling: Vec<(u16, bool)> = held_mod_keys()
+            .lock()
+            .map(|mut s| s.drain().collect())
+            .unwrap_or_default();
+        if !dangling.is_empty() {
+            let inputs: Vec<INPUT> = dangling
+                .into_iter()
+                .map(|(vk, ext)| {
+                    let mut fl = KEYEVENTF_KEYUP;
+                    if ext {
+                        fl |= KEYEVENTF_EXTENDEDKEY;
+                    }
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(vk),
+                                wScan: 0,
+                                dwFlags: fl,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    }
+                })
+                .collect();
+            send_inputs(&inputs);
         }
     }
 }
@@ -181,8 +224,6 @@ pub fn compute_span_bounds() -> Option<(i32, i32, i32, i32)> {
 }
 
 fn norm_to_virtual_coords(x_norm: f64, y_norm: f64) -> (i32, i32, i32, i32) {
-    let cx = x_norm.clamp(0.0, 1.0);
-    let cy = y_norm.clamp(0.0, 1.0);
     let mon = get_selected_monitor();
 
     let (v_left, v_top, v_width, v_height) = unsafe {
@@ -194,17 +235,19 @@ fn norm_to_virtual_coords(x_norm: f64, y_norm: f64) -> (i32, i32, i32, i32) {
         )
     };
 
-    let target_x = mon.x as f64 + cx * (mon.width - 1).max(1) as f64;
-    let target_y = mon.y as f64 + cy * (mon.height - 1).max(1) as f64;
+    let (target_x, target_y) = clamp_pointer_to_bounds(
+        x_norm,
+        y_norm,
+        mon.x,
+        mon.y,
+        mon.width,
+        mon.height,
+        Some((v_left, v_top, v_width, v_height)),
+    );
 
-    let vx = (((target_x - v_left as f64) * 65535.0) / (v_width - 1).max(1) as f64).round() as i32;
-    let vy = (((target_y - v_top as f64) * 65535.0) / (v_height - 1).max(1) as f64).round() as i32;
-    (
-        vx.clamp(0, 65535),
-        vy.clamp(0, 65535),
-        target_x.round() as i32,
-        target_y.round() as i32,
-    )
+    let vx = (((target_x - v_left) as f64 * 65535.0) / (v_width - 1).max(1) as f64).round() as i32;
+    let vy = (((target_y - v_top) as f64 * 65535.0) / (v_height - 1).max(1) as f64).round() as i32;
+    (vx.clamp(0, 65535), vy.clamp(0, 65535), target_x, target_y)
 }
 
 fn send_inputs(inputs: &[INPUT]) {
@@ -410,6 +453,44 @@ fn resolve_vk(code: &str) -> Option<(u16, bool)> {
     }
 }
 
+fn is_modifier_code(code: &str) -> bool {
+    matches!(
+        code,
+        "ControlLeft"
+            | "ControlRight"
+            | "AltLeft"
+            | "AltRight"
+            | "ShiftLeft"
+            | "ShiftRight"
+            | "MetaLeft"
+            | "MetaRight"
+    )
+}
+
+fn resolve_effective_key_mods(
+    shortcuts: &mut HashMap<String, (bool, bool, bool, bool)>,
+    code: &str,
+    down: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    meta: bool,
+) -> (bool, bool, bool, bool) {
+    if is_modifier_code(code) {
+        return (false, false, false, false);
+    }
+    if down {
+        if ctrl || alt || meta {
+            shortcuts.insert(code.to_string(), (ctrl, alt, shift, meta));
+        }
+        (ctrl, alt, shift, meta)
+    } else if let Some((pc, pa, ps, pm)) = shortcuts.remove(code) {
+        (ctrl || pc, alt || pa, shift || ps, meta || pm)
+    } else {
+        (ctrl, alt, shift, meta)
+    }
+}
+
 pub fn inject_key_event(
     code: &str,
     key: &str,
@@ -422,8 +503,14 @@ pub fn inject_key_event(
     if !is_control_authorized() {
         return;
     }
-    let has_shortcut_mod = ctrl || alt || meta;
-    if !has_shortcut_mod && key.chars().count() == 1 {
+    let is_mod_key = is_modifier_code(code);
+    let (eff_ctrl, eff_alt, eff_shift, eff_meta) = active_shortcut_mods()
+        .lock()
+        .map(|mut map| resolve_effective_key_mods(&mut map, code, down, ctrl, alt, shift, meta))
+        .unwrap_or((ctrl, alt, shift, meta));
+
+    let has_shortcut_mod = eff_ctrl || eff_alt || eff_meta;
+    if !is_mod_key && !has_shortcut_mod && key.chars().count() == 1 {
         if !down {
             return;
         }
@@ -434,30 +521,37 @@ pub fn inject_key_event(
         return;
     };
 
-    let is_mod_key = matches!(
-        code,
-        "ControlLeft"
-            | "ControlRight"
-            | "AltLeft"
-            | "AltRight"
-            | "ShiftLeft"
-            | "ShiftRight"
-            | "MetaLeft"
-            | "MetaRight"
-    );
     let mut mod_keys: Vec<(u16, bool)> = Vec::new();
     if !is_mod_key {
-        if ctrl {
+        if eff_ctrl {
             mod_keys.push((0x11, false));
         }
-        if alt {
+        if eff_alt {
             mod_keys.push((0x12, false));
         }
-        if shift {
+        if eff_shift {
             mod_keys.push((0x10, false));
         }
-        if meta {
+        if eff_meta {
             mod_keys.push((0x5b, true));
+        }
+    }
+
+    if let Ok(mut held) = held_mod_keys().lock() {
+        if is_mod_key {
+            if down {
+                held.insert((vk, extended));
+            } else {
+                held.remove(&(vk, extended));
+            }
+        } else if down {
+            for &mk in &mod_keys {
+                held.insert(mk);
+            }
+        } else {
+            for &mk in &mod_keys {
+                held.remove(&mk);
+            }
         }
     }
 
@@ -606,4 +700,26 @@ pub fn spawn_emergency_hotkey_listener(flag: Arc<AtomicBool>) {
         }
         let _ = UnregisterHotKey(HWND::default(), 1);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shortcut_modifier_release_even_when_keyup_clears_ctrl_flag() {
+        let mut shortcuts = HashMap::new();
+        // Press Ctrl+C
+        let mods_down = resolve_effective_key_mods(&mut shortcuts, "KeyC", true, true, false, false, false);
+        assert_eq!(mods_down, (true, false, false, false));
+
+        // Release C with ctrl=false (common on Android/touch/quick-release) -> still remembers ctrl=true to release VK_CONTROL
+        let mods_up = resolve_effective_key_mods(&mut shortcuts, "KeyC", false, false, false, false, false);
+        assert_eq!(mods_up, (true, false, false, false));
+        assert!(shortcuts.is_empty());
+
+        // ControlLeft release with ctrl=false must be recognized as modifier key (not swallowed)
+        assert!(is_modifier_code("ControlLeft"));
+        assert_eq!(resolve_vk("ControlLeft"), Some((0x11, false)));
+    }
 }

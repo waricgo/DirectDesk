@@ -16,13 +16,16 @@ import android.os.PowerManager
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import com.directdesk.p2p.crypto.AuthRateLimiter
+import com.directdesk.p2p.crypto.Bip340Schnorr
 import com.directdesk.p2p.crypto.ConfigStore
 import com.directdesk.p2p.crypto.E2eeCrypto
 import com.directdesk.p2p.crypto.TrustedPeer
+import com.directdesk.p2p.i18n.I18n
 import com.directdesk.p2p.service.RemoteAssistService
 import com.directdesk.p2p.signaling.NostrSignalingClient
 import org.json.JSONArray
 import org.json.JSONObject
+import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
@@ -49,8 +52,10 @@ import org.webrtc.createUniversalVideoEncoderFactory
 import java.io.File
 import java.nio.ByteBuffer
 import java.security.SecureRandom
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 data class RemoteScreenInfo(
     val id: String,
@@ -79,7 +84,11 @@ interface SessionListener {
     ) {}
     fun onAuthFailed(reason: String) {}
     fun onRemoteVideoTrack(track: VideoTrack) {}
+    fun onRemoteAudioStateChanged(hasAudio: Boolean) {}
+    fun onClipboardReceived(text: String) {}
     fun onFileReceived(file: File) {}
+    fun onFileProgress(name: String, sending: Boolean, progress: Float) {}
+    fun onStats(fps: Int, bitrateKbps: Int) {}
     fun onClosed(reason: String?) {}
 }
 
@@ -157,13 +166,32 @@ class WebRtcSessionManager(
 
     private var remotePeerSessionId: String? = null
     private val pendingIce = mutableListOf<IceCandidate>()
+    private val pendingOutgoingIce = mutableListOf<IceCandidate>()
     private val activeIncomingFiles = ConcurrentHashMap<String, IncomingFileTransfer>()
+    private val outgoingFiles = ConcurrentHashMap<String, Pair<String, ByteArray>>()
+    private val fileSendExecutor = Executors.newSingleThreadExecutor()
+
+    private var remoteAudioTrack: AudioTrack? = null
+    @Volatile
+    private var audioMuted = false
+    @Volatile
+    private var initialSdpSent = false
+
+    // Stats polling
+    private var statsRunnable: Runnable? = null
+    private var lastStatsTimeMs = 0L
+    private var lastStatsBytes = 0L
+    private var lastStatsFrames = 0L
 
     // Auth state
     private var hostChallengeNonceB64: String? = null
     private var hostPeerHello: JSONObject? = null
     @Volatile
+    private var hostPromptOpen = false
+    @Volatile
     private var hostAuthenticated = false
+    @Volatile
+    private var clientAuthenticated = false
     private var clientPassword: String = ""
     private var clientAuthMode: String = "prompt"
     @Volatile
@@ -171,10 +199,141 @@ class WebRtcSessionManager(
     @Volatile
     private var closed = false
 
+    enum class AuthHelloAction {
+        IGNORE,
+        RESEND_SAME_CHALLENGE,
+        NEW_CHALLENGE,
+    }
+
     companion object {
         @Volatile
         private var factoryInitialized = false
         private val rateLimiter = AuthRateLimiter(5, 5 * 60 * 1000L)
+
+        fun optStringOrNull(obj: JSONObject, key: String): String? {
+            if (!obj.has(key) || obj.isNull(key)) return null
+            val value = obj.optString(key, "")
+            return value.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        }
+
+        fun parseAuthResultScreens(arr: JSONArray?): List<RemoteScreenInfo> {
+            val screens = mutableListOf<RemoteScreenInfo>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    screens.add(
+                        RemoteScreenInfo(
+                            id = optStringOrNull(o, "id") ?: "",
+                            name = optStringOrNull(o, "name") ?: "Monitor ${i + 1}",
+                            width = o.optInt("width", 1920),
+                            height = o.optInt("height", 1080),
+                            primary = o.optBoolean("isPrimary", o.optBoolean("primary", i == 0)),
+                        ),
+                    )
+                }
+            }
+            return screens
+        }
+
+        fun evaluateAuthHello(
+            authenticated: Boolean,
+            promptOpen: Boolean,
+            existingNonceB64: String?,
+            existingPubKey: String?,
+            incomingPubKey: String,
+        ): AuthHelloAction {
+            if (authenticated || promptOpen) return AuthHelloAction.IGNORE
+            if (existingNonceB64 != null && existingPubKey == incomingPubKey) {
+                return AuthHelloAction.RESEND_SAME_CHALLENGE
+            }
+            return AuthHelloAction.NEW_CHALLENGE
+        }
+
+        fun shouldIgnoreSignalingBye(
+            isHost: Boolean,
+            currentPeerId: String?,
+            incomingPeerId: String,
+        ): Boolean {
+            if (currentPeerId == null) return true
+            if (currentPeerId != incomingPeerId) return true
+            return false
+        }
+
+        fun preferH264InSdp(sdp: String, maxBitrateKbps: Int): String {
+            if (sdp.isEmpty()) return sdp
+            val lineSep = if (sdp.contains("\r\n")) "\r\n" else "\n"
+            val lines = sdp.split(lineSep).toMutableList()
+
+            val mIndices = lines.indices.filter { lines[it].startsWith("m=") }
+            val videoSectionBounds = mutableListOf<Pair<Int, Int>>()
+            for ((idxPos, secStart) in mIndices.withIndex()) {
+                if (!lines[secStart].startsWith("m=video ")) continue
+                val secEnd = if (idxPos + 1 < mIndices.size) mIndices[idxPos + 1] else lines.size
+                videoSectionBounds.add(secStart to secEnd)
+            }
+            if (videoSectionBounds.isEmpty()) return sdp
+
+            val ptRegex = Regex("^a=rtpmap:(\\d+) H264/", RegexOption.IGNORE_CASE)
+            val startKbps = maxBitrateKbps.coerceAtMost(8000)
+            val bweParams =
+                "x-google-min-bitrate=2000;x-google-start-bitrate=$startKbps;x-google-max-bitrate=$maxBitrateKbps"
+            var modifiedAny = false
+
+            // Iterate bottom-to-top so insertions/deletions do not shift earlier section indices
+            for ((secStart, initialEnd) in videoSectionBounds.asReversed()) {
+                val mParts = lines[secStart].split(" ")
+                val port = mParts.getOrNull(1)?.toIntOrNull()
+                if (port == 0) continue
+
+                var isInactive = false
+                for (i in (secStart + 1) until initialEnd) {
+                    if (lines[i].trim() == "a=inactive") {
+                        isInactive = true
+                        break
+                    }
+                }
+                if (isInactive) continue
+
+                val h264Pts = mutableListOf<String>()
+                for (i in secStart until initialEnd) {
+                    val m = ptRegex.find(lines[i])
+                    if (m != null) h264Pts.add(m.groupValues[1])
+                }
+                if (h264Pts.isEmpty()) continue
+
+                modifiedAny = true
+                if (mParts.size > 3) {
+                    val header = mParts.take(3)
+                    val payloads = mParts.drop(3)
+                    val reordered = h264Pts.filter { it in payloads } + payloads.filter { it !in h264Pts }
+                    lines[secStart] = (header + reordered).joinToString(" ")
+                }
+
+                for (i in secStart until initialEnd) {
+                    val line = lines[i]
+                    if (line.startsWith("a=fmtp:")) {
+                        val pt = line.substringAfter("a=fmtp:").substringBefore(" ")
+                        if (pt in h264Pts && !line.contains("x-google-start-bitrate")) {
+                            lines[i] = "$line;$bweParams"
+                        }
+                    }
+                }
+
+                var removedCount = 0
+                for (i in (initialEnd - 1) downTo (secStart + 1)) {
+                    if (lines[i].startsWith("b=AS:")) {
+                        lines.removeAt(i)
+                        removedCount++
+                    }
+                }
+                val adjustedEnd = initialEnd - removedCount
+                val cLineIdx = ((secStart + 1) until adjustedEnd).firstOrNull { lines[it].startsWith("c=") }
+                val insertAt = if (cLineIdx != null) cLineIdx + 1 else secStart + 1
+                lines.add(insertAt, "b=AS:$maxBitrateKbps")
+            }
+
+            return if (modifiedAny) lines.joinToString(lineSep) else sdp
+        }
 
         fun ensureFactoryInit(context: Context) {
             if (!factoryInitialized) {
@@ -222,13 +381,24 @@ class WebRtcSessionManager(
             val isTv = uiMode?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
             val longEdge = maxOf(w, h)
             val shortEdge = minOf(w, h)
-            val scale = if (isTv) {
-                minOf(1.0, 720.0 / shortEdge, 1280.0 / longEdge)
+            // Initialize VirtualDisplay up to 1080p on TV when display supports >= 1080p so
+            // adaptOutputFormat can switch cleanly between 720p ("auto") and 1080p without
+            // ever calling changeCaptureFormat().
+            val captureScale = if (isTv) {
+                minOf(1.0, 1080.0 / shortEdge, 1920.0 / longEdge)
             } else {
                 minOf(1.0, 1080.0 / shortEdge, 2400.0 / longEdge)
             }
-            val capW = (((w * scale).toInt() / 16) * 16).coerceAtLeast(320)
-            val capH = (((h * scale).toInt() / 16) * 16).coerceAtLeast(320)
+            val capW = (((w * captureScale).toInt() / 16) * 16).coerceAtLeast(320)
+            val capH = (((h * captureScale).toInt() / 16) * 16).coerceAtLeast(320)
+
+            val autoScale = if (isTv) {
+                minOf(1.0, 720.0 / shortEdge, 1280.0 / longEdge)
+            } else {
+                captureScale
+            }
+            val autoW = (((w * autoScale).toInt() / 16) * 16).coerceAtLeast(320)
+            val autoH = (((h * autoScale).toInt() / 16) * 16).coerceAtLeast(320)
 
             val capturer = ScreenCapturerAndroid(mediaProjectionIntent, object : MediaProjection.Callback() {
                 override fun onStop() {
@@ -238,7 +408,13 @@ class WebRtcSessionManager(
             val sth = SurfaceTextureHelper.create("DirectDeskCapture", eglBase.eglBaseContext)
             val vs = factory.createVideoSource(capturer.isScreencast)
             capturer.initialize(sth, context, vs.capturerObserver)
-            vs.adaptOutputFormat(capW, capH, 60)
+            vs.adaptOutputFormat(
+                maxOf(autoW, autoH),
+                minOf(autoW, autoH),
+                minOf(autoW, autoH),
+                maxOf(autoW, autoH),
+                60,
+            )
             capturer.startCapture(capW, capH, 60)
             return SharedScreenCapture(
                 eglBase = eglBase,
@@ -281,6 +457,41 @@ class WebRtcSessionManager(
         return list
     }
 
+    private fun resetStaleUnauthenticatedHostPc() {
+        try {
+            controlChannel?.close()
+        } catch (_: Exception) {
+        }
+        controlChannel = null
+        try {
+            fileChannel?.close()
+        } catch (_: Exception) {
+        }
+        fileChannel = null
+        try {
+            peerConnection?.close()
+        } catch (_: Exception) {
+        }
+        peerConnection = null
+        pendingIce.clear()
+        pendingOutgoingIce.clear()
+        initialSdpSent = false
+        hostChallengeNonceB64 = null
+        hostPeerHello = null
+        hostPromptOpen = false
+    }
+
+    private fun prepareHostPeer(peerId: String): Boolean {
+        if (hostAuthenticated) {
+            return remotePeerSessionId == null || remotePeerSessionId == peerId
+        }
+        if (remotePeerSessionId != null && remotePeerSessionId != peerId) {
+            resetStaleUnauthenticatedHostPc()
+        }
+        remotePeerSessionId = peerId
+        return true
+    }
+
     fun startHost() {
         listener.onStateChanged("Ожидание подключения (Nostr P2P)...")
         signaling = NostrSignalingClient(
@@ -293,14 +504,14 @@ class WebRtcSessionManager(
                 }
             },
             onPeerReady = { peerId ->
-                executor.execute {
-                    remotePeerSessionId = peerId
+                runOnExecutor {
+                    if (!prepareHostPeer(peerId)) return@runOnExecutor
                     listener.onStateChanged("Входящий P2P-запрос...")
                     ensurePeerConnection()
                 }
             },
             onPayload = { peerId, payload ->
-                executor.execute { handleSignalingPayload(peerId, payload) }
+                runOnExecutor { handleSignalingPayload(peerId, payload) }
             },
         )
         signaling?.start()
@@ -316,7 +527,8 @@ class WebRtcSessionManager(
             relays = configStore.getRelays(),
             onRelayStatus = { _, _ -> },
             onPeerReady = { peerId ->
-                executor.execute {
+                runOnExecutor {
+                    if (remotePeerSessionId != null && remotePeerSessionId != peerId) return@runOnExecutor
                     remotePeerSessionId = peerId
                     listener.onStateChanged("Устройство найдено, настройка P2P...")
                     ensurePeerConnection()
@@ -324,7 +536,7 @@ class WebRtcSessionManager(
                 }
             },
             onPayload = { peerId, payload ->
-                executor.execute { handleSignalingPayload(peerId, payload) }
+                runOnExecutor { handleSignalingPayload(peerId, payload) }
             },
         )
         signaling?.start()
@@ -340,14 +552,15 @@ class WebRtcSessionManager(
 
         val pc = f.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onIceCandidate(candidate: IceCandidate) {
-                val peerId = remotePeerSessionId ?: return
-                val msg = JSONObject().apply {
-                    put("type", "ice")
-                    put("candidate", candidate.sdp)
-                    put("sdpMid", candidate.sdpMid)
-                    put("sdpMLineIndex", candidate.sdpMLineIndex)
+                runOnExecutor {
+                    if (peerConnection == null) return@runOnExecutor
+                    if (!initialSdpSent) {
+                        pendingOutgoingIce.add(candidate)
+                        return@runOnExecutor
+                    }
+                    val peerId = remotePeerSessionId ?: return@runOnExecutor
+                    sendIceCandidate(peerId, candidate)
                 }
-                signaling?.sendEncrypted(peerId, msg)
             }
 
             override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
@@ -356,14 +569,16 @@ class WebRtcSessionManager(
                     PeerConnection.PeerConnectionState.CONNECTED -> {
                         listener.onStateChanged("Прямое P2P-соединение активно")
                         signaling?.close()
+                        if (role == "client") {
+                            mainHandler.post { startStatsPolling() }
+                        }
                     }
                     PeerConnection.PeerConnectionState.FAILED -> {
                         close("Соединение потеряно")
                     }
                     PeerConnection.PeerConnectionState.DISCONNECTED -> {
                         mainHandler.postDelayed({
-                            executor.execute {
-                                if (closed) return@execute
+                            runOnExecutor {
                                 val cur = peerConnection?.connectionState()
                                 if (cur == PeerConnection.PeerConnectionState.DISCONNECTED ||
                                     cur == PeerConnection.PeerConnectionState.FAILED
@@ -371,7 +586,7 @@ class WebRtcSessionManager(
                                     close("Соединение потеряно")
                                 }
                             }
-                        }, 3000L)
+                        }, 8000L)
                     }
                     else -> {}
                 }
@@ -385,6 +600,10 @@ class WebRtcSessionManager(
                 val track = transceiver.receiver.track()
                 if (track is VideoTrack) {
                     listener.onRemoteVideoTrack(track)
+                } else if (track is AudioTrack) {
+                    remoteAudioTrack = track
+                    track.setEnabled(!audioMuted)
+                    listener.onRemoteAudioStateChanged(true)
                 }
             }
 
@@ -414,6 +633,65 @@ class WebRtcSessionManager(
         return pc
     }
 
+    private fun setLocalDescriptionWithFallback(
+        pc: PeerConnection,
+        primary: SessionDescription,
+        fallback: SessionDescription,
+        onSuccess: (SessionDescription) -> Unit,
+    ) {
+        pc.setLocalDescription(object : SimpleSdpObserver() {
+            override fun onSetSuccess() {
+                runOnExecutor {
+                    if (peerConnection !== pc) return@runOnExecutor
+                    onSuccess(primary)
+                }
+            }
+
+            override fun onSetFailure(error: String) {
+                runOnExecutor {
+                    if (peerConnection !== pc) return@runOnExecutor
+                    if (primary.description == fallback.description) {
+                        listener.onStateChanged("SDP local error: $error")
+                        return@runOnExecutor
+                    }
+                    pc.setLocalDescription(object : SimpleSdpObserver() {
+                        override fun onSetSuccess() {
+                            runOnExecutor {
+                                if (peerConnection !== pc) return@runOnExecutor
+                                onSuccess(fallback)
+                            }
+                        }
+
+                        override fun onSetFailure(fallbackError: String) {
+                            runOnExecutor {
+                                listener.onStateChanged("SDP local error: $fallbackError")
+                            }
+                        }
+                    }, fallback)
+                }
+            }
+        }, primary)
+    }
+
+    private fun sendIceCandidate(peerId: String, candidate: IceCandidate) {
+        if (candidate.sdp.isBlank()) return
+        val msg = JSONObject().apply {
+            put("type", "ice")
+            put("candidate", candidate.sdp)
+            if (candidate.sdpMid.isNotEmpty()) put("sdpMid", candidate.sdpMid)
+            put("sdpMLineIndex", candidate.sdpMLineIndex)
+        }
+        signaling?.sendEncrypted(peerId, msg)
+    }
+
+    private fun flushPendingOutgoingIce(peerId: String) {
+        if (pendingOutgoingIce.isEmpty()) return
+        for (cand in pendingOutgoingIce) {
+            sendIceCandidate(peerId, cand)
+        }
+        pendingOutgoingIce.clear()
+    }
+
     private fun setupClientChannelsAndOffer() {
         val pc = peerConnection ?: return
         val ctrl = pc.createDataChannel("control", DataChannel.Init().apply { ordered = true })
@@ -423,15 +701,28 @@ class WebRtcSessionManager(
 
         pc.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(sdp: SessionDescription) {
-                pc.setLocalDescription(SimpleSdpObserver(), sdp)
-                val peerId = remotePeerSessionId ?: return
-                signaling?.sendEncrypted(
-                    peerId,
-                    JSONObject().apply {
-                        put("type", "offer")
-                        put("sdp", sdp.description)
-                    },
-                )
+                runOnExecutor {
+                    if (peerConnection !== pc) return@runOnExecutor
+                    val tuned = SessionDescription(sdp.type, preferH264InSdp(sdp.description, 8000))
+                    setLocalDescriptionWithFallback(pc, tuned, sdp) { applied ->
+                        val peerId = remotePeerSessionId ?: return@setLocalDescriptionWithFallback
+                        signaling?.sendEncrypted(
+                            peerId,
+                            JSONObject().apply {
+                                put("type", "offer")
+                                put("sdp", applied.description)
+                            },
+                        )
+                        initialSdpSent = true
+                        flushPendingOutgoingIce(peerId)
+                    }
+                }
+            }
+
+            override fun onCreateFailure(error: String) {
+                runOnExecutor {
+                    listener.onStateChanged("SDP offer error: $error")
+                }
             }
         }, MediaConstraints())
     }
@@ -457,7 +748,7 @@ class WebRtcSessionManager(
                     } catch (_: Exception) {
                         return
                     }
-                    executor.execute {
+                    runOnExecutor {
                         if (role == "client") handleClientControl(pkt) else handleHostControl(pkt)
                     }
                 }
@@ -469,13 +760,19 @@ class WebRtcSessionManager(
                 override fun onStateChange() {}
                 override fun onMessage(buffer: DataChannel.Buffer) {
                     if (!buffer.binary) return
-                    val frame = FileFrameCodec.decode(buffer.data)
+                    val frame = try {
+                        FileFrameCodec.decode(buffer.data)
+                    } catch (_: Exception) {
+                        return
+                    }
                     val active = activeIncomingFiles[frame.transferId] ?: return
-                    active.addChunk(frame)
+                    val progress = active.addChunk(frame)
+                    listener.onFileProgress(active.fileName, false, progress.toFloat())
                     if (frame.eof) {
                         activeIncomingFiles.remove(frame.transferId)
                         try {
                             val saved = active.finalizeFile()
+                            listener.onFileProgress(active.fileName, false, 1.0f)
                             listener.onFileReceived(saved)
                         } catch (_: Exception) {
                         }
@@ -485,51 +782,111 @@ class WebRtcSessionManager(
         }
     }
 
+    private fun runOnExecutor(block: () -> Unit) {
+        if (closed || executor.isShutdown) return
+        try {
+            executor.execute {
+                if (!closed) block()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun handleSignalingPayload(peerId: String, payload: JSONObject) {
-        remotePeerSessionId = peerId
+        if (closed) return
+        if (payload.optString("type") == "bye") {
+            if (!shouldIgnoreSignalingBye(role == "host", remotePeerSessionId, peerId)) {
+                close(optStringOrNull(payload, "reason") ?: "Сеанс завершён")
+            }
+            return
+        }
+        if (role == "host") {
+            if (!prepareHostPeer(peerId)) return
+        } else {
+            if (remotePeerSessionId != null && remotePeerSessionId != peerId) return
+            remotePeerSessionId = peerId
+        }
         val pc = ensurePeerConnection()
         when (payload.optString("type")) {
             "offer" -> if (role == "host") {
-                val sdp = SessionDescription(SessionDescription.Type.OFFER, payload.getString("sdp"))
+                val sdpStr = optStringOrNull(payload, "sdp") ?: return
+                val sdp = SessionDescription(SessionDescription.Type.OFFER, sdpStr)
                 pc.setRemoteDescription(object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
-                        drainPendingIce(pc)
-                        pc.createAnswer(object : SimpleSdpObserver() {
-                            override fun onCreateSuccess(ans: SessionDescription) {
-                                pc.setLocalDescription(SimpleSdpObserver(), ans)
-                                signaling?.sendEncrypted(
-                                    peerId,
-                                    JSONObject().apply {
-                                        put("type", "answer")
-                                        put("sdp", ans.description)
-                                    },
-                                )
-                            }
-                        }, MediaConstraints())
+                        runOnExecutor {
+                            if (peerConnection !== pc) return@runOnExecutor
+                            drainPendingIce(pc)
+                            pc.createAnswer(object : SimpleSdpObserver() {
+                                override fun onCreateSuccess(ans: SessionDescription) {
+                                    runOnExecutor {
+                                        if (peerConnection !== pc) return@runOnExecutor
+                                        val tuned = SessionDescription(
+                                            ans.type,
+                                            preferH264InSdp(ans.description, 10_000),
+                                        )
+                                        setLocalDescriptionWithFallback(pc, tuned, ans) { applied ->
+                                            signaling?.sendEncrypted(
+                                                peerId,
+                                                JSONObject().apply {
+                                                    put("type", "answer")
+                                                    put("sdp", applied.description)
+                                                },
+                                            )
+                                            initialSdpSent = true
+                                            flushPendingOutgoingIce(peerId)
+                                        }
+                                    }
+                                }
+
+                                override fun onCreateFailure(error: String) {
+                                    runOnExecutor {
+                                        listener.onStateChanged("SDP answer error: $error")
+                                    }
+                                }
+                            }, MediaConstraints())
+                        }
+                    }
+
+                    override fun onSetFailure(error: String) {
+                        runOnExecutor {
+                            listener.onStateChanged("Remote offer error: $error")
+                        }
                     }
                 }, sdp)
             }
             "answer" -> if (role == "client") {
-                val sdp = SessionDescription(SessionDescription.Type.ANSWER, payload.getString("sdp"))
+                val sdpStr = optStringOrNull(payload, "sdp") ?: return
+                val sdp = SessionDescription(SessionDescription.Type.ANSWER, sdpStr)
                 pc.setRemoteDescription(object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
-                        drainPendingIce(pc)
+                        runOnExecutor {
+                            if (peerConnection !== pc) return@runOnExecutor
+                            drainPendingIce(pc)
+                        }
+                    }
+
+                    override fun onSetFailure(error: String) {
+                        runOnExecutor {
+                            listener.onStateChanged("Remote answer error: $error")
+                        }
                     }
                 }, sdp)
             }
             "ice" -> {
-                val cand = IceCandidate(
-                    payload.optString("sdpMid", ""),
-                    payload.optInt("sdpMLineIndex", 0),
-                    payload.getString("candidate"),
-                )
+                val candidateStr = optStringOrNull(payload, "candidate") ?: return
+                val sdpMid = optStringOrNull(payload, "sdpMid") ?: ""
+                val sdpMLineIndex = if (payload.has("sdpMLineIndex") && !payload.isNull("sdpMLineIndex")) {
+                    payload.optInt("sdpMLineIndex", 0)
+                } else {
+                    0
+                }
+                val cand = IceCandidate(sdpMid, sdpMLineIndex, candidateStr)
                 if (pc.remoteDescription != null) {
                     pc.addIceCandidate(cand)
                 } else {
                     pendingIce.add(cand)
                 }
             }
-            "bye" -> close(payload.optString("reason", "Сеанс завершён"))
         }
     }
 
@@ -553,8 +910,8 @@ class WebRtcSessionManager(
     private fun scheduleAuthHelloRetry(attempt: Int) {
         if (attempt > 8 || closed || gotAuthChallenge) return
         mainHandler.postDelayed({
-            executor.execute {
-                if (!closed && !gotAuthChallenge) {
+            runOnExecutor {
+                if (!gotAuthChallenge) {
                     sendAuthHello()
                     scheduleAuthHelloRetry(attempt + 1)
                 }
@@ -646,11 +1003,104 @@ class WebRtcSessionManager(
         )
     }
 
+    fun setAudioMuted(muted: Boolean) {
+        audioMuted = muted
+        remoteAudioTrack?.setEnabled(!muted)
+    }
+
+    fun sendClipboardSync(text: String) {
+        if (text.isEmpty()) return
+        sendControl(
+            JSONObject().apply {
+                put("type", "clipboard_sync")
+                put("text", text)
+            },
+        )
+    }
+
+    fun sendAndroidNav(action: String) {
+        sendControl(
+            JSONObject().apply {
+                put("type", "android_nav")
+                put("action", action)
+            },
+        )
+    }
+
+    fun sendFile(fileName: String, bytes: ByteArray) {
+        if (closed) return
+        val cleanName = IncomingFileTransfer.sanitizeFileName(fileName)
+        val transferId = UUID.randomUUID().toString()
+        val sha256 = Bip340Schnorr.toHex(E2eeCrypto.sha256(bytes))
+        outgoingFiles[transferId] = cleanName to bytes
+        sendControl(
+            JSONObject().apply {
+                put("type", "file_offer")
+                put("transferId", transferId)
+                put("name", cleanName)
+                put("size", bytes.size.toLong())
+                put("sha256", sha256)
+            },
+        )
+    }
+
     fun sendControl(pkt: JSONObject) {
         val dc = controlChannel ?: return
         if (dc.state() != DataChannel.State.OPEN) return
         val bytes = pkt.toString().toByteArray(Charsets.UTF_8)
         dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+    }
+
+    private fun handleIncomingFileOffer(pkt: JSONObject) {
+        val tid = optStringOrNull(pkt, "transferId") ?: return
+        val name = optStringOrNull(pkt, "name") ?: "file.bin"
+        val size = pkt.optLong("size", 0L)
+        val sha256 = optStringOrNull(pkt, "sha256") ?: return
+        activeIncomingFiles[tid] = IncomingFileTransfer(
+            transferId = tid,
+            fileName = name,
+            expectedSize = size,
+            expectedSha256 = sha256,
+            context = context,
+        )
+        sendControl(
+            JSONObject().apply {
+                put("type", "file_accept")
+                put("transferId", tid)
+                put("accepted", true)
+            },
+        )
+    }
+
+    private fun handleIncomingFileAccept(pkt: JSONObject) {
+        val tid = optStringOrNull(pkt, "transferId") ?: return
+        val accepted = pkt.optBoolean("accepted", false)
+        val pending = outgoingFiles.remove(tid) ?: return
+        if (!accepted) return
+        val (fileName, bytes) = pending
+        val sha256 = Bip340Schnorr.toHex(E2eeCrypto.sha256(bytes))
+        if (closed || fileSendExecutor.isShutdown) return
+        try {
+            fileSendExecutor.execute {
+                val dc = fileChannel ?: return@execute
+                val frames = FileFrameCodec.chunkBytesForTransfer(tid, bytes, sha256)
+                for ((frame, offset, total) in frames) {
+                    if (closed || dc.state() != DataChannel.State.OPEN) break
+                    while (!closed && dc.state() == DataChannel.State.OPEN && dc.bufferedAmount() > 1024L * 1024L) {
+                        try {
+                            Thread.sleep(10L)
+                        } catch (_: InterruptedException) {
+                            return@execute
+                        }
+                    }
+                    if (closed || dc.state() != DataChannel.State.OPEN) break
+                    dc.send(DataChannel.Buffer(ByteBuffer.wrap(frame), true))
+                    val progress = if (total > 0L) (offset.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 1f
+                    listener.onFileProgress(fileName, true, progress)
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun handleClientControl(pkt: JSONObject) {
@@ -661,11 +1111,14 @@ class WebRtcSessionManager(
                 val nonceBytes = E2eeCrypto.b64Decode(nonceB64)
                 val sigB64 = E2eeCrypto.signWithIdentity(identity.privKeyPkcs8B64, nonceBytes)
                 var hmacB64: String? = null
-                if (clientPassword.isNotEmpty() && pkt.has("saltB64") && pkt.has("iterations")) {
-                    val salt = E2eeCrypto.b64Decode(pkt.getString("saltB64"))
-                    val iters = pkt.getInt("iterations")
-                    val verifier = E2eeCrypto.derivePasswordVerifier(clientPassword, salt, iters)
-                    hmacB64 = E2eeCrypto.computeChallengeHmac(verifier, nonceBytes)
+                val saltB64 = optStringOrNull(pkt, "saltB64")
+                if (clientPassword.isNotEmpty() && saltB64 != null && pkt.has("iterations") && !pkt.isNull("iterations")) {
+                    val salt = E2eeCrypto.b64Decode(saltB64)
+                    val iters = pkt.optInt("iterations", 0)
+                    if (iters > 0) {
+                        val verifier = E2eeCrypto.derivePasswordVerifier(clientPassword, salt, iters)
+                        hmacB64 = E2eeCrypto.computeChallengeHmac(verifier, nonceBytes)
+                    }
                 }
                 sendControl(
                     JSONObject().apply {
@@ -677,61 +1130,116 @@ class WebRtcSessionManager(
             }
             "auth_result" -> {
                 if (pkt.optBoolean("ok")) {
-                    val screens = mutableListOf<RemoteScreenInfo>()
-                    val arr = pkt.optJSONArray("screens")
-                    if (arr != null) {
-                        for (i in 0 until arr.length()) {
-                            val o = arr.optJSONObject(i) ?: continue
-                            screens.add(
-                                RemoteScreenInfo(
-                                    id = o.optString("id", ""),
-                                    name = o.optString("name", "Monitor ${i + 1}"),
-                                    width = o.optInt("width", 1920),
-                                    height = o.optInt("height", 1080),
-                                    primary = o.optBoolean("primary", i == 0),
-                                ),
-                            )
-                        }
-                    }
+                    clientAuthenticated = true
+                    val screens = parseAuthResultScreens(pkt.optJSONArray("screens"))
                     listener.onAuthenticated(
-                        pkt.optString("platform", "windows"),
-                        pkt.optString("deviceName", "Удалённое устройство"),
+                        optStringOrNull(pkt, "platform") ?: "windows",
+                        optStringOrNull(pkt, "deviceName") ?: "Удалённое устройство",
                         screens,
                     )
                 } else {
-                    val reason = pkt.optString("reason", "Доступ отклонён")
+                    val reason = optStringOrNull(pkt, "reason") ?: "Доступ отклонён"
                     listener.onAuthFailed(reason)
                     close(reason)
                 }
             }
             "renegotiate_offer" -> {
                 val pc = peerConnection ?: return
-                val sdp = SessionDescription(SessionDescription.Type.OFFER, pkt.getString("sdp"))
+                val sdpStr = optStringOrNull(pkt, "sdp") ?: return
+                val sdp = SessionDescription(SessionDescription.Type.OFFER, sdpStr)
                 pc.setRemoteDescription(object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
-                        pc.createAnswer(object : SimpleSdpObserver() {
-                            override fun onCreateSuccess(ans: SessionDescription) {
-                                pc.setLocalDescription(SimpleSdpObserver(), ans)
-                                sendControl(
-                                    JSONObject().apply {
-                                        put("type", "renegotiate_answer")
-                                        put("sdp", ans.description)
-                                    },
-                                )
-                            }
-                        }, MediaConstraints())
+                        runOnExecutor {
+                            if (peerConnection !== pc) return@runOnExecutor
+                            pc.createAnswer(object : SimpleSdpObserver() {
+                                override fun onCreateSuccess(ans: SessionDescription) {
+                                    runOnExecutor {
+                                        if (peerConnection !== pc) return@runOnExecutor
+                                        pc.setLocalDescription(object : SimpleSdpObserver() {
+                                            override fun onSetSuccess() {
+                                                runOnExecutor {
+                                                    if (peerConnection !== pc) return@runOnExecutor
+                                                    sendControl(
+                                                        JSONObject().apply {
+                                                            put("type", "renegotiate_answer")
+                                                            put("sdp", ans.description)
+                                                        },
+                                                    )
+                                                }
+                                            }
+
+                                            override fun onSetFailure(error: String) {
+                                                runOnExecutor {
+                                                    listener.onStateChanged("Renegotiate local answer error: $error")
+                                                }
+                                            }
+                                        }, ans)
+                                    }
+                                }
+
+                                override fun onCreateFailure(error: String) {
+                                    runOnExecutor {
+                                        listener.onStateChanged("Renegotiate answer error: $error")
+                                    }
+                                }
+                            }, MediaConstraints())
+                        }
+                    }
+
+                    override fun onSetFailure(error: String) {
+                        runOnExecutor {
+                            listener.onStateChanged("Renegotiate remote offer error: $error")
+                        }
                     }
                 }, sdp)
             }
-            "clipboard_sync" -> writeClipboard(pkt.optString("text", ""))
-            "session_bye" -> close(pkt.optString("reason", "Сеанс завершён"))
+            "clipboard_sync" -> {
+                val text = pkt.optString("text", "")
+                if (text.isNotEmpty()) {
+                    writeClipboard(text)
+                    listener.onClipboardReceived(text)
+                }
+            }
+            "file_offer" -> if (clientAuthenticated) handleIncomingFileOffer(pkt)
+            "file_accept" -> if (clientAuthenticated) handleIncomingFileAccept(pkt)
+            "session_bye" -> close(optStringOrNull(pkt, "reason") ?: "Сеанс завершён")
         }
+    }
+
+    private fun sendAuthChallenge(nonceB64: String) {
+        val pw = configStore.getPasswordRecord()
+        sendControl(
+            JSONObject().apply {
+                put("type", "auth_challenge")
+                put("nonceB64", nonceB64)
+                put("requirePassword", pw != null)
+                if (pw != null) {
+                    put("saltB64", pw.saltB64)
+                    put("iterations", pw.iterations)
+                }
+            },
+        )
     }
 
     private fun handleHostControl(pkt: JSONObject) {
         when (pkt.optString("type")) {
             "auth_hello" -> {
-                val pubKey = pkt.getString("pubKeySpkiB64")
+                val pubKey = optStringOrNull(pkt, "pubKeySpkiB64") ?: return
+                val action = evaluateAuthHello(
+                    authenticated = hostAuthenticated,
+                    promptOpen = hostPromptOpen,
+                    existingNonceB64 = hostChallengeNonceB64,
+                    existingPubKey = hostPeerHello?.let { optStringOrNull(it, "pubKeySpkiB64") },
+                    incomingPubKey = pubKey,
+                )
+                when (action) {
+                    AuthHelloAction.IGNORE -> return
+                    AuthHelloAction.RESEND_SAME_CHALLENGE -> {
+                        hostChallengeNonceB64?.let { sendAuthChallenge(it) }
+                        return
+                    }
+                    AuthHelloAction.NEW_CHALLENGE -> {}
+                }
                 val (blocked, remSec) = rateLimiter.isBlocked(pubKey)
                 if (blocked) {
                     sendControl(
@@ -746,21 +1254,12 @@ class WebRtcSessionManager(
                 }
                 hostPeerHello = pkt
                 val nonce = ByteArray(32).also { random.nextBytes(it) }
-                hostChallengeNonceB64 = E2eeCrypto.b64Encode(nonce)
-                val pw = configStore.getPasswordRecord()
-                sendControl(
-                    JSONObject().apply {
-                        put("type", "auth_challenge")
-                        put("nonceB64", hostChallengeNonceB64)
-                        put("requirePassword", pw != null)
-                        if (pw != null) {
-                            put("saltB64", pw.saltB64)
-                            put("iterations", pw.iterations)
-                        }
-                    },
-                )
+                val nonceB64 = E2eeCrypto.b64Encode(nonce)
+                hostChallengeNonceB64 = nonceB64
+                sendAuthChallenge(nonceB64)
             }
             "auth_response" -> {
+                if (hostAuthenticated || hostPromptOpen) return
                 val hello = hostPeerHello ?: return
                 val nonceB64 = hostChallengeNonceB64 ?: return
                 val pubKey = hello.getString("pubKeySpkiB64")
@@ -783,10 +1282,10 @@ class WebRtcSessionManager(
 
                 val isTrusted = configStore.getTrustedPeers().any { it.pubKeySpkiB64 == pubKey }
                 val pwRecord = configStore.getPasswordRecord()
-                val hmac = pkt.optString("hmacB64", "")
+                val hmac = optStringOrNull(pkt, "hmacB64") ?: ""
                 val passwordOk = pwRecord != null && hmac.isNotEmpty() &&
                     E2eeCrypto.verifyChallengeResponse(pwRecord, nonceB64, hmac)
-                val authMode = hello.optString("authMode", "prompt")
+                val authMode = optStringOrNull(hello, "authMode") ?: "prompt"
 
                 if (isTrusted && (pwRecord == null || passwordOk || authMode == "prompt")) {
                     completeHostAuth(hello)
@@ -809,6 +1308,7 @@ class WebRtcSessionManager(
                 } else {
                     val fp = E2eeCrypto.computeKeyFingerprint(pubKey)
                     val pairing = E2eeCrypto.computePairingCode(identity.pubKeySpkiB64, pubKey)
+                    hostPromptOpen = true
                     listener.onAuthPrompt(
                         IncomingAuthPrompt(
                             deviceId = hello.optString("deviceId"),
@@ -817,7 +1317,8 @@ class WebRtcSessionManager(
                             fingerprint = fp,
                             pairingCode = pairing,
                             onDecision = { decision ->
-                                executor.execute {
+                                runOnExecutor {
+                                    hostPromptOpen = false
                                     if (decision == "deny") {
                                         sendControl(
                                             JSONObject().apply {
@@ -850,8 +1351,15 @@ class WebRtcSessionManager(
             }
             "renegotiate_answer" -> {
                 val pc = peerConnection ?: return
-                val sdp = SessionDescription(SessionDescription.Type.ANSWER, pkt.getString("sdp"))
-                pc.setRemoteDescription(SimpleSdpObserver(), sdp)
+                val sdpStr = optStringOrNull(pkt, "sdp") ?: return
+                val sdp = SessionDescription(SessionDescription.Type.ANSWER, sdpStr)
+                pc.setRemoteDescription(object : SimpleSdpObserver() {
+                    override fun onSetFailure(error: String) {
+                        runOnExecutor {
+                            listener.onStateChanged("Renegotiate remote answer error: $error")
+                        }
+                    }
+                }, sdp)
             }
             "touch_gesture" -> {
                 if (!hostAuthenticated) return
@@ -889,7 +1397,11 @@ class WebRtcSessionManager(
             }
             "clipboard_sync" -> {
                 if (!hostAuthenticated) return
-                writeClipboard(pkt.optString("text", ""))
+                val text = pkt.optString("text", "")
+                if (text.isNotEmpty()) {
+                    writeClipboard(text)
+                    listener.onClipboardReceived(text)
+                }
             }
             "set_stream_config" -> {
                 if (!hostAuthenticated) return
@@ -899,23 +1411,13 @@ class WebRtcSessionManager(
             }
             "file_offer" -> {
                 if (!hostAuthenticated) return
-                val tid = pkt.getString("transferId")
-                activeIncomingFiles[tid] = IncomingFileTransfer(
-                    transferId = tid,
-                    fileName = pkt.getString("name"),
-                    expectedSize = pkt.getLong("size"),
-                    expectedSha256 = pkt.getString("sha256"),
-                    context = context,
-                )
-                sendControl(
-                    JSONObject().apply {
-                        put("type", "file_accept")
-                        put("transferId", tid)
-                        put("accepted", true)
-                    },
-                )
+                handleIncomingFileOffer(pkt)
             }
-            "session_bye" -> close(pkt.optString("reason", "Сеанс завершён"))
+            "file_accept" -> {
+                if (!hostAuthenticated) return
+                handleIncomingFileAccept(pkt)
+            }
+            "session_bye" -> close(optStringOrNull(pkt, "reason") ?: "Сеанс завершён")
         }
     }
 
@@ -1003,11 +1505,21 @@ class WebRtcSessionManager(
         }
     }
 
+    private fun applyOutputFormat5Arg(vs: VideoSource?, capW: Int, capH: Int, maxFps: Int) {
+        vs ?: return
+        val landW = maxOf(capW, capH)
+        val landH = minOf(capW, capH)
+        val portW = minOf(capW, capH)
+        val portH = maxOf(capW, capH)
+        vs.adaptOutputFormat(landW, landH, portW, portH, maxFps)
+    }
+
     private fun applyStreamConfig(preset: String, maxFps: Int) {
         try {
             val (capW, capH, bitrateBps) = computeCaptureConfig(preset)
-            (sharedCapture?.videoSource ?: videoSource)?.adaptOutputFormat(capW, capH, maxFps)
-            (sharedCapture?.capturer ?: screenCapturer)?.changeCaptureFormat(capW, capH, maxFps)
+            // NEVER call changeCaptureFormat on SharedScreenCapture (triggers MediaProjection.onStop on Android 14 / Xiaomi TV).
+            // 5-arg adaptOutputFormat adapts resolution, fps, and orientation cleanly in VideoSource.
+            applyOutputFormat5Arg(sharedCapture?.videoSource ?: videoSource, capW, capH, maxFps)
             val sender = localVideoSender ?: return
             val params = sender.parameters
             params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
@@ -1037,8 +1549,7 @@ class WebRtcSessionManager(
             val (capW, capH, bps) = computeCaptureConfig("auto")
             bitrateBps = bps
             try {
-                sc.videoSource.adaptOutputFormat(capW, capH, 60)
-                sc.capturer.changeCaptureFormat(capW, capH, 60)
+                applyOutputFormat5Arg(sc.videoSource, capW, capH, 60)
             } catch (_: Exception) {
             }
             vt = f.createVideoTrack("DD_SCREEN", sc.videoSource)
@@ -1052,10 +1563,14 @@ class WebRtcSessionManager(
             nativeScreenH = dm.heightPixels.coerceAtLeast(320)
             val (capW, capH, bps) = computeCaptureConfig("auto")
             bitrateBps = bps
+            val (maxCapW, maxCapH, _) = computeCaptureConfig("1080p")
 
             val capturer = ScreenCapturerAndroid(intent, object : MediaProjection.Callback() {
                 override fun onStop() {
-                    close("Захват экрана остановлен")
+                    val lang = I18n.resolveLanguage(configStore.language)
+                    val reason = I18n.t(lang, "captureStopped").takeIf { it != "captureStopped" }
+                        ?: "Screen capture stopped"
+                    close(reason)
                 }
             })
             screenCapturer = capturer
@@ -1064,8 +1579,8 @@ class WebRtcSessionManager(
             val vs = f.createVideoSource(capturer.isScreencast)
             videoSource = vs
             capturer.initialize(sth, context, vs.capturerObserver)
-            vs.adaptOutputFormat(capW, capH, 60)
-            capturer.startCapture(capW, capH, 60)
+            applyOutputFormat5Arg(vs, capW, capH, 60)
+            capturer.startCapture(maxCapW, maxCapH, 60)
             vt = f.createVideoTrack("DD_SCREEN", vs)
         }
 
@@ -1089,75 +1604,91 @@ class WebRtcSessionManager(
         val maxKbps = (bitrateBps / 1000).coerceAtLeast(2000)
         pc.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(sdp: SessionDescription) {
-                val tuned = SessionDescription(sdp.type, preferH264InSdp(sdp.description, maxKbps))
-                pc.setLocalDescription(SimpleSdpObserver(), tuned)
-                sendControl(
-                    JSONObject().apply {
-                        put("type", "renegotiate_offer")
-                        put("sdp", tuned.description)
-                    },
-                )
+                runOnExecutor {
+                    if (peerConnection !== pc) return@runOnExecutor
+                    val tuned = SessionDescription(sdp.type, preferH264InSdp(sdp.description, maxKbps))
+                    setLocalDescriptionWithFallback(pc, tuned, sdp) { applied ->
+                        sendControl(
+                            JSONObject().apply {
+                                put("type", "renegotiate_offer")
+                                put("sdp", applied.description)
+                            },
+                        )
+                    }
+                }
+            }
+
+            override fun onCreateFailure(error: String) {
+                runOnExecutor {
+                    listener.onStateChanged("Renegotiate offer error: $error")
+                }
             }
         }, MediaConstraints())
     }
 
-    private fun preferH264InSdp(sdp: String, maxBitrateKbps: Int): String {
-        val lines = sdp.split("\r\n").toMutableList()
-        // Strip TWCC so Android relies on our 16 Mbps REMB + RTCP RR loss BWE instead of delay-based panic
-        lines.removeAll { l ->
-            l.contains("transport-cc", ignoreCase = true) ||
-                l.contains("draft-holmer-rmcat-transport-wide-cc", ignoreCase = true)
-        }
-        val mVideoIdx = lines.indexOfFirst { it.startsWith("m=video ") }
-        if (mVideoIdx < 0) return sdp
-
-        val videoSectionEnd = lines.withIndex()
-            .firstOrNull { (idx, l) -> idx > mVideoIdx && l.startsWith("m=") }
-            ?.index ?: lines.size
-
-        val h264Pts = mutableListOf<String>()
-        val ptRegex = Regex("^a=rtpmap:(\\d+) H264/", RegexOption.IGNORE_CASE)
-        for (i in mVideoIdx until videoSectionEnd) {
-            val m = ptRegex.find(lines[i])
-            if (m != null) h264Pts.add(m.groupValues[1])
-        }
-        if (h264Pts.isEmpty()) return sdp
-
-        val parts = lines[mVideoIdx].split(" ")
-        if (parts.size > 3) {
-            val header = parts.take(3)
-            val payloads = parts.drop(3)
-            val reordered = h264Pts.filter { it in payloads } + payloads.filter { it !in h264Pts }
-            lines[mVideoIdx] = (header + reordered).joinToString(" ")
-        }
-
-        // Set steady high start/min/max bitrates so motion after idle never probes from ~300 kbps
-        val startKbps = maxBitrateKbps.coerceAtMost(8000)
-        val bweParams = "x-google-min-bitrate=2000;x-google-start-bitrate=$startKbps;x-google-max-bitrate=$maxBitrateKbps"
-        for (i in mVideoIdx until videoSectionEnd) {
-            val line = lines[i]
-            if (line.startsWith("a=fmtp:")) {
-                val pt = line.substringAfter("a=fmtp:").substringBefore(" ")
-                if (pt in h264Pts && !line.contains("x-google-start-bitrate")) {
-                    lines[i] = "$line;$bweParams"
+    private fun startStatsPolling() {
+        stopStatsPolling()
+        lastStatsTimeMs = System.currentTimeMillis()
+        lastStatsBytes = 0L
+        lastStatsFrames = 0L
+        val r = object : Runnable {
+            override fun run() {
+                if (closed) return
+                val pc = peerConnection ?: return
+                pc.getStats { report ->
+                    if (closed) return@getStats
+                    var videoBytes = 0L
+                    var videoFrames = 0L
+                    var reportedFps: Double? = null
+                    for (stats in report.statsMap.values) {
+                        if (stats.type == "inbound-rtp") {
+                            val kind = stats.members["kind"]?.toString()
+                                ?: stats.members["mediaType"]?.toString()
+                            if (kind == "video") {
+                                (stats.members["bytesReceived"] as? Number)?.toLong()?.let {
+                                    videoBytes += it
+                                }
+                                (stats.members["framesDecoded"] as? Number)?.toLong()?.let {
+                                    videoFrames += it
+                                }
+                                (stats.members["framesPerSecond"] as? Number)?.toDouble()?.let {
+                                    reportedFps = it
+                                }
+                            }
+                        }
+                    }
+                    val now = System.currentTimeMillis()
+                    val dtMs = (now - lastStatsTimeMs).coerceAtLeast(1L)
+                    val bitrateKbps = if (lastStatsBytes > 0L && videoBytes >= lastStatsBytes) {
+                        (((videoBytes - lastStatsBytes) * 8.0) / dtMs).roundToInt().coerceAtLeast(0)
+                    } else {
+                        0
+                    }
+                    val fps = reportedFps?.roundToInt()?.coerceAtLeast(0)
+                        ?: if (lastStatsFrames > 0L && videoFrames >= lastStatsFrames) {
+                            (((videoFrames - lastStatsFrames) * 1000.0) / dtMs).roundToInt().coerceAtLeast(0)
+                        } else {
+                            0
+                        }
+                    lastStatsTimeMs = now
+                    lastStatsBytes = videoBytes
+                    lastStatsFrames = videoFrames
+                    if (videoBytes > 0L || videoFrames > 0L) {
+                        listener.onStats(fps, bitrateKbps)
+                    }
+                }
+                if (!closed) {
+                    mainHandler.postDelayed(this, 1000L)
                 }
             }
         }
+        statsRunnable = r
+        mainHandler.postDelayed(r, 1000L)
+    }
 
-        // Remove any existing b=AS: inside m=video section and inject target b=AS after c=IN
-        var removedCount = 0
-        for (i in (videoSectionEnd - 1) downTo (mVideoIdx + 1)) {
-            if (lines[i].startsWith("b=AS:")) {
-                lines.removeAt(i)
-                removedCount++
-            }
-        }
-        val adjustedEnd = videoSectionEnd - removedCount
-        val cLineIdx = ((mVideoIdx + 1) until adjustedEnd).firstOrNull { lines[it].startsWith("c=") }
-        val insertAt = if (cLineIdx != null) cLineIdx + 1 else mVideoIdx + 1
-        lines.add(insertAt, "b=AS:$maxBitrateKbps")
-
-        return lines.joinToString("\r\n")
+    private fun stopStatsPolling() {
+        statsRunnable?.let { mainHandler.removeCallbacks(it) }
+        statsRunnable = null
     }
 
     private fun adjustVolume(direction: Int) {
@@ -1173,43 +1704,70 @@ class WebRtcSessionManager(
     }
 
     fun close(reason: String? = null) {
-        if (closed) return
+        closeWithCallback(reason, null)
+    }
+
+    internal fun closeWithCallback(reason: String? = null, onComplete: (() -> Unit)? = null) {
+        if (closed) {
+            onComplete?.invoke()
+            return
+        }
         closed = true
-        executor.execute {
-            try {
-                sendControl(
-                    JSONObject().apply {
-                        put("type", "session_bye")
-                        if (reason != null) put("reason", reason)
-                    },
-                )
-            } catch (_: Exception) {
-            }
-            if (sharedCapture == null) {
+        mainHandler.post { stopStatsPolling() }
+        remoteAudioTrack = null
+        outgoingFiles.clear()
+        fileSendExecutor.shutdownNow()
+        if (executor.isShutdown) {
+            onComplete?.invoke()
+            return
+        }
+        try {
+            executor.execute {
                 try {
-                    screenCapturer?.stopCapture()
-                    screenCapturer?.dispose()
+                    if (reason != null && controlChannel?.state() == DataChannel.State.OPEN) {
+                        sendControl(
+                            JSONObject().apply {
+                                put("type", "session_bye")
+                                put("reason", reason)
+                            },
+                        )
+                        try {
+                            Thread.sleep(80L)
+                        } catch (_: InterruptedException) {
+                        }
+                    }
                 } catch (_: Exception) {
                 }
+                if (sharedCapture == null) {
+                    try {
+                        screenCapturer?.stopCapture()
+                        screenCapturer?.dispose()
+                    } catch (_: Exception) {
+                    }
+                }
+                localVideoSender = null
+                try {
+                    localVideoTrack?.setEnabled(false)
+                    localVideoTrack?.dispose()
+                } catch (_: Exception) {
+                }
+                if (sharedCapture == null) {
+                    videoSource?.dispose()
+                    surfaceTextureHelper?.dispose()
+                }
+                releaseLowLatencyLocks()
+                controlChannel?.close()
+                fileChannel?.close()
+                peerConnection?.close()
+                peerConnection = null
+                signaling?.close()
+                signaling = null
+                listener.onClosed(reason)
+                onComplete?.invoke()
+                executor.shutdown()
             }
-            localVideoSender = null
-            try {
-                localVideoTrack?.setEnabled(false)
-                localVideoTrack?.dispose()
-            } catch (_: Exception) {
-            }
-            if (sharedCapture == null) {
-                videoSource?.dispose()
-                surfaceTextureHelper?.dispose()
-            }
-            releaseLowLatencyLocks()
-            controlChannel?.close()
-            fileChannel?.close()
-            peerConnection?.close()
-            peerConnection = null
-            signaling?.close()
-            signaling = null
-            listener.onClosed(reason)
+        } catch (_: Exception) {
+            onComplete?.invoke()
         }
     }
 }

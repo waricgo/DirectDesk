@@ -130,12 +130,19 @@ class NostrSignalingClient(
     private val sockets = ConcurrentHashMap<String, WebSocket>()
     private val seenEvents = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val peerEphKeys = ConcurrentHashMap<String, String>()
+    private val reconnectAttempts = ConcurrentHashMap<String, Int>()
+    private val pendingReconnects = ConcurrentHashMap<String, Boolean>()
     private var retryExecutor: ScheduledExecutorService? = null
+    private var reconnectExecutor: ScheduledExecutorService? = null
     @Volatile
     private var closed = false
 
     fun start() {
         closed = false
+        reconnectAttempts.clear()
+        pendingReconnects.clear()
+        reconnectExecutor?.shutdownNow()
+        reconnectExecutor = Executors.newSingleThreadScheduledExecutor()
         for (url in relays) {
             connectRelay(url)
         }
@@ -148,11 +155,32 @@ class NostrSignalingClient(
                 } else {
                     sendHello()
                 }
-            }, 400, 2000, TimeUnit.MILLISECONDS)
+            }, 1500, 1500, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun scheduleReconnect(url: String) {
+        if (closed) return
+        val exec = reconnectExecutor ?: return
+        if (exec.isShutdown) return
+        if (pendingReconnects.putIfAbsent(url, true) != null) return
+        val attempt = reconnectAttempts[url] ?: 0
+        reconnectAttempts[url] = attempt + 1
+        val delayMs = (3000L shl attempt.coerceAtMost(3)).coerceAtMost(30_000L)
+        try {
+            exec.schedule({
+                pendingReconnects.remove(url)
+                if (!closed) {
+                    connectRelay(url)
+                }
+            }, delayMs, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+            pendingReconnects.remove(url)
         }
     }
 
     private fun connectRelay(url: String) {
+        if (closed) return
         val req = Request.Builder().url(url).build()
         client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -160,6 +188,8 @@ class NostrSignalingClient(
                     webSocket.close(1000, "closed")
                     return
                 }
+                reconnectAttempts[url] = 0
+                pendingReconnects.remove(url)
                 sockets[url] = webSocket
                 val filter = JSONObject().apply {
                     put("kinds", JSONArray().apply { put(NOSTR_EPHEMERAL_KIND) })
@@ -172,6 +202,9 @@ class NostrSignalingClient(
                 }
                 webSocket.send(reqMsg.toString())
                 onRelayStatus(sockets.size, relays.size)
+                if (role == "client" && peerEphKeys.isEmpty()) {
+                    sendHello()
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -179,13 +212,19 @@ class NostrSignalingClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                sockets.remove(url)
+                sockets.remove(url, webSocket)
                 onRelayStatus(sockets.size, relays.size)
+                if (!closed) {
+                    scheduleReconnect(url)
+                }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                sockets.remove(url)
+                sockets.remove(url, webSocket)
                 onRelayStatus(sockets.size, relays.size)
+                if (!closed) {
+                    scheduleReconnect(url)
+                }
             }
         })
     }
@@ -288,6 +327,9 @@ class NostrSignalingClient(
         closed = true
         retryExecutor?.shutdownNow()
         retryExecutor = null
+        reconnectExecutor?.shutdownNow()
+        reconnectExecutor = null
+        pendingReconnects.clear()
         for (ws in sockets.values) {
             try {
                 ws.send("[\"CLOSE\",\"$subId\"]")

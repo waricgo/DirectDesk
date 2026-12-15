@@ -13,6 +13,13 @@ data class TrustedPeer(
     val addedAt: Long,
 )
 
+data class RecentDevice(
+    val id: String,
+    val label: String,
+    val platform: String,
+    val lastConnectedAt: Long,
+)
+
 class ConfigStore(context: Context) {
     private val prefs = context.getSharedPreferences("directdesk_prefs", Context.MODE_PRIVATE)
 
@@ -98,6 +105,88 @@ class ConfigStore(context: Context) {
 
     fun removeTrustedPeer(pubKeySpkiB64: String) {
         saveTrustedPeers(getTrustedPeers().filterNot { it.pubKeySpkiB64 == pubKeySpkiB64 })
+    }
+
+    fun deleteTrustedKey(pubKeyB64: String) {
+        removeTrustedPeer(pubKeyB64)
+    }
+
+    fun loadRecentDevices(): List<RecentDevice> {
+        val raw = prefs.getString("recent_devices", "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<RecentDevice>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = E2eeCrypto.normalizeDeviceId(o.optString("id", ""))
+                if (!E2eeCrypto.isValidDeviceId(id)) continue
+                list.add(
+                    RecentDevice(
+                        id = id,
+                        label = o.optString("label", "").trim(),
+                        platform = o.optString("platform", ""),
+                        lastConnectedAt = o.optLong("lastConnectedAt", 0L),
+                    ),
+                )
+            }
+            list.sortedByDescending { it.lastConnectedAt }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun upsertRecentDevice(id: String, label: String, platform: String = "") {
+        val cleanId = E2eeCrypto.normalizeDeviceId(id)
+        if (!E2eeCrypto.isValidDeviceId(cleanId)) return
+        val existing = loadRecentDevices()
+        val prev = existing.firstOrNull { it.id == cleanId }
+        val resolvedLabel = label.trim().ifEmpty { prev?.label ?: "" }
+        val resolvedPlatform = platform.trim().ifEmpty { prev?.platform ?: "" }
+        val updated = listOf(
+            RecentDevice(
+                id = cleanId,
+                label = resolvedLabel,
+                platform = resolvedPlatform,
+                lastConnectedAt = System.currentTimeMillis(),
+            ),
+        ) + existing.filterNot { it.id == cleanId }
+        saveRecentDevices(updated.take(20))
+    }
+
+    fun removeRecentDevice(id: String) {
+        val cleanId = E2eeCrypto.normalizeDeviceId(id)
+        saveRecentDevices(loadRecentDevices().filterNot { it.id == cleanId })
+    }
+
+    private fun saveRecentDevices(list: List<RecentDevice>) {
+        val arr = JSONArray()
+        for (d in list) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", d.id)
+                    put("label", d.label)
+                    put("platform", d.platform)
+                    put("lastConnectedAt", d.lastConnectedAt)
+                },
+            )
+        }
+        prefs.edit().putString("recent_devices", arr.toString()).apply()
+    }
+
+    fun loadDefaultQuality(): String {
+        val v = prefs.getString("default_quality", "auto") ?: "auto"
+        return if (v in setOf("auto", "720p", "1080p", "1440p", "original")) v else "auto"
+    }
+
+    fun saveDefaultQuality(preset: String) {
+        val clean = if (preset in setOf("auto", "720p", "1080p", "1440p", "original")) preset else "auto"
+        prefs.edit().putString("default_quality", clean).apply()
+    }
+
+    fun loadCursorFollow(): Boolean = prefs.getBoolean("cursor_follow", true)
+
+    fun saveCursorFollow(enabled: Boolean) {
+        prefs.edit().putBoolean("cursor_follow", enabled).apply()
     }
 
     private fun saveTrustedPeers(list: List<TrustedPeer>) {

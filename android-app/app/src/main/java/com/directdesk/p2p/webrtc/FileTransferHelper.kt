@@ -136,13 +136,57 @@ object FileFrameCodec {
         buffer.get(payload)
 
         val json = JSONObject(String(headerBytes, Charsets.UTF_8))
+        val sha = if (json.has("sha256") && !json.isNull("sha256")) {
+            json.optString("sha256", "").takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        } else {
+            null
+        }
         return FileFrame(
             transferId = json.getString("transferId"),
             offset = json.getLong("offset"),
             totalSize = json.getLong("totalSize"),
             eof = json.getBoolean("eof"),
-            sha256 = if (json.has("sha256")) json.optString("sha256") else null,
+            sha256 = sha,
             payload = payload,
         )
+    }
+
+    fun chunkBytesForTransfer(
+        transferId: String,
+        bytes: ByteArray,
+        sha256Hex: String,
+        chunkSize: Int = CHUNK_SIZE,
+    ): List<Triple<ByteArray, Long, Long>> {
+        val totalSize = bytes.size.toLong()
+        if (bytes.isEmpty()) {
+            val frame = encode(
+                transferId = transferId,
+                offset = 0L,
+                totalSize = 0L,
+                eof = true,
+                sha256 = sha256Hex,
+                payload = ByteArray(0),
+            )
+            return listOf(Triple(frame, 0L, 0L))
+        }
+        val step = chunkSize.coerceAtLeast(1024)
+        val frames = ArrayList<Triple<ByteArray, Long, Long>>((bytes.size + step - 1) / step)
+        var offset = 0
+        while (offset < bytes.size) {
+            val end = (offset + step).coerceAtMost(bytes.size)
+            val eof = end >= bytes.size
+            val chunk = bytes.copyOfRange(offset, end)
+            val frame = encode(
+                transferId = transferId,
+                offset = offset.toLong(),
+                totalSize = totalSize,
+                eof = eof,
+                sha256 = if (eof) sha256Hex else null,
+                payload = chunk,
+            )
+            frames.add(Triple(frame, end.toLong(), totalSize))
+            offset = end
+        }
+        return frames
     }
 }

@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.directdesk.p2p.R
@@ -26,11 +27,16 @@ import com.directdesk.p2p.webrtc.SharedScreenCapture
 import com.directdesk.p2p.webrtc.WebRtcSessionManager
 import org.webrtc.EglBase
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ScreenHostService : Service() {
 
     private var sharedCapture: SharedScreenCapture? = null
     private var sessionManager: WebRtcSessionManager? = null
+    private var captureGeneration = 0L
+    private var lastCaptureInitAtMs = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private fun currentLang(): String {
@@ -73,14 +79,38 @@ class ScreenHostService : Service() {
             } else {
                 startForeground(NOTIF_ID, notif)
             }
+            val now = SystemClock.elapsedRealtime()
+            val validExisting = sharedCapture != null && isRunning && sessionManager != null
+            if (validExisting && (now - lastCaptureInitAtMs) < 1500L) {
+                return START_NOT_STICKY
+            }
+            lastCaptureInitAtMs = now
             initSharedCapture(projData)
+            startHostSession()
+        } else if (sharedCapture != null && !isRunning) {
             startHostSession()
         }
         return START_NOT_STICKY
     }
 
     private fun initSharedCapture(projData: Intent) {
-        sharedCapture?.release()
+        val prevMgr = sessionManager
+        sessionManager = null
+        val prevCapture = sharedCapture
+        sharedCapture = null
+        if (prevMgr != null) {
+            val latch = CountDownLatch(1)
+            prevMgr.closeWithCallback(null) {
+                latch.countDown()
+            }
+            try {
+                latch.await(400L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+            }
+        }
+        prevCapture?.release()
+
+        val gen = ++captureGeneration
         val egl = EglBase.create()
         val factory = WebRtcSessionManager.createSharedFactory(this, egl)
         sharedCapture = WebRtcSessionManager.createSharedScreenCapture(
@@ -89,17 +119,26 @@ class ScreenHostService : Service() {
             factory = factory,
             mediaProjectionIntent = projData,
             onProjectionStopped = {
-                mainHandler.post { stopHostAndSelf() }
+                mainHandler.post {
+                    if (gen != captureGeneration) return@post
+                    val lang = currentLang()
+                    val reason = I18n.t(lang, "captureStopped").takeIf { it != "captureStopped" }
+                        ?: "Screen capture stopped"
+                    stopHostAndSelf(reason)
+                }
             },
         )
     }
 
     private fun startHostSession() {
         val sc = sharedCapture ?: return
-        sessionManager?.close()
+        val prevMgr = sessionManager
+        sessionManager = null
+        prevMgr?.close()
         isRunning = true
 
-        val mgr = WebRtcSessionManager(
+        lateinit var mgr: WebRtcSessionManager
+        mgr = WebRtcSessionManager(
             context = this,
             role = "host",
             configStore = ConfigStore(this),
@@ -107,6 +146,7 @@ class ScreenHostService : Service() {
             sharedCapture = sc,
             listener = object : SessionListener {
                 override fun onStateChanged(state: String) {
+                    if (sessionManager !== mgr) return
                     currentStatus = state
                     updateNotification(state)
                     mainHandler.post { statusCallback?.invoke(state) }
@@ -114,6 +154,7 @@ class ScreenHostService : Service() {
 
                 override fun onAuthPrompt(prompt: IncomingAuthPrompt) {
                     mainHandler.post {
+                        if (sessionManager !== mgr) return@post
                         pendingPrompt = prompt
                         if (promptCallback != null) {
                             promptCallback?.invoke(prompt)
@@ -131,6 +172,7 @@ class ScreenHostService : Service() {
                     peerName: String,
                     screens: List<RemoteScreenInfo>,
                 ) {
+                    if (sessionManager !== mgr) return
                     val lang = currentLang()
                     val msg = I18n.t(lang, "hostActiveSession", "peer" to peerName)
                     currentStatus = msg
@@ -139,6 +181,7 @@ class ScreenHostService : Service() {
                 }
 
                 override fun onFileReceived(file: File) {
+                    if (sessionManager !== mgr) return
                     val lang = currentLang()
                     mainHandler.post {
                         Toast.makeText(
@@ -151,12 +194,13 @@ class ScreenHostService : Service() {
 
                 override fun onClosed(reason: String?) {
                     mainHandler.post {
+                        if (sessionManager !== mgr) return@post
                         pendingPrompt = null
                         if (isRunning && sharedCapture != null) {
                             currentStatus = I18n.t(currentLang(), "androidNotifReady")
                             statusCallback?.invoke(currentStatus)
                             mainHandler.postDelayed({
-                                if (isRunning && sharedCapture != null) {
+                                if (isRunning && sharedCapture != null && sessionManager === mgr) {
                                     startHostSession()
                                 }
                             }, 900)
@@ -169,24 +213,44 @@ class ScreenHostService : Service() {
         mgr.startHost()
     }
 
-    private fun stopHostAndSelf() {
+    private fun stopHostAndSelf(closeReason: String? = null) {
         val lang = currentLang()
+        val reason = closeReason ?: I18n.t(lang, "btnEndSession")
+        captureGeneration++
         isRunning = false
         pendingPrompt = null
-        sessionManager?.close(I18n.t(lang, "btnEndSession"))
+        val mgr = sessionManager
         sessionManager = null
-        sharedCapture?.release()
+        val sc = sharedCapture
         sharedCapture = null
-        currentStatus = I18n.t(lang, "androidStatusIdle")
+        currentStatus = if (closeReason != null) closeReason else I18n.t(lang, "androidStatusIdle")
         mainHandler.post { statusCallback?.invoke(currentStatus) }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (mgr != null) {
+            val finished = AtomicBoolean(false)
+            val finishShutdown = {
+                if (finished.compareAndSet(false, true)) {
+                    sc?.release()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
+            mainHandler.postDelayed({ finishShutdown() }, 600L)
+            mgr.closeWithCallback(reason) {
+                mainHandler.post { finishShutdown() }
+            }
+        } else {
+            sc?.release()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
     }
 
     override fun onDestroy() {
+        captureGeneration++
         isRunning = false
-        sessionManager?.close()
+        val mgr = sessionManager
         sessionManager = null
+        mgr?.close()
         sharedCapture?.release()
         sharedCapture = null
         super.onDestroy()
