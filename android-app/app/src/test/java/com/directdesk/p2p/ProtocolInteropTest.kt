@@ -3,6 +3,7 @@ package com.directdesk.p2p
 import com.directdesk.p2p.crypto.Bip340Schnorr
 import com.directdesk.p2p.crypto.E2eeCrypto
 import com.directdesk.p2p.diag.DiagLog
+import com.directdesk.p2p.service.AccessibilityTextEditor
 import com.directdesk.p2p.webrtc.FileFrameCodec
 import com.directdesk.p2p.webrtc.IncomingFileTransfer
 import com.directdesk.p2p.webrtc.WebRtcSessionManager
@@ -386,5 +387,188 @@ class ProtocolInteropTest {
         assertEquals("application/zip", IncomingFileTransfer.guessMimeType("archive.zip"))
         assertEquals("application/octet-stream", IncomingFileTransfer.guessMimeType("no_extension_file"))
         assertEquals("application/octet-stream", IncomingFileTransfer.guessMimeType("mystery.unknownext123"))
+    }
+
+    @Test
+    fun accessibilityTextEditorInsertHandlesHintAppendPasteCursorAndSelection() {
+        // Hint text is treated as empty so typing replaces placeholder cleanly
+        assertEquals(
+            "йцу" to 3,
+            AccessibilityTextEditor.computeInsert(
+                current = "Поиск в Google Play",
+                isHint = true,
+                selStart = 0,
+                selEnd = 0,
+                cursorAtStart = false,
+                inserted = "йцу",
+            ),
+        )
+
+        // Multi-char paste appends instead of overwriting existing text when selection is unknown (-1/-1 or 0/0)
+        assertEquals(
+            "йцукен" to 6,
+            AccessibilityTextEditor.computeInsert(
+                current = "йцу",
+                isHint = false,
+                selStart = -1,
+                selEnd = -1,
+                cursorAtStart = false,
+                inserted = "кен",
+            ),
+        )
+        assertEquals(
+            "йцукен" to 6,
+            AccessibilityTextEditor.computeInsert(
+                current = "йцу",
+                isHint = false,
+                selStart = 0,
+                selEnd = 0,
+                cursorAtStart = false,
+                inserted = "кен",
+            ),
+        )
+
+        // Explicit cursor at start (user pressed Home / Left to 0) inserts at index 0
+        assertEquals(
+            "АБйцу" to 2,
+            AccessibilityTextEditor.computeInsert(
+                current = "йцу",
+                isHint = false,
+                selStart = 0,
+                selEnd = 0,
+                cursorAtStart = true,
+                inserted = "АБ",
+            ),
+        )
+
+        // Mid-word insertion at cursor
+        assertEquals(
+            "йХцу" to 2,
+            AccessibilityTextEditor.computeInsert(
+                current = "йцу",
+                isHint = false,
+                selStart = 1,
+                selEnd = 1,
+                cursorAtStart = false,
+                inserted = "Х",
+            ),
+        )
+
+        // Non-empty selection range is replaced cleanly
+        assertEquals(
+            "hello TV!" to 8,
+            AccessibilityTextEditor.computeInsert(
+                current = "hello world!",
+                isHint = false,
+                selStart = 6,
+                selEnd = 11,
+                cursorAtStart = false,
+                inserted = "TV",
+            ),
+        )
+    }
+
+    @Test
+    fun accessibilityTextEditorDeleteStrictNoOpWhenEmptyOrHintAndHandlesUnicode() {
+        // Strict NO-OP on empty or hint text (never triggers Back or modifies hint)
+        assertNull(AccessibilityTextEditor.computeDelete("", false, -1, -1, false, forward = false, clearAll = false))
+        assertNull(AccessibilityTextEditor.computeDelete("", false, 0, 0, true, forward = true, clearAll = false))
+        assertNull(AccessibilityTextEditor.computeDelete("", false, -1, -1, false, forward = false, clearAll = true))
+        assertNull(AccessibilityTextEditor.computeDelete("Поиск...", true, 0, 0, false, forward = false, clearAll = false))
+        assertNull(AccessibilityTextEditor.computeDelete("Поиск...", true, 0, 0, true, forward = true, clearAll = false))
+        assertNull(AccessibilityTextEditor.computeDelete("Поиск...", true, -1, -1, false, forward = false, clearAll = true))
+
+        // Cyrillic Backspace from end when selection is -1/-1 or 0/0 without cursorAtStart
+        assertEquals(
+            "йц" to 2,
+            AccessibilityTextEditor.computeDelete("йцу", false, -1, -1, false, forward = false, clearAll = false),
+        )
+        assertEquals(
+            "йц" to 2,
+            AccessibilityTextEditor.computeDelete("йцу", false, 0, 0, false, forward = false, clearAll = false),
+        )
+
+        // Backspace at index 0 when cursorAtStart=true is a strict no-op
+        assertNull(
+            AccessibilityTextEditor.computeDelete("йцу", false, 0, 0, true, forward = false, clearAll = false),
+        )
+
+        // Mid-word Backspace and forward Delete
+        assertEquals(
+            "йу" to 1,
+            AccessibilityTextEditor.computeDelete("йцу", false, 2, 2, false, forward = false, clearAll = false),
+        )
+        assertEquals(
+            "йу" to 1,
+            AccessibilityTextEditor.computeDelete("йцу", false, 1, 1, false, forward = true, clearAll = false),
+        )
+
+        // Forward Delete at start (cursorAtStart=true) vs end/unknown (no-op)
+        assertEquals(
+            "цу" to 0,
+            AccessibilityTextEditor.computeDelete("йцу", false, 0, 0, true, forward = true, clearAll = false),
+        )
+        assertNull(
+            AccessibilityTextEditor.computeDelete("йцу", false, 0, 0, false, forward = true, clearAll = false),
+        )
+        assertNull(
+            AccessibilityTextEditor.computeDelete("йцу", false, 3, 3, false, forward = true, clearAll = false),
+        )
+
+        // Selection range delete
+        assertEquals(
+            "aef" to 1,
+            AccessibilityTextEditor.computeDelete("abcdef", false, 1, 4, false, forward = false, clearAll = false),
+        )
+        assertEquals(
+            "aef" to 1,
+            AccessibilityTextEditor.computeDelete("abcdef", false, 1, 4, false, forward = true, clearAll = false),
+        )
+
+        // Emoji surrogate pair deletion removes entire code point (no dangling UTF-16 surrogates)
+        val withEmoji = "hi\uD83D\uDE00" // "hi😀", length 4
+        assertEquals(4, withEmoji.length)
+        assertEquals(
+            "hi" to 2,
+            AccessibilityTextEditor.computeDelete(withEmoji, false, 4, 4, false, forward = false, clearAll = false),
+        )
+        val emojiMid = "hi\uD83D\uDE00!" // "hi😀!", length 5
+        assertEquals(
+            "hi!" to 2,
+            AccessibilityTextEditor.computeDelete(emojiMid, false, 2, 2, false, forward = true, clearAll = false),
+        )
+
+        // Ctrl+Backspace / Ctrl+Delete clearAll clears non-empty real text
+        assertEquals(
+            "" to 0,
+            AccessibilityTextEditor.computeDelete("йцу", false, 2, 2, false, forward = false, clearAll = true),
+        )
+    }
+
+    @Test
+    fun accessibilityTextEditorCursorMoveRespectsBoundariesAndUnicode() {
+        // Empty or hint returns null so TV D-pad falls through to focusSearch
+        assertNull(AccessibilityTextEditor.computeCursorMove("", false, -1, -1, false, moveLeft = true))
+        assertNull(AccessibilityTextEditor.computeCursorMove("", false, -1, -1, false, moveLeft = false))
+        assertNull(AccessibilityTextEditor.computeCursorMove("Search", true, 0, 0, false, moveLeft = true))
+        assertNull(AccessibilityTextEditor.computeCursorMove("Search", true, 0, 0, false, moveLeft = false))
+
+        // End of Cyrillic text: Left steps inward, Right hits boundary (null)
+        assertEquals(2, AccessibilityTextEditor.computeCursorMove("йцу", false, -1, -1, false, moveLeft = true))
+        assertNull(AccessibilityTextEditor.computeCursorMove("йцу", false, -1, -1, false, moveLeft = false))
+
+        // Mid-word stepping
+        assertEquals(1, AccessibilityTextEditor.computeCursorMove("йцу", false, 2, 2, false, moveLeft = true))
+        assertEquals(3, AccessibilityTextEditor.computeCursorMove("йцу", false, 2, 2, false, moveLeft = false))
+        assertEquals(0, AccessibilityTextEditor.computeCursorMove("йцу", false, 1, 1, false, moveLeft = true))
+
+        // At start (cursorAtStart=true): Left hits boundary (null), Right steps to 1
+        assertNull(AccessibilityTextEditor.computeCursorMove("йцу", false, 0, 0, true, moveLeft = true))
+        assertEquals(1, AccessibilityTextEditor.computeCursorMove("йцу", false, 0, 0, true, moveLeft = false))
+
+        // Surrogate pair stepping jumps whole code point
+        val textWithEmoji = "a\uD83D\uDE00b" // indices: 0='a', 1..2=emoji, 3='b', len=4
+        assertEquals(1, AccessibilityTextEditor.computeCursorMove(textWithEmoji, false, 3, 3, false, moveLeft = true))
+        assertEquals(3, AccessibilityTextEditor.computeCursorMove(textWithEmoji, false, 1, 1, false, moveLeft = false))
     }
 }

@@ -27,6 +27,7 @@ import com.directdesk.p2p.signaling.NostrSignalingClient
 import org.json.JSONArray
 import org.json.JSONObject
 import org.webrtc.AudioTrack
+import org.webrtc.CapturerObserver
 import org.webrtc.DataChannel
 import org.webrtc.EglBase
 import org.webrtc.IceCandidate
@@ -44,6 +45,7 @@ import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoCapturer
+import org.webrtc.VideoFrame
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
@@ -92,12 +94,158 @@ interface SessionListener {
     fun onClosed(reason: String?) {}
 }
 
+class KeepaliveCapturerObserver(
+    private val delegate: CapturerObserver,
+    private val sth: SurfaceTextureHelper,
+) : CapturerObserver {
+    private val scheduleLock = Any()
+
+    @Volatile
+    private var streamingActive = false
+
+    @Volatile
+    private var disposed = false
+
+    private var lastRawSurfaceTsNs = Long.MIN_VALUE
+    private var lastDeliveredTsNs = 0L
+
+    private val tailDelaysMs = longArrayOf(25L, 55L, 95L, 160L, 260L)
+    private val tailRunnables: Array<Runnable> = Array(tailDelaysMs.size) {
+        Runnable { triggerForceFrameIfActive() }
+    }
+    private val idleHeartbeatRunnable = object : Runnable {
+        override fun run() {
+            if (disposed || !streamingActive) return
+            triggerForceFrameIfActive()
+            synchronized(scheduleLock) {
+                if (!disposed && streamingActive) {
+                    try {
+                        sth.handler.postDelayed(this, IDLE_HEARTBEAT_MS)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+    }
+
+    fun setStreamingActive(active: Boolean) {
+        var forceImmediate = false
+        synchronized(scheduleLock) {
+            if (disposed) return
+            val wasActive = streamingActive
+            streamingActive = active
+            cancelPendingLocked()
+            if (active) {
+                scheduleTailAndHeartbeatLocked()
+                forceImmediate = !wasActive
+            }
+        }
+        if (forceImmediate) {
+            triggerForceFrameIfActive()
+        }
+    }
+
+    fun triggerImmediateFrame() {
+        triggerForceFrameIfActive()
+    }
+
+    fun dispose() {
+        synchronized(scheduleLock) {
+            if (disposed) return
+            disposed = true
+            streamingActive = false
+            cancelPendingLocked()
+        }
+    }
+
+    override fun onCapturerStarted(success: Boolean) {
+        delegate.onCapturerStarted(success)
+    }
+
+    override fun onCapturerStopped() {
+        synchronized(scheduleLock) {
+            cancelPendingLocked()
+        }
+        delegate.onCapturerStopped()
+    }
+
+    override fun onFrameCaptured(frame: VideoFrame) {
+        val rawTs = frame.timestampNs
+        val isRealNewFrame = (rawTs != lastRawSurfaceTsNs)
+        lastRawSurfaceTsNs = rawTs
+
+        val safeTs = if (rawTs > lastDeliveredTsNs) {
+            rawTs
+        } else {
+            maxOf(System.nanoTime(), lastDeliveredTsNs + MIN_FRAME_STEP_NS)
+        }
+        lastDeliveredTsNs = safeTs
+
+        if (safeTs != rawTs) {
+            frame.buffer.retain()
+            val adjusted = VideoFrame(frame.buffer, frame.rotation, safeTs)
+            try {
+                delegate.onFrameCaptured(adjusted)
+            } finally {
+                adjusted.release()
+            }
+        } else {
+            delegate.onFrameCaptured(frame)
+        }
+
+        if (isRealNewFrame && streamingActive && !disposed) {
+            synchronized(scheduleLock) {
+                if (streamingActive && !disposed) {
+                    cancelPendingLocked()
+                    scheduleTailAndHeartbeatLocked()
+                }
+            }
+        }
+    }
+
+    private fun triggerForceFrameIfActive() {
+        if (disposed || !streamingActive) return
+        try {
+            sth.forceFrame()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun cancelPendingLocked() {
+        try {
+            val h = sth.handler
+            for (r in tailRunnables) {
+                h.removeCallbacks(r)
+            }
+            h.removeCallbacks(idleHeartbeatRunnable)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun scheduleTailAndHeartbeatLocked() {
+        try {
+            val h = sth.handler
+            for (i in tailDelaysMs.indices) {
+                h.postDelayed(tailRunnables[i], tailDelaysMs[i])
+            }
+            h.postDelayed(idleHeartbeatRunnable, IDLE_HEARTBEAT_MS)
+        } catch (_: Exception) {
+        }
+    }
+
+    companion object {
+        private const val MIN_FRAME_STEP_NS = 16_666_667L
+        private const val IDLE_HEARTBEAT_MS = 450L
+    }
+}
+
 class SharedScreenCapture(
     val eglBase: EglBase,
     val factory: PeerConnectionFactory,
     val capturer: ScreenCapturerAndroid,
     val surfaceTextureHelper: SurfaceTextureHelper,
     val videoSource: VideoSource,
+    val keepaliveObserver: KeepaliveCapturerObserver,
     val nativeScreenW: Int,
     val nativeScreenH: Int,
 ) {
@@ -108,6 +256,10 @@ class SharedScreenCapture(
         if (released) return
         released = true
         DiagLog.log("HOST", "SharedScreenCapture release")
+        try {
+            keepaliveObserver.dispose()
+        } catch (_: Exception) {
+        }
         try {
             capturer.stopCapture()
         } catch (_: Exception) {
@@ -158,6 +310,9 @@ class WebRtcSessionManager(
     private var screenCapturer: VideoCapturer? = null
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
     private var videoSource: VideoSource? = null
+    private var localKeepaliveObserver: KeepaliveCapturerObserver? = null
+    @Volatile
+    private var hostStreamingStarted = false
     private var localVideoTrack: VideoTrack? = null
     private var localVideoSender: RtpSender? = null
     private var nativeScreenW: Int = 1280
@@ -338,9 +493,10 @@ class WebRtcSessionManager(
             if (videoSectionBounds.isEmpty()) return baseSdp
 
             val ptRegex = Regex("^a=rtpmap:(\\d+) H264/", RegexOption.IGNORE_CASE)
+            val minKbps = (maxBitrateKbps / 4).coerceIn(600, 2000)
             val startKbps = maxBitrateKbps.coerceAtMost(8000)
             val bweParams =
-                "x-google-min-bitrate=2000;x-google-start-bitrate=$startKbps;x-google-max-bitrate=$maxBitrateKbps"
+                "x-google-min-bitrate=$minKbps;x-google-start-bitrate=$startKbps;x-google-max-bitrate=$maxBitrateKbps"
             var modifiedAny = false
 
             // Iterate bottom-to-top so insertions/deletions do not shift earlier section indices
@@ -464,10 +620,11 @@ class WebRtcSessionManager(
             val autoW = (((w * autoScale).toInt() / 16) * 16).coerceAtLeast(320)
             val autoH = (((h * autoScale).toInt() / 16) * 16).coerceAtLeast(320)
 
+            val targetFps = if (isTv) 30 else 60
             DiagLog.init(context.applicationContext)
             DiagLog.log(
                 "HOST",
-                "SharedScreenCapture start native=${w}x${h} cap=${capW}x${capH} auto=${autoW}x${autoH} tv=$isTv",
+                "SharedScreenCapture start native=${w}x${h} cap=${capW}x${capH} auto=${autoW}x${autoH} fps=$targetFps tv=$isTv",
             )
             val capturer = ScreenCapturerAndroid(mediaProjectionIntent, object : MediaProjection.Callback() {
                 override fun onStop() {
@@ -477,21 +634,23 @@ class WebRtcSessionManager(
             })
             val sth = SurfaceTextureHelper.create("DirectDeskCapture", eglBase.eglBaseContext)
             val vs = factory.createVideoSource(capturer.isScreencast)
-            capturer.initialize(sth, context, vs.capturerObserver)
+            val keepalive = KeepaliveCapturerObserver(vs.capturerObserver, sth)
+            capturer.initialize(sth, context, keepalive)
             vs.adaptOutputFormat(
                 maxOf(autoW, autoH),
                 minOf(autoW, autoH),
                 minOf(autoW, autoH),
                 maxOf(autoW, autoH),
-                60,
+                targetFps,
             )
-            capturer.startCapture(capW, capH, 60)
+            capturer.startCapture(capW, capH, targetFps)
             return SharedScreenCapture(
                 eglBase = eglBase,
                 factory = factory,
                 capturer = capturer,
                 surfaceTextureHelper = sth,
                 videoSource = vs,
+                keepaliveObserver = keepalive,
                 nativeScreenW = w,
                 nativeScreenH = h,
             )
@@ -1542,6 +1701,9 @@ class WebRtcSessionManager(
                         runOnExecutor {
                             if (peerConnection !== pc) return@runOnExecutor
                             DiagLog.log(roleTag(), "set_remote_ok(reneg_answer)")
+                            if (hostStreamingStarted) {
+                                (sharedCapture?.keepaliveObserver ?: localKeepaliveObserver)?.triggerImmediateFrame()
+                            }
                         }
                     }
 
@@ -1586,6 +1748,17 @@ class WebRtcSessionManager(
             "text_input" -> {
                 if (!hostAuthenticated) return
                 RemoteAssistService.instance?.insertText(pkt.optString("text", ""))
+            }
+            "key_event" -> {
+                if (!hostAuthenticated) return
+                if (pkt.optBoolean("down", false)) {
+                    RemoteAssistService.instance?.handleKeyEvent(
+                        code = pkt.optString("code", ""),
+                        ctrl = pkt.optBoolean("ctrl", false),
+                        alt = pkt.optBoolean("alt", false),
+                        shift = pkt.optBoolean("shift", false),
+                    )
+                }
             }
             "clipboard_sync" -> {
                 if (!hostAuthenticated) return
@@ -1633,13 +1806,14 @@ class WebRtcSessionManager(
     private fun computeCaptureConfig(preset: String): Triple<Int, Int, Int> {
         val longEdge = maxOf(nativeScreenW, nativeScreenH).coerceAtLeast(1)
         val shortEdge = minOf(nativeScreenW, nativeScreenH).coerceAtLeast(1)
+        val isTv = isAndroidTv()
         val (scale, bitrateBps) = when (preset) {
-            "720p" -> minOf(1.0, 720.0 / shortEdge, 1600.0 / longEdge) to 4_500_000
-            "1080p" -> minOf(1.0, 1080.0 / shortEdge, 2400.0 / longEdge) to 10_000_000
-            "1440p" -> minOf(1.0, 1440.0 / shortEdge, 3200.0 / longEdge) to 12_000_000
-            "original" -> 1.0 to 12_000_000
-            else -> if (isAndroidTv()) {
-                minOf(1.0, 720.0 / shortEdge, 1280.0 / longEdge) to 5_000_000
+            "720p" -> minOf(1.0, 720.0 / shortEdge, 1600.0 / longEdge) to (if (isTv) 3_000_000 else 4_500_000)
+            "1080p" -> minOf(1.0, 1080.0 / shortEdge, 2400.0 / longEdge) to (if (isTv) 5_000_000 else 10_000_000)
+            "1440p" -> minOf(1.0, 1440.0 / shortEdge, 3200.0 / longEdge) to (if (isTv) 6_000_000 else 12_000_000)
+            "original" -> 1.0 to (if (isTv) 6_000_000 else 12_000_000)
+            else -> if (isTv) {
+                minOf(1.0, 720.0 / shortEdge, 1280.0 / longEdge) to 3_000_000
             } else {
                 minOf(1.0, 1080.0 / shortEdge, 2400.0 / longEdge) to 8_000_000
             }
@@ -1713,7 +1887,8 @@ class WebRtcSessionManager(
             val params = sender.parameters
             if (params.encodings.isEmpty()) return
             params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
-            val minBitrate = (bitrateBps / 3).coerceAtLeast(2_000_000)
+            val floor = if (isAndroidTv()) 600_000 else 1_200_000
+            val minBitrate = (bitrateBps / 4).coerceAtLeast(floor).coerceAtMost(bitrateBps)
             for (enc in params.encodings) {
                 enc.minBitrateBps = minBitrate
                 enc.maxBitrateBps = bitrateBps
@@ -1726,15 +1901,16 @@ class WebRtcSessionManager(
 
     private fun applyStreamConfig(preset: String, maxFps: Int) {
         try {
+            val effFps = if (isAndroidTv()) maxFps.coerceIn(15, 30) else maxFps.coerceIn(15, 60)
             val (capW, capH, bitrateBps) = computeCaptureConfig(preset)
             DiagLog.log(
                 roleTag(),
-                "stream_config preset=$preset target=${capW}x${capH} fps=$maxFps bps=$bitrateBps",
+                "stream_config preset=$preset target=${capW}x${capH} fps=$effFps bps=$bitrateBps",
             )
             // NEVER call changeCaptureFormat on SharedScreenCapture (triggers MediaProjection.onStop on Android 14 / Xiaomi TV).
             // 5-arg adaptOutputFormat adapts resolution, fps, and orientation cleanly in VideoSource.
-            applyOutputFormat5Arg(sharedCapture?.videoSource ?: videoSource, capW, capH, maxFps)
-            applySenderBitrate(localVideoSender, bitrateBps, maxFps)
+            applyOutputFormat5Arg(sharedCapture?.videoSource ?: videoSource, capW, capH, effFps)
+            applySenderBitrate(localVideoSender, bitrateBps, effFps)
         } catch (_: Exception) {
         }
     }
@@ -1745,6 +1921,7 @@ class WebRtcSessionManager(
 
         acquireLowLatencyLocks()
 
+        val targetFps = if (isAndroidTv()) 30 else 60
         val bitrateBps: Int
         val vt: VideoTrack
         val sc = sharedCapture
@@ -1755,10 +1932,10 @@ class WebRtcSessionManager(
             bitrateBps = bps
             DiagLog.log(
                 roleTag(),
-                "SharedScreenCapture reuse native=${nativeScreenW}x${nativeScreenH} target=${capW}x${capH} bps=$bitrateBps",
+                "SharedScreenCapture reuse native=${nativeScreenW}x${nativeScreenH} target=${capW}x${capH} fps=$targetFps bps=$bitrateBps",
             )
             try {
-                applyOutputFormat5Arg(sc.videoSource, capW, capH, 60)
+                applyOutputFormat5Arg(sc.videoSource, capW, capH, targetFps)
             } catch (_: Exception) {
             }
             vt = f.createVideoTrack("DD_SCREEN", sc.videoSource)
@@ -1775,7 +1952,7 @@ class WebRtcSessionManager(
             val (maxCapW, maxCapH, _) = computeCaptureConfig("1080p")
             DiagLog.log(
                 roleTag(),
-                "local_capture start native=${nativeScreenW}x${nativeScreenH} cap=${maxCapW}x${maxCapH} target=${capW}x${capH} bps=$bitrateBps",
+                "local_capture start native=${nativeScreenW}x${nativeScreenH} cap=${maxCapW}x${maxCapH} target=${capW}x${capH} fps=$targetFps bps=$bitrateBps",
             )
 
             val capturer = ScreenCapturerAndroid(intent, object : MediaProjection.Callback() {
@@ -1792,9 +1969,11 @@ class WebRtcSessionManager(
             surfaceTextureHelper = sth
             val vs = f.createVideoSource(capturer.isScreencast)
             videoSource = vs
-            capturer.initialize(sth, context, vs.capturerObserver)
-            applyOutputFormat5Arg(vs, capW, capH, 60)
-            capturer.startCapture(maxCapW, maxCapH, 60)
+            val keepalive = KeepaliveCapturerObserver(vs.capturerObserver, sth)
+            localKeepaliveObserver = keepalive
+            capturer.initialize(sth, context, keepalive)
+            applyOutputFormat5Arg(vs, capW, capH, targetFps)
+            capturer.startCapture(maxCapW, maxCapH, targetFps)
             vt = f.createVideoTrack("DD_SCREEN", vs)
         }
 
@@ -1837,7 +2016,9 @@ class WebRtcSessionManager(
         }
 
         localVideoSender = sender
-        applySenderBitrate(sender, bitrateBps, 60)
+        applySenderBitrate(sender, bitrateBps, targetFps)
+        hostStreamingStarted = true
+        (sharedCapture?.keepaliveObserver ?: localKeepaliveObserver)?.setStreamingActive(true)
 
         val maxKbps = (bitrateBps / 1000).coerceAtLeast(2000)
         pc.createOffer(object : SimpleSdpObserver() {
@@ -1853,7 +2034,7 @@ class WebRtcSessionManager(
                         rewriteVideoDirectionInSdp(sdp.description, "sendonly"),
                     )
                     setLocalDescriptionWithFallback(pc, tuned, fallback, label = "reneg_offer") { applied ->
-                        applySenderBitrate(localVideoSender, bitrateBps, 60)
+                        applySenderBitrate(localVideoSender, bitrateBps, targetFps)
                         DiagLog.log(
                             roleTag(),
                             "reneg_offer_tx ${DiagLog.summarizeSdp(applied.description)}",
@@ -1998,6 +2179,11 @@ class WebRtcSessionManager(
             return
         }
         closed = true
+        if (role == "host" && hostStreamingStarted) {
+            hostStreamingStarted = false
+            sharedCapture?.keepaliveObserver?.setStreamingActive(false)
+            localKeepaliveObserver?.setStreamingActive(false)
+        }
         DiagLog.log(roleTag(), "close reason=${reason ?: "none"}")
         mainHandler.post { stopStatsPolling() }
         remoteAudioTrack = null
@@ -2027,6 +2213,11 @@ class WebRtcSessionManager(
                 } catch (_: Exception) {
                 }
                 if (sharedCapture == null) {
+                    try {
+                        localKeepaliveObserver?.dispose()
+                    } catch (_: Exception) {
+                    }
+                    localKeepaliveObserver = null
                     try {
                         screenCapturer?.stopCapture()
                         screenCapturer?.dispose()

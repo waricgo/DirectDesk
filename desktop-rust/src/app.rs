@@ -981,11 +981,32 @@ impl DirectDeskApp {
                             ("OK".to_string(), AndroidNavAction::DpadCenter, true),
                             ("↓".to_string(), AndroidNavAction::DpadDown, false),
                             ("→".to_string(), AndroidNavAction::DpadRight, false),
-                            ("Vol-".to_string(), AndroidNavAction::VolDown, false),
-                            ("Vol+".to_string(), AndroidNavAction::VolUp, false),
                         ];
                         for (lbl, act, prim) in nav_buttons {
                             if styled_small_button(ui, &lbl, prim, false).clicked() {
+                                if let Some(h) = &self.client_handle {
+                                    h.send_control(ControlPacket::AndroidNav { action: act });
+                                }
+                            }
+                        }
+                        if styled_small_button(ui, "⌫", false, false).clicked() {
+                            if let Some(h) = &self.client_handle {
+                                h.send_control(ControlPacket::KeyEvent {
+                                    code: "Backspace".to_string(),
+                                    key: String::new(),
+                                    down: true,
+                                    ctrl: false,
+                                    alt: false,
+                                    shift: false,
+                                    meta: false,
+                                });
+                            }
+                        }
+                        for (lbl, act) in [
+                            ("Vol-", AndroidNavAction::VolDown),
+                            ("Vol+", AndroidNavAction::VolUp),
+                        ] {
+                            if styled_small_button(ui, lbl, false, false).clicked() {
                                 if let Some(h) = &self.client_handle {
                                     h.send_control(ControlPacket::AndroidNav { action: act });
                                 }
@@ -1399,6 +1420,13 @@ impl DirectDeskApp {
                                                 meta: chord_meta,
                                             });
                                         }
+                                    } else if is_android && !text.is_empty() {
+                                        h.send_control(ControlPacket::ClipboardSync {
+                                            text: text.clone(),
+                                        });
+                                        h.send_control(ControlPacket::TextInput {
+                                            text: text.clone(),
+                                        });
                                     }
                                 }
                                 egui::Event::Text(txt) => {
@@ -1438,7 +1466,27 @@ impl DirectDeskApp {
                                         if !pressed {
                                             continue;
                                         }
-                                        if let Some(act) = egui_key_to_android_nav(key) {
+                                        if key == Key::Backspace {
+                                            h.send_control(ControlPacket::KeyEvent {
+                                                code: "Backspace".to_string(),
+                                                key: String::new(),
+                                                down: true,
+                                                ctrl: modifiers.ctrl || modifiers.mac_cmd,
+                                                alt: modifiers.alt,
+                                                shift: modifiers.shift,
+                                                meta: false,
+                                            });
+                                        } else if key == Key::Delete {
+                                            h.send_control(ControlPacket::KeyEvent {
+                                                code: "Delete".to_string(),
+                                                key: String::new(),
+                                                down: true,
+                                                ctrl: modifiers.ctrl || modifiers.mac_cmd,
+                                                alt: modifiers.alt,
+                                                shift: modifiers.shift,
+                                                meta: false,
+                                            });
+                                        } else if let Some(act) = egui_key_to_android_nav(key) {
                                             h.send_control(ControlPacket::AndroidNav {
                                                 action: act,
                                             });
@@ -2681,7 +2729,7 @@ fn egui_key_to_android_nav(k: Key) -> Option<AndroidNavAction> {
         Key::ArrowLeft => Some(AndroidNavAction::DpadLeft),
         Key::ArrowRight => Some(AndroidNavAction::DpadRight),
         Key::Enter => Some(AndroidNavAction::DpadCenter),
-        Key::Escape | Key::Backspace => Some(AndroidNavAction::Back),
+        Key::Escape => Some(AndroidNavAction::Back),
         Key::Home => Some(AndroidNavAction::Home),
         _ => None,
     }
@@ -3019,5 +3067,15 @@ mod tests {
             true,
             egui::Modifiers::MAC_CMD,
         ));
+    }
+
+    #[test]
+    fn android_nav_maps_escape_to_back_and_excludes_backspace_and_delete() {
+        assert_eq!(
+            egui_key_to_android_nav(Key::Escape),
+            Some(AndroidNavAction::Back)
+        );
+        assert_eq!(egui_key_to_android_nav(Key::Backspace), None);
+        assert_eq!(egui_key_to_android_nav(Key::Delete), None);
     }
 }

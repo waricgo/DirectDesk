@@ -1,6 +1,6 @@
 [package]
 name = "directdesk"
-version = "2.3.2-alpha"
+version = "2.3.3-alpha"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/waricgo/DirectDesk"

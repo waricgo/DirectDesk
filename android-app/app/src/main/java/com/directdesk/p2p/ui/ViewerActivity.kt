@@ -664,6 +664,12 @@ class ViewerActivity : AppCompatActivity() {
         addNav("OK", "DPAD_CENTER")
         addNav("▼", "DPAD_DOWN")
         addNav("▶", "DPAD_RIGHT")
+        btnRow.addView(
+            makeToolbarButton("⌫") {
+                session?.sendKeyEvent("Backspace", "Backspace", true)
+                session?.sendKeyEvent("Backspace", "Backspace", false)
+            },
+        )
         addNav("Vol-", "VOL_DOWN")
         addNav("Vol+", "VOL_UP")
 
@@ -1277,6 +1283,117 @@ class ViewerActivity : AppCompatActivity() {
                     }
                 }
             }
+        } else if (viewerLayout.visibility == View.VISIBLE && remotePlatform.startsWith("android")) {
+            if (currentFocus !is EditText) {
+                val code = event.keyCode
+                val isDown = event.action == KeyEvent.ACTION_DOWN
+                val isUp = event.action == KeyEvent.ACTION_UP
+                when (code) {
+                    KeyEvent.KEYCODE_MENU -> {
+                        if (isDown) {
+                            setToolbarVisible(toolbarScroll.visibility != View.VISIBLE)
+                        }
+                        return true
+                    }
+                    KeyEvent.KEYCODE_DEL -> {
+                        if (isDown || isUp) {
+                            session?.sendKeyEvent(
+                                "Backspace",
+                                "Backspace",
+                                isDown,
+                                ctrl = event.isCtrlPressed,
+                                alt = event.isAltPressed,
+                                shift = event.isShiftPressed,
+                            )
+                        }
+                        return true
+                    }
+                    KeyEvent.KEYCODE_FORWARD_DEL -> {
+                        if (isDown || isUp) {
+                            session?.sendKeyEvent(
+                                "Delete",
+                                "Delete",
+                                isDown,
+                                ctrl = event.isCtrlPressed,
+                                alt = event.isAltPressed,
+                                shift = event.isShiftPressed,
+                            )
+                        }
+                        return true
+                    }
+                    KeyEvent.KEYCODE_ESCAPE -> {
+                        if (isDown) {
+                            session?.sendAndroidNav("BACK")
+                        }
+                        return true
+                    }
+                    KeyEvent.KEYCODE_MOVE_HOME -> {
+                        if (isDown || isUp) {
+                            session?.sendKeyEvent("Home", "Home", isDown)
+                        }
+                        return true
+                    }
+                    KeyEvent.KEYCODE_MOVE_END -> {
+                        if (isDown || isUp) {
+                            session?.sendKeyEvent("End", "End", isDown)
+                        }
+                        return true
+                    }
+                    KeyEvent.KEYCODE_BACK -> {
+                        if (isDown) {
+                            if (toolbarScroll.visibility == View.VISIBLE && isTvDevice) {
+                                setToolbarVisible(false)
+                                return true
+                            }
+                            val now = System.currentTimeMillis()
+                            if (now - lastBackAt < 1500L) {
+                                session?.close(tr("btnDisconnect"))
+                                finish()
+                                return true
+                            }
+                            lastBackAt = now
+                            session?.sendAndroidNav("BACK")
+                            Toast.makeText(this, tr("toastPressBackAgain"), Toast.LENGTH_SHORT).show()
+                        }
+                        return true
+                    }
+                }
+                if (toolbarScroll.visibility != View.VISIBLE) {
+                    when (code) {
+                        KeyEvent.KEYCODE_DPAD_LEFT -> {
+                            if (isDown) session?.sendAndroidNav("DPAD_LEFT")
+                            return true
+                        }
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            if (isDown) session?.sendAndroidNav("DPAD_RIGHT")
+                            return true
+                        }
+                        KeyEvent.KEYCODE_DPAD_UP -> {
+                            if (isDown) session?.sendAndroidNav("DPAD_UP")
+                            return true
+                        }
+                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            if (isDown) session?.sendAndroidNav("DPAD_DOWN")
+                            return true
+                        }
+                        KeyEvent.KEYCODE_DPAD_CENTER,
+                        KeyEvent.KEYCODE_ENTER,
+                        KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                            if (isDown && event.repeatCount == 0) {
+                                session?.sendAndroidNav("DPAD_CENTER")
+                            }
+                            return true
+                        }
+                    }
+                }
+                if (isDown && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {
+                    val ch = event.unicodeChar
+                    if (ch != 0 && !Character.isISOControl(ch)) {
+                        session?.sendTextInput(String(Character.toChars(ch)))
+                        return true
+                    }
+                }
+            }
         }
         return super.dispatchKeyEvent(event)
     }
@@ -1365,17 +1482,30 @@ class ViewerActivity : AppCompatActivity() {
             session?.sendKeyEvent(code, key, false, ctrl = true)
         }
 
+        val isAndroidHost = remotePlatform.startsWith("android")
         val rowKeys = makeQuickRow()
-        addQuickKey(rowKeys, "Enter") { sendSimpleKey("Enter", "Enter") }
+        addQuickKey(rowKeys, "Enter") {
+            if (isAndroidHost) session?.sendAndroidNav("DPAD_CENTER") else sendSimpleKey("Enter", "Enter")
+        }
         addQuickKey(rowKeys, "⌫") { sendSimpleKey("Backspace", "Backspace") }
-        addQuickKey(rowKeys, "Esc") { sendSimpleKey("Escape", "Escape") }
+        addQuickKey(rowKeys, "Esc") {
+            if (isAndroidHost) session?.sendAndroidNav("BACK") else sendSimpleKey("Escape", "Escape")
+        }
         addQuickKey(rowKeys, "Tab") { sendSimpleKey("Tab", "Tab") }
         addQuickKey(rowKeys, "Del") { sendSimpleKey("Delete", "Delete") }
         addQuickKey(rowKeys, "Win") { sendSimpleKey("MetaLeft", "Meta", meta = true) }
-        addQuickKey(rowKeys, "←") { sendSimpleKey("ArrowLeft", "ArrowLeft") }
-        addQuickKey(rowKeys, "↑") { sendSimpleKey("ArrowUp", "ArrowUp") }
-        addQuickKey(rowKeys, "↓") { sendSimpleKey("ArrowDown", "ArrowDown") }
-        addQuickKey(rowKeys, "→") { sendSimpleKey("ArrowRight", "ArrowRight") }
+        addQuickKey(rowKeys, "←") {
+            if (isAndroidHost) session?.sendAndroidNav("DPAD_LEFT") else sendSimpleKey("ArrowLeft", "ArrowLeft")
+        }
+        addQuickKey(rowKeys, "↑") {
+            if (isAndroidHost) session?.sendAndroidNav("DPAD_UP") else sendSimpleKey("ArrowUp", "ArrowUp")
+        }
+        addQuickKey(rowKeys, "↓") {
+            if (isAndroidHost) session?.sendAndroidNav("DPAD_DOWN") else sendSimpleKey("ArrowDown", "ArrowDown")
+        }
+        addQuickKey(rowKeys, "→") {
+            if (isAndroidHost) session?.sendAndroidNav("DPAD_RIGHT") else sendSimpleKey("ArrowRight", "ArrowRight")
+        }
 
         val rowShortcuts = makeQuickRow()
         addQuickKey(rowShortcuts, "Ctrl+C") { sendCtrlCombo("KeyC", "c") }
