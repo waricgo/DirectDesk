@@ -256,7 +256,13 @@
       "toastFileSent": "Файл отправлен",
       "lblTurnServer": "TURN-сервер (URL)",
       "lblTurnUser": "Имя пользователя",
-      "lblTurnPass": "Пароль / Ключ"
+      "lblTurnPass": "Пароль / Ключ",
+      "btnSessionLog": "Лог сессии",
+      "diagModalTitle": "Диагностический лог сессии",
+      "btnExportLog": "Сохранить в Загрузки",
+      "btnClearLog": "Очистить",
+      "diagEmpty": "Лог пока пуст. Подключитесь или запустите приём, чтобы записать события.",
+      "toastLogExported": "Лог сохранён: {path}"
     },
     "en": {
       "badgeServerless": "Serverless • E2EE",
@@ -412,7 +418,13 @@
       "toastFileSent": "File sent",
       "lblTurnServer": "TURN server (URL)",
       "lblTurnUser": "Username",
-      "lblTurnPass": "Credential"
+      "lblTurnPass": "Credential",
+      "btnSessionLog": "Session Log",
+      "diagModalTitle": "Diagnostic Session Log",
+      "btnExportLog": "Save to Downloads",
+      "btnClearLog": "Clear",
+      "diagEmpty": "Log is empty yet. Connect or start hosting to record events.",
+      "toastLogExported": "Log saved: {path}"
     },
     "uk": {
       "badgeServerless": "Без серверів • E2EE",
@@ -568,7 +580,13 @@
       "toastFileSent": "Файл надіслано",
       "lblTurnServer": "TURN-сервер (URL)",
       "lblTurnUser": "Ім'я користувача",
-      "lblTurnPass": "Пароль / Ключ"
+      "lblTurnPass": "Пароль / Ключ",
+      "btnSessionLog": "Лог сесії",
+      "diagModalTitle": "Діагностичний лог сесії",
+      "btnExportLog": "Зберегти в Завантаження",
+      "btnClearLog": "Очистити",
+      "diagEmpty": "Лог поки порожній. Підключіться або запустіть прийом, щоб записати події.",
+      "toastLogExported": "Лог збережено: {path}"
     },
     "id": {
       "badgeServerless": "Tanpa server • E2EE",
@@ -724,7 +742,13 @@
       "toastFileSent": "Berkas terkirim",
       "lblTurnServer": "Server TURN (URL)",
       "lblTurnUser": "Nama pengguna",
-      "lblTurnPass": "Kredensial"
+      "lblTurnPass": "Kredensial",
+      "btnSessionLog": "Log sesi",
+      "diagModalTitle": "Log Diagnostik Sesi",
+      "btnExportLog": "Simpan ke Unduhan",
+      "btnClearLog": "Bersihkan",
+      "diagEmpty": "Log masih kosong. Hubungkan atau mulai terima koneksi untuk mencatat peristiwa.",
+      "toastLogExported": "Log disimpan: {path}"
     },
     "kk": {
       "badgeServerless": "Серверсіз • E2EE",
@@ -880,7 +904,13 @@
       "toastFileSent": "Файл жіберілді",
       "lblTurnServer": "TURN сервері (URL)",
       "lblTurnUser": "Пайдаланушы аты",
-      "lblTurnPass": "Құпия сөз / Кілт"
+      "lblTurnPass": "Құпия сөз / Кілт",
+      "btnSessionLog": "Сеанс логы",
+      "diagModalTitle": "Сеанстың диагностикалық логы",
+      "btnExportLog": "Жүктеулерге сақтау",
+      "btnClearLog": "Тазалау",
+      "diagEmpty": "Лог әзірге бос. Оқиғаларды жазу үшін қосылыңыз немесе қабылдауды іске қосыңыз.",
+      "toastLogExported": "Лог сақталды: {path}"
     },
     "es": {
       "badgeServerless": "Sin servidores • E2EE",
@@ -1036,7 +1066,13 @@
       "toastFileSent": "Archivo enviado",
       "lblTurnServer": "Servidor TURN (URL)",
       "lblTurnUser": "Usuario",
-      "lblTurnPass": "Credencial"
+      "lblTurnPass": "Credencial",
+      "btnSessionLog": "Registro de sesión",
+      "diagModalTitle": "Registro de diagnóstico de sesión",
+      "btnExportLog": "Guardar en Descargas",
+      "btnClearLog": "Limpiar",
+      "diagEmpty": "El registro está vacío. Conéctate o inicia la recepción para registrar eventos.",
+      "toastLogExported": "Registro guardado: {path}"
     },
     "fr": {
       "badgeServerless": "Sans serveur • E2EE",
@@ -1192,7 +1228,13 @@
       "toastFileSent": "Fichier envoyé",
       "lblTurnServer": "Serveur TURN (URL)",
       "lblTurnUser": "Nom d'utilisateur",
-      "lblTurnPass": "Identifiant"
+      "lblTurnPass": "Identifiant",
+      "btnSessionLog": "Journal de session",
+      "diagModalTitle": "Journal de diagnostic de session",
+      "btnExportLog": "Enregistrer dans Téléchargements",
+      "btnClearLog": "Effacer",
+      "diagEmpty": "Le journal est encore vide. Connectez-vous ou démarrez l'hébergement pour enregistrer les événements.",
+      "toastLogExported": "Journal enregistré : {path}"
     },
     "de": {
       "badgeServerless": "Serverlos • E2EE",
@@ -1348,7 +1390,13 @@
       "toastFileSent": "Datei gesendet",
       "lblTurnServer": "TURN-Server (URL)",
       "lblTurnUser": "Benutzername",
-      "lblTurnPass": "Zugangsdaten"
+      "lblTurnPass": "Zugangsdaten",
+      "btnSessionLog": "Sitzungslog",
+      "diagModalTitle": "Diagnoseprotokoll der Sitzung",
+      "btnExportLog": "In Downloads speichern",
+      "btnClearLog": "Leeren",
+      "diagEmpty": "Das Protokoll ist noch leer. Verbinden Sie sich oder starten Sie das Hosting, um Ereignisse aufzuzeichnen.",
+      "toastLogExported": "Protokoll gespeichert: {path}"
     },
     "it": {
       "badgeServerless": "Senza server • E2EE",
@@ -1504,7 +1552,13 @@
       "toastFileSent": "File inviato",
       "lblTurnServer": "Server TURN (URL)",
       "lblTurnUser": "Nome utente",
-      "lblTurnPass": "Credenziale"
+      "lblTurnPass": "Credenziale",
+      "btnSessionLog": "Log di sessione",
+      "diagModalTitle": "Log diagnostico della sessione",
+      "btnExportLog": "Salva in Download",
+      "btnClearLog": "Cancella",
+      "diagEmpty": "Il log è ancora vuoto. Connettiti o avvia l'hosting per registrare gli eventi.",
+      "toastLogExported": "Log salvato: {path}"
     },
     "pt": {
       "badgeServerless": "Sem servidor • E2EE",
@@ -1660,7 +1714,13 @@
       "toastFileSent": "Arquivo enviado",
       "lblTurnServer": "Servidor TURN (URL)",
       "lblTurnUser": "Usuário",
-      "lblTurnPass": "Credencial"
+      "lblTurnPass": "Credencial",
+      "btnSessionLog": "Log da sessão",
+      "diagModalTitle": "Log de diagnóstico da sessão",
+      "btnExportLog": "Salvar em Downloads",
+      "btnClearLog": "Limpar",
+      "diagEmpty": "O log ainda está vazio. Conecte-se ou inicie o compartilhamento para registrar eventos.",
+      "toastLogExported": "Log salvo: {path}"
     },
     "pl": {
       "badgeServerless": "Bez serwerów • E2EE",
@@ -1816,7 +1876,13 @@
       "toastFileSent": "Plik wysłany",
       "lblTurnServer": "Serwer TURN (URL)",
       "lblTurnUser": "Nazwa użytkownika",
-      "lblTurnPass": "Hasło / Klucz"
+      "lblTurnPass": "Hasło / Klucz",
+      "btnSessionLog": "Log sesji",
+      "diagModalTitle": "Log diagnostyczny sesji",
+      "btnExportLog": "Zapisz w Pobranych",
+      "btnClearLog": "Wyczyść",
+      "diagEmpty": "Log jest jeszcze pusty. Połącz się lub uruchom udostępnianie, aby zapisać zdarzenia.",
+      "toastLogExported": "Log zapisany: {path}"
     },
     "tr": {
       "badgeServerless": "Sunucusuz • E2EE",
@@ -1972,7 +2038,13 @@
       "toastFileSent": "Dosya gönderildi",
       "lblTurnServer": "TURN sunucusu (URL)",
       "lblTurnUser": "Kullanıcı adı",
-      "lblTurnPass": "Kimlik bilgisi"
+      "lblTurnPass": "Kimlik bilgisi",
+      "btnSessionLog": "Oturum Günlüğü",
+      "diagModalTitle": "Oturum Tanılama Günlüğü",
+      "btnExportLog": "İndirilenlere Kaydet",
+      "btnClearLog": "Temizle",
+      "diagEmpty": "Günlük henüz boş. Olayları kaydetmek için bağlanın veya bağlantıları kabul etmeye başlayın.",
+      "toastLogExported": "Günlük kaydedildi: {path}"
     },
     "ar": {
       "badgeServerless": "بدون خوادم • E2EE",
@@ -2128,7 +2200,13 @@
       "toastFileSent": "تم إرسال الملف",
       "lblTurnServer": "خادم TURN (URL)",
       "lblTurnUser": "اسم المستخدم",
-      "lblTurnPass": "كلمة المرور"
+      "lblTurnPass": "كلمة المرور",
+      "btnSessionLog": "سجل الجلسة",
+      "diagModalTitle": "سجل تشخيص الجلسة",
+      "btnExportLog": "حفظ في التنزيلات",
+      "btnClearLog": "مسح",
+      "diagEmpty": "السجل فارغ حتى الآن. اتصل أو ابدأ الاستضافة لتسجيل الأحداث.",
+      "toastLogExported": "تم حفظ السجل: {path}"
     },
     "zh": {
       "badgeServerless": "无服务器 • 端到端加密",
@@ -2284,7 +2362,13 @@
       "toastFileSent": "文件已发送",
       "lblTurnServer": "TURN 服务器 (URL)",
       "lblTurnUser": "用户名",
-      "lblTurnPass": "凭据 / 密码"
+      "lblTurnPass": "凭据 / 密码",
+      "btnSessionLog": "会话日志",
+      "diagModalTitle": "会话诊断日志",
+      "btnExportLog": "保存到下载",
+      "btnClearLog": "清空",
+      "diagEmpty": "日志为空。请连接或开启接收以记录事件。",
+      "toastLogExported": "日志已保存：{path}"
     },
     "ja": {
       "badgeServerless": "サーバーレス • E2EE",
@@ -2440,7 +2524,13 @@
       "toastFileSent": "ファイルを送信しました",
       "lblTurnServer": "TURN サーバー (URL)",
       "lblTurnUser": "ユーザー名",
-      "lblTurnPass": "認証情報"
+      "lblTurnPass": "認証情報",
+      "btnSessionLog": "セッションログ",
+      "diagModalTitle": "セッション診断ログ",
+      "btnExportLog": "ダウンロードに保存",
+      "btnClearLog": "クリア",
+      "diagEmpty": "ログはまだ空です。接続するかホストを開始するとイベントが記録されます。",
+      "toastLogExported": "ログを保存しました: {path}"
     },
     "ko": {
       "badgeServerless": "서버리스 • E2EE",
@@ -2596,7 +2686,13 @@
       "toastFileSent": "파일이 전송되었습니다",
       "lblTurnServer": "TURN 서버 (URL)",
       "lblTurnUser": "사용자 이름",
-      "lblTurnPass": "자격 증명"
+      "lblTurnPass": "자격 증명",
+      "btnSessionLog": "세션 로그",
+      "diagModalTitle": "세션 진단 로그",
+      "btnExportLog": "다운로드에 저장",
+      "btnClearLog": "지우기",
+      "diagEmpty": "로그가 아직 비어 있습니다. 이벤트를 기록하려면 연결하거나 호스팅을 시작하세요.",
+      "toastLogExported": "로그 저장됨: {path}"
     },
     "hi": {
       "badgeServerless": "सर्वरलेस • E2EE",
@@ -2752,7 +2848,13 @@
       "toastFileSent": "फ़ाइल भेजी गई",
       "lblTurnServer": "TURN सर्वर (URL)",
       "lblTurnUser": "उपयोगकर्ता नाम",
-      "lblTurnPass": "क्रेडेंशियल"
+      "lblTurnPass": "क्रेडेंशियल",
+      "btnSessionLog": "सत्र लॉग",
+      "diagModalTitle": "सत्र डायग्नोस्टिक लॉग",
+      "btnExportLog": "डाउनलोड में सहेजें",
+      "btnClearLog": "साफ़ करें",
+      "diagEmpty": "लॉग अभी खाली है। घटनाएँ रिकॉर्ड करने के लिए कनेक्ट करें या होस्टिंग शुरू करें।",
+      "toastLogExported": "लॉग सहेजा गया: {path}"
     },
     "vi": {
       "badgeServerless": "Không máy chủ • E2EE",
@@ -2908,7 +3010,13 @@
       "toastFileSent": "Đã gửi tệp",
       "lblTurnServer": "Máy chủ TURN (URL)",
       "lblTurnUser": "Tên người dùng",
-      "lblTurnPass": "Mật khẩu / Khóa"
+      "lblTurnPass": "Mật khẩu / Khóa",
+      "btnSessionLog": "Nhật ký phiên",
+      "diagModalTitle": "Nhật ký chẩn đoán phiên",
+      "btnExportLog": "Lưu vào Tải xuống",
+      "btnClearLog": "Xóa",
+      "diagEmpty": "Nhật ký hiện đang trống. Hãy kết nối hoặc bật chế độ nhận để ghi lại sự kiện.",
+      "toastLogExported": "Đã lưu nhật ký: {path}"
     },
     "nl": {
       "badgeServerless": "Serverloos • E2EE",
@@ -3064,7 +3172,13 @@
       "toastFileSent": "Bestand verzonden",
       "lblTurnServer": "TURN-server (URL)",
       "lblTurnUser": "Gebruikersnaam",
-      "lblTurnPass": "Wachtwoord / Sleutel"
+      "lblTurnPass": "Wachtwoord / Sleutel",
+      "btnSessionLog": "Sessielog",
+      "diagModalTitle": "Diagnoselog van sessie",
+      "btnExportLog": "Opslaan in Downloads",
+      "btnClearLog": "Wissen",
+      "diagEmpty": "Het logboek is nog leeg. Maak verbinding of start delen om gebeurtenissen vast te leggen.",
+      "toastLogExported": "Log opgeslagen: {path}"
     },
     "cs": {
       "badgeServerless": "Bez serverů • E2EE",
@@ -3220,7 +3334,13 @@
       "toastFileSent": "Soubor odeslán",
       "lblTurnServer": "TURN server (URL)",
       "lblTurnUser": "Uživatelské jméno",
-      "lblTurnPass": "Přístupový klíč"
+      "lblTurnPass": "Přístupový klíč",
+      "btnSessionLog": "Log relace",
+      "diagModalTitle": "Diagnostický log relace",
+      "btnExportLog": "Uložit do Stažených",
+      "btnClearLog": "Vymazat",
+      "diagEmpty": "Log je zatím prázdný. Připojte se nebo spusťte příjem pro zaznamenání událostí.",
+      "toastLogExported": "Log uložen: {path}"
     }
   }
 }

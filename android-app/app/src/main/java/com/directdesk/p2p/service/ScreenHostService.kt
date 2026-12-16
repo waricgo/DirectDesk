@@ -18,6 +18,7 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.directdesk.p2p.R
 import com.directdesk.p2p.crypto.ConfigStore
+import com.directdesk.p2p.diag.DiagLog
 import com.directdesk.p2p.i18n.I18n
 import com.directdesk.p2p.ui.MainActivity
 import com.directdesk.p2p.webrtc.FileTransferNotifier
@@ -28,7 +29,6 @@ import com.directdesk.p2p.webrtc.SessionListener
 import com.directdesk.p2p.webrtc.SharedScreenCapture
 import com.directdesk.p2p.webrtc.WebRtcSessionManager
 import org.webrtc.EglBase
-import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -50,12 +50,14 @@ class ScreenHostService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        DiagLog.init(applicationContext)
         I18n.ensureLoaded(this)
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            DiagLog.log("HOST_SVC", "action_stop")
             stopHostAndSelf()
             return START_NOT_STICKY
         }
@@ -84,12 +86,14 @@ class ScreenHostService : Service() {
             val now = SystemClock.elapsedRealtime()
             val validExisting = sharedCapture != null && isRunning && sessionManager != null
             if (validExisting && (now - lastCaptureInitAtMs) < 1500L) {
+                DiagLog.log("HOST_SVC", "debounce_skip_reinit")
                 return START_NOT_STICKY
             }
             lastCaptureInitAtMs = now
             initSharedCapture(projData)
             startHostSession()
         } else if (sharedCapture != null && !isRunning) {
+            DiagLog.log("HOST_SVC", "reuse_shared_capture")
             startHostSession()
         }
         return START_NOT_STICKY
@@ -113,6 +117,10 @@ class ScreenHostService : Service() {
         prevCapture?.release()
 
         val gen = ++captureGeneration
+        DiagLog.log(
+            "HOST_SVC",
+            "init_shared_capture gen=$gen prevCapture=${prevCapture != null} prevMgr=${prevMgr != null}",
+        )
         val egl = EglBase.create()
         val factory = WebRtcSessionManager.createSharedFactory(this, egl)
         sharedCapture = WebRtcSessionManager.createSharedScreenCapture(
@@ -122,6 +130,10 @@ class ScreenHostService : Service() {
             mediaProjectionIntent = projData,
             onProjectionStopped = {
                 mainHandler.post {
+                    DiagLog.log(
+                        "HOST_SVC",
+                        "projection_stopped gen=$gen currentGen=$captureGeneration",
+                    )
                     if (gen != captureGeneration) return@post
                     val lang = currentLang()
                     val reason = I18n.t(lang, "captureStopped").takeIf { it != "captureStopped" }
@@ -134,6 +146,7 @@ class ScreenHostService : Service() {
 
     private fun startHostSession() {
         val sc = sharedCapture ?: return
+        DiagLog.log("HOST_SVC", "start_host_session")
         val prevMgr = sessionManager
         sessionManager = null
         prevMgr?.close()
@@ -199,7 +212,12 @@ class ScreenHostService : Service() {
                     mainHandler.post {
                         if (sessionManager !== mgr) return@post
                         pendingPrompt = null
-                        if (isRunning && sharedCapture != null) {
+                        val willRestart = isRunning && sharedCapture != null
+                        DiagLog.log(
+                            "HOST_SVC",
+                            "session_closed reason=${reason ?: "none"} restart=$willRestart",
+                        )
+                        if (willRestart) {
                             currentStatus = I18n.t(currentLang(), "androidNotifReady")
                             statusCallback?.invoke(currentStatus)
                             mainHandler.postDelayed({
@@ -217,6 +235,7 @@ class ScreenHostService : Service() {
     }
 
     private fun stopHostAndSelf(closeReason: String? = null) {
+        DiagLog.log("HOST_SVC", "stop_host_and_self reason=${closeReason ?: "user"}")
         val lang = currentLang()
         val reason = closeReason ?: I18n.t(lang, "btnEndSession")
         captureGeneration++
@@ -249,6 +268,7 @@ class ScreenHostService : Service() {
     }
 
     override fun onDestroy() {
+        DiagLog.log("HOST_SVC", "service_destroy")
         captureGeneration++
         isRunning = false
         val mgr = sessionManager

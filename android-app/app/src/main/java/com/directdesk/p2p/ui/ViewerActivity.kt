@@ -11,6 +11,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -39,6 +40,7 @@ import androidx.appcompat.app.AppCompatActivity
 import com.directdesk.p2p.R
 import com.directdesk.p2p.crypto.ConfigStore
 import com.directdesk.p2p.crypto.E2eeCrypto
+import com.directdesk.p2p.diag.DiagLog
 import com.directdesk.p2p.i18n.I18n
 import com.directdesk.p2p.webrtc.FileTransferNotifier
 import com.directdesk.p2p.webrtc.ReceivedFile
@@ -68,6 +70,7 @@ class ViewerActivity : AppCompatActivity() {
     private var session: WebRtcSessionManager? = null
     private val uiHandler = Handler(Looper.getMainLooper())
     private val fileIoExecutor = Executors.newSingleThreadExecutor()
+    private val diagExecutor = Executors.newSingleThreadExecutor()
 
     private lateinit var connectScroll: ScrollView
     private lateinit var connectForm: LinearLayout
@@ -175,6 +178,7 @@ class ViewerActivity : AppCompatActivity() {
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DiagLog.init(applicationContext)
         I18n.ensureLoaded(this)
         configStore = ConfigStore(this)
         lang = I18n.resolveLanguage(configStore.language)
@@ -304,7 +308,18 @@ class ViewerActivity : AppCompatActivity() {
             isAllCaps = false
             setTextColor(Color.WHITE)
             setBackgroundResource(R.drawable.focusable_btn_bg)
+            isFocusable = true
+            isFocusableInTouchMode = false
             setOnClickListener { finish() }
+        }
+        val btnConnectSessionLog = Button(this).apply {
+            text = "📄 ${tr("btnSessionLog")}"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            setBackgroundResource(R.drawable.focusable_btn_bg)
+            isFocusable = true
+            isFocusableInTouchMode = false
+            setOnClickListener { showSessionLogDialog() }
         }
 
         val recentHeader = TextView(this).apply {
@@ -326,6 +341,13 @@ class ViewerActivity : AppCompatActivity() {
         connectForm.addView(stateLabel)
         connectForm.addView(
             btnConnect,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(10) },
+        )
+        connectForm.addView(
+            btnConnectSessionLog,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -525,6 +547,9 @@ class ViewerActivity : AppCompatActivity() {
                 ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
         }
+        val btnSessionLog = makeToolbarButton("📄 ${tr("btnSessionLog")}") {
+            showSessionLogDialog()
+        }
         val btnHideBar = makeToolbarButton("▲") { setToolbarVisible(false) }
         val btnDisconnect = makeToolbarButton("✕", "#CCEF4444") {
             session?.close(tr("btnDisconnect"))
@@ -547,6 +572,7 @@ class ViewerActivity : AppCompatActivity() {
             btnSendFile,
             btnKeyboard,
             btnRotate,
+            btnSessionLog,
             btnHideBar,
             btnDisconnect,
         ).forEach { toolbarRow.addView(it) }
@@ -763,9 +789,28 @@ class ViewerActivity : AppCompatActivity() {
             textSize = 12f
             isAllCaps = false
             setTextColor(Color.WHITE)
-            background = GradientDrawable().apply {
+            val defaultBg = GradientDrawable().apply {
                 setColor(Color.parseColor(bgHex))
                 cornerRadius = dp(8).toFloat()
+            }
+            tag = defaultBg
+            background = StateListDrawable().apply {
+                addState(
+                    intArrayOf(android.R.attr.state_focused),
+                    GradientDrawable().apply {
+                        setColor(Color.parseColor("#2563EB"))
+                        cornerRadius = dp(8).toFloat()
+                        setStroke(dp(2), Color.parseColor("#93C5FD"))
+                    },
+                )
+                addState(
+                    intArrayOf(android.R.attr.state_pressed),
+                    GradientDrawable().apply {
+                        setColor(Color.parseColor("#1D4ED8"))
+                        cornerRadius = dp(8).toFloat()
+                    },
+                )
+                addState(intArrayOf(), defaultBg)
             }
             setPadding(dp(10), dp(5), dp(10), dp(5))
             minWidth = 0
@@ -773,6 +818,7 @@ class ViewerActivity : AppCompatActivity() {
             minHeight = 0
             minimumHeight = 0
             isFocusable = true
+            isFocusableInTouchMode = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -820,7 +866,7 @@ class ViewerActivity : AppCompatActivity() {
             InputMode.HAND_PAN -> tr("modeHandPan")
         }
         btnCursorFollow.text = "🎯 ${tr("btnCursorFollow")}"
-        (btnCursorFollow.background as? GradientDrawable)?.setColor(
+        (btnCursorFollow.tag as? GradientDrawable)?.setColor(
             Color.parseColor(if (cursorFollow) "#2563EB" else "#334155"),
         )
         btnMute.text = if (audioMuted) "🔇" else "🔊"
@@ -1373,6 +1419,157 @@ class ViewerActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun showSessionLogDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(12))
+        }
+
+        val logBg = StateListDrawable().apply {
+            addState(
+                intArrayOf(android.R.attr.state_focused),
+                GradientDrawable().apply {
+                    setColor(Color.parseColor("#0B101B"))
+                    cornerRadius = dp(10).toFloat()
+                    setStroke(dp(2), Color.parseColor("#93C5FD"))
+                },
+            )
+            addState(
+                intArrayOf(),
+                GradientDrawable().apply {
+                    setColor(Color.parseColor("#0B101B"))
+                    cornerRadius = dp(10).toFloat()
+                    setStroke(dp(1), Color.parseColor("#334155"))
+                },
+            )
+        }
+
+        val logTextView = TextView(this).apply {
+            text = DiagLog.readAll(this@ViewerActivity).ifBlank { tr("diagEmpty") }
+            typeface = Typeface.MONOSPACE
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            isFocusable = false
+        }
+
+        val logHeight = (resources.displayMetrics.heightPixels * 0.45f).toInt().coerceIn(dp(180), dp(340))
+        val logScroll = ScrollView(this).apply {
+            id = View.generateViewId()
+            background = logBg
+            isFocusable = true
+            isFocusableInTouchMode = false
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            isVerticalScrollBarEnabled = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                logHeight,
+            ).apply { bottomMargin = dp(12) }
+            addView(logTextView)
+        }
+
+        fun makeDialogBtn(label: String, onClick: () -> Unit): Button {
+            return Button(this).apply {
+                id = View.generateViewId()
+                text = label
+                isAllCaps = false
+                textSize = 13f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                setBackgroundResource(R.drawable.focusable_btn_bg)
+                isFocusable = true
+                isFocusableInTouchMode = false
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener { onClick() }
+            }
+        }
+
+        var dialog: AlertDialog? = null
+
+        val btnCopy = makeDialogBtn(tr("btnCopyLog")) {
+            val raw = DiagLog.readAll(this).ifBlank { "(empty)" }
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("DirectDesk Session Log", raw))
+            Toast.makeText(this, tr("toastLogCopied"), Toast.LENGTH_SHORT).show()
+        }
+        val btnExport = makeDialogBtn(tr("btnExportLog")) {
+            diagExecutor.execute {
+                try {
+                    val saved = DiagLog.exportToDownloads(this@ViewerActivity)
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(
+                                this@ViewerActivity,
+                                tr("toastLogExported", "path" to "${saved.locationLabel}/${saved.displayName}"),
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(
+                                this@ViewerActivity,
+                                e.message ?: "Export error",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }
+                }
+            }
+        }
+        val btnClear = makeDialogBtn(tr("btnClearLog")) {
+            DiagLog.clear(this)
+            logTextView.text = tr("diagEmpty")
+            logScroll.post { logScroll.scrollTo(0, 0) }
+        }
+        val btnClose = makeDialogBtn(tr("btnCancel")) {
+            dialog?.dismiss()
+        }
+
+        (btnCopy.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        (btnClear.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+
+        logScroll.nextFocusRightId = btnCopy.id
+        logScroll.nextFocusDownId = btnCopy.id
+
+        val row1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(8) }
+            addView(btnCopy)
+            addView(btnExport)
+        }
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            addView(btnClear)
+            addView(btnClose)
+        }
+
+        container.addView(logScroll)
+        container.addView(row1)
+        container.addView(row2)
+
+        dialog = AlertDialog.Builder(this)
+            .setTitle(tr("diagModalTitle"))
+            .setView(container)
+            .create()
+        dialog.show()
+        logScroll.post {
+            logScroll.fullScroll(View.FOCUS_DOWN)
+            btnCopy.requestFocus()
+        }
+    }
+
     private fun hideSoftKeyboard(view: View?) {
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
         val target = view ?: currentFocus ?: window.decorView
@@ -1513,6 +1710,7 @@ class ViewerActivity : AppCompatActivity() {
     override fun onDestroy() {
         cancelLongPress()
         fileIoExecutor.shutdownNow()
+        diagExecutor.shutdownNow()
         session?.close()
         renderer.release()
         eglBase.release()

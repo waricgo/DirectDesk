@@ -279,3 +279,57 @@ private class FallbackHardwareVideoEncoder(
 fun createUniversalVideoEncoderFactory(eglContext: EglBase.Context?): VideoEncoderFactory {
     return DefaultVideoEncoderFactory(UniversalHardwareEncoderFactory(eglContext))
 }
+
+/**
+ * Returns a compact single-line summary of detected hardware/software H.264/VP8/VP9
+ * encoders and decoders on the device, e.g.
+ * "enc=[c2.mtk.avc.encoder(hw)] dec=[c2.mtk.avc.decoder(hw),c2.android.avc.decoder(sw)]".
+ * Catches all exceptions safely so it can never crash.
+ */
+fun describeAvailableVideoCodecs(): String {
+    return try {
+        val codecInfos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        val targetTypes = listOf(
+            VideoCodecMimeType.H264,
+            VideoCodecMimeType.VP8,
+            VideoCodecMimeType.VP9,
+        )
+
+        fun collect(isEncoder: Boolean): String {
+            val hwEntries = LinkedHashSet<String>()
+            val swEntries = LinkedHashSet<String>()
+            for (type in targetTypes) {
+                for (info in codecInfos) {
+                    try {
+                        if (info.isEncoder != isEncoder) continue
+                        val rawName = info.name
+                        if (rawName.endsWith(".secure", ignoreCase = true)) continue
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isAlias) continue
+                        if (!MediaCodecUtils.codecSupportsType(info, type)) continue
+                        val cleanName = rawName.replace('\n', ' ').replace('\r', ' ').trim()
+                        if (cleanName.isEmpty()) continue
+                        if (MediaCodecUtils.isSoftwareOnly(info)) {
+                            swEntries.add("$cleanName(sw)")
+                        } else {
+                            hwEntries.add("$cleanName(hw)")
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            val combined = ArrayList<String>(hwEntries.size + swEntries.size)
+            combined.addAll(hwEntries)
+            combined.addAll(swEntries)
+            val maxItems = 12
+            return if (combined.size > maxItems) {
+                combined.take(maxItems).joinToString(",") + ",+${combined.size - maxItems}"
+            } else {
+                combined.joinToString(",")
+            }
+        }
+
+        "enc=[${collect(isEncoder = true)}] dec=[${collect(isEncoder = false)}]"
+    } catch (t: Throwable) {
+        "enc=[] dec=[] (err=${t.javaClass.simpleName})"
+    }
+}

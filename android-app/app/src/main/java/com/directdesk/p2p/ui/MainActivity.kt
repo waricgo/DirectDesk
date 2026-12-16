@@ -12,6 +12,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -35,6 +36,7 @@ import com.directdesk.p2p.BuildConfig
 import com.directdesk.p2p.R
 import com.directdesk.p2p.crypto.ConfigStore
 import com.directdesk.p2p.crypto.E2eeCrypto
+import com.directdesk.p2p.diag.DiagLog
 import com.directdesk.p2p.i18n.I18n
 import com.directdesk.p2p.service.RemoteAssistService
 import com.directdesk.p2p.service.ScreenHostService
@@ -54,6 +56,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var passwordText: TextView
     private lateinit var trustedText: TextView
     private val updateExecutor = Executors.newSingleThreadExecutor()
+    private val diagExecutor = Executors.newSingleThreadExecutor()
     private var pendingUpdateApk: File? = null
 
     private fun tr(key: String, vararg args: Pair<String, String>): String = I18n.t(lang, key, *args)
@@ -74,6 +77,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DiagLog.init(applicationContext)
         I18n.ensureLoaded(this)
         configStore = ConfigStore(this)
         lang = I18n.resolveLanguage(configStore.language)
@@ -189,6 +193,9 @@ class MainActivity : AppCompatActivity() {
         val btnNetworkSettings = makeTvButton(tr("btnNetworkSettings")) {
             showNetworkSettingsDialog()
         }
+        val btnSessionLog = makeTvButton("📄 ${tr("btnSessionLog")}") {
+            showSessionLogDialog()
+        }
         val btnLanguage = makeTvButton(tr("androidBtnLanguage", "lang" to I18n.nativeName(lang))) {
             showLanguageDialog()
         }
@@ -204,6 +211,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(btnViewer, btnParams())
         root.addView(btnTrustedDevices, btnParams())
         root.addView(btnNetworkSettings, btnParams())
+        root.addView(btnSessionLog, btnParams())
         root.addView(btnLanguage, btnParams())
         root.addView(btnCheckUpdate, btnParams())
 
@@ -238,6 +246,7 @@ class MainActivity : AppCompatActivity() {
         ScreenHostService.statusCallback = null
         ScreenHostService.promptCallback = null
         updateExecutor.shutdownNow()
+        diagExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -629,6 +638,157 @@ class MainActivity : AppCompatActivity() {
             .create()
         dlg.show()
         dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.requestFocus()
+    }
+
+    private fun showSessionLogDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(12))
+        }
+
+        val logBg = StateListDrawable().apply {
+            addState(
+                intArrayOf(android.R.attr.state_focused),
+                GradientDrawable().apply {
+                    setColor(Color.parseColor("#0B101B"))
+                    cornerRadius = dp(10).toFloat()
+                    setStroke(dp(2), Color.parseColor("#93C5FD"))
+                },
+            )
+            addState(
+                intArrayOf(),
+                GradientDrawable().apply {
+                    setColor(Color.parseColor("#0B101B"))
+                    cornerRadius = dp(10).toFloat()
+                    setStroke(dp(1), Color.parseColor("#334155"))
+                },
+            )
+        }
+
+        val logTextView = TextView(this).apply {
+            text = DiagLog.readAll(this@MainActivity).ifBlank { tr("diagEmpty") }
+            typeface = Typeface.MONOSPACE
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            isFocusable = false
+        }
+
+        val logHeight = (resources.displayMetrics.heightPixels * 0.45f).toInt().coerceIn(dp(180), dp(340))
+        val logScroll = ScrollView(this).apply {
+            id = View.generateViewId()
+            background = logBg
+            isFocusable = true
+            isFocusableInTouchMode = false
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            isVerticalScrollBarEnabled = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                logHeight,
+            ).apply { bottomMargin = dp(12) }
+            addView(logTextView)
+        }
+
+        fun makeDialogBtn(label: String, onClick: () -> Unit): Button {
+            return Button(this).apply {
+                id = View.generateViewId()
+                text = label
+                isAllCaps = false
+                textSize = 13f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                setBackgroundResource(R.drawable.focusable_btn_bg)
+                isFocusable = true
+                isFocusableInTouchMode = false
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener { onClick() }
+            }
+        }
+
+        var dialog: AlertDialog? = null
+
+        val btnCopy = makeDialogBtn(tr("btnCopyLog")) {
+            val raw = DiagLog.readAll(this).ifBlank { "(empty)" }
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("DirectDesk Session Log", raw))
+            Toast.makeText(this, tr("toastLogCopied"), Toast.LENGTH_SHORT).show()
+        }
+        val btnExport = makeDialogBtn(tr("btnExportLog")) {
+            diagExecutor.execute {
+                try {
+                    val saved = DiagLog.exportToDownloads(this@MainActivity)
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                tr("toastLogExported", "path" to "${saved.locationLabel}/${saved.displayName}"),
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                e.message ?: "Export error",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }
+                }
+            }
+        }
+        val btnClear = makeDialogBtn(tr("btnClearLog")) {
+            DiagLog.clear(this)
+            logTextView.text = tr("diagEmpty")
+            logScroll.post { logScroll.scrollTo(0, 0) }
+        }
+        val btnClose = makeDialogBtn(tr("btnCancel")) {
+            dialog?.dismiss()
+        }
+
+        (btnCopy.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        (btnClear.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+
+        logScroll.nextFocusRightId = btnCopy.id
+        logScroll.nextFocusDownId = btnCopy.id
+
+        val row1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(8) }
+            addView(btnCopy)
+            addView(btnExport)
+        }
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            addView(btnClear)
+            addView(btnClose)
+        }
+
+        container.addView(logScroll)
+        container.addView(row1)
+        container.addView(row2)
+
+        dialog = AlertDialog.Builder(this)
+            .setTitle(tr("diagModalTitle"))
+            .setView(container)
+            .create()
+        dialog.show()
+        logScroll.post {
+            logScroll.fullScroll(View.FOCUS_DOWN)
+            btnCopy.requestFocus()
+        }
     }
 
     private fun makeTvButton(label: String, onClick: () -> Unit): Button {

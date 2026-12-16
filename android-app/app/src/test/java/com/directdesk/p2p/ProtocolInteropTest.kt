@@ -2,6 +2,7 @@ package com.directdesk.p2p
 
 import com.directdesk.p2p.crypto.Bip340Schnorr
 import com.directdesk.p2p.crypto.E2eeCrypto
+import com.directdesk.p2p.diag.DiagLog
 import com.directdesk.p2p.webrtc.FileFrameCodec
 import com.directdesk.p2p.webrtc.IncomingFileTransfer
 import com.directdesk.p2p.webrtc.WebRtcSessionManager
@@ -206,6 +207,131 @@ class ProtocolInteropTest {
         assertEquals(2, lines.count { it == "b=AS:10000" })
         assertTrue(lines.any { it.startsWith("a=fmtp:98 ") && it.contains("x-google-max-bitrate=10000") })
         assertTrue(lines.any { it.startsWith("a=fmtp:102 ") && it.contains("x-google-start-bitrate=8000") })
+    }
+
+    @Test
+    fun preferH264InSdpForceVideoDirectionRewritesActiveVideoAndPreservesPortZeroAndAudio() {
+        val rawSdp = listOf(
+            "v=0",
+            "o=- 1 2 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 98",
+            "c=IN IP4 0.0.0.0",
+            "a=rtpmap:96 VP8/90000",
+            "a=rtpmap:98 H264/90000",
+            "a=fmtp:98 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+            "a=sendrecv",
+            "m=video 0 UDP/TLS/RTP/SAVPF 96 98",
+            "c=IN IP4 0.0.0.0",
+            "a=rtpmap:96 VP8/90000",
+            "a=rtpmap:98 H264/90000",
+            "a=sendrecv",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 100",
+            "c=IN IP4 0.0.0.0",
+            "a=rtpmap:96 VP8/90000",
+            "a=rtpmap:100 H264/90000",
+            "a=fmtp:100 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+            "a=inactive",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+            "c=IN IP4 0.0.0.0",
+            "a=rtpmap:111 opus/48000/2",
+            "a=inactive",
+        ).joinToString("\r\n")
+
+        val tuned = WebRtcSessionManager.preferH264InSdp(rawSdp, 5_000, forceVideoDirection = "sendonly")
+        val sections = tuned.split("\r\nm=").mapIndexed { idx, s -> if (idx == 0) s else "m=$s" }
+        val video0 = sections[1].split("\r\n")
+        val videoPort0 = sections[2].split("\r\n")
+        val video2 = sections[3].split("\r\n")
+        val audio0 = sections[4].split("\r\n")
+
+        // First active video section: H264 prioritized, a=sendrecv -> a=sendonly, bitrate set
+        assertEquals("m=video 9 UDP/TLS/RTP/SAVPF 98 96", video0[0])
+        assertTrue(video0.contains("a=sendonly"))
+        assertFalse(video0.contains("a=sendrecv"))
+        assertTrue(video0.contains("b=AS:5000"))
+        assertTrue(video0.any { it.startsWith("a=fmtp:98 ") && it.contains("x-google-max-bitrate=5000") })
+
+        // Port-0 rejected video section left completely untouched
+        assertEquals("m=video 0 UDP/TLS/RTP/SAVPF 96 98", videoPort0[0])
+        assertTrue(videoPort0.contains("a=sendrecv"))
+        assertFalse(videoPort0.contains("a=sendonly"))
+        assertFalse(videoPort0.any { it.startsWith("b=AS:") })
+
+        // Non-port-0 inactive video section activated to a=sendonly + H264 prioritized
+        assertEquals("m=video 9 UDP/TLS/RTP/SAVPF 100 96", video2[0])
+        assertTrue(video2.contains("a=sendonly"))
+        assertFalse(video2.contains("a=inactive"))
+        assertTrue(video2.contains("b=AS:5000"))
+
+        // Audio section untouched
+        assertTrue(audio0.contains("a=inactive"))
+        assertFalse(audio0.contains("a=sendonly"))
+
+        // Fallback direction-only rewrite leaves codec order intact while fixing active video direction
+        val dirOnly = WebRtcSessionManager.rewriteVideoDirectionInSdp(rawSdp, "sendonly")
+        val dirSections = dirOnly.split("\r\nm=").mapIndexed { idx, s -> if (idx == 0) s else "m=$s" }
+        assertEquals("m=video 9 UDP/TLS/RTP/SAVPF 96 98", dirSections[1].split("\r\n")[0])
+        assertTrue(dirSections[1].split("\r\n").contains("a=sendonly"))
+        assertFalse(dirSections[1].split("\r\n").contains("a=sendrecv"))
+        assertTrue(dirSections[2].split("\r\n").contains("a=sendrecv"))
+        assertTrue(dirSections[4].split("\r\n").contains("a=inactive"))
+    }
+
+    @Test
+    fun diagLogSummarizeSdpRedactsSensitiveFieldsAndKeepsCodecsAndCandidates() {
+        val sampleSdp = listOf(
+            "v=0",
+            "o=- 123456789 2 IN IP4 192.168.1.42",
+            "s=-",
+            "c=IN IP4 203.0.113.99",
+            "t=0 0",
+            "a=ice-ufrag:secretUfrag123",
+            "a=ice-pwd:secretPassword456789",
+            "a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:11:22",
+            "m=video 54321 UDP/TLS/RTP/SAVPF 96 97",
+            "c=IN IP6 2001:db8:85a3::8a2e:370:7334",
+            "a=sendonly",
+            "a=rtpmap:96 H264/90000",
+            "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+            "a=rtpmap:97 VP8/90000",
+            "a=candidate:1 1 udp 2130706431 192.168.1.42 54321 typ host",
+            "a=candidate:2 1 udp 1694498815 203.0.113.99 54321 typ srflx raddr 192.168.1.42 rport 54322",
+            "a=candidate:3 1 udp 1686052607 2001:db8:85a3::8a2e:370:7334 54323 typ prflx",
+            "a=candidate:4 1 udp 41885439 198.51.100.7 3478 typ relay raddr 203.0.113.99 rport 54321",
+        ).joinToString("\r\n")
+
+        val summary = DiagLog.summarizeSdp(sampleSdp)
+
+        // Sensitive addresses, ports, ICE credentials, and fingerprints completely stripped
+        assertFalse("IPv4 host must be stripped", summary.contains("192.168.1.42"))
+        assertFalse("IPv4 srflx must be stripped", summary.contains("203.0.113.99"))
+        assertFalse("IPv4 relay must be stripped", summary.contains("198.51.100.7"))
+        assertFalse("IPv6 must be stripped", summary.contains("2001:db8"))
+        assertFalse("IPv6 tail must be stripped", summary.contains("8a2e"))
+        assertFalse("Media/candidate port must be stripped", summary.contains("54321"))
+        assertFalse("rport must be stripped", summary.contains("54322"))
+        assertFalse("prflx port must be stripped", summary.contains("54323"))
+        assertFalse("relay port must be stripped", summary.contains("3478"))
+        assertFalse("ice-ufrag must be stripped", summary.contains("secretUfrag123"))
+        assertFalse("ice-pwd must be stripped", summary.contains("secretPassword456789"))
+        assertFalse("fingerprint must be stripped", summary.contains("AA:BB:CC:DD"))
+        assertFalse("fingerprint key must be stripped", summary.contains("fingerprint"))
+
+        // Useful diagnostic metadata preserved
+        assertTrue("m=video preserved: $summary", summary.contains("m=video"))
+        assertTrue("Redacted port placeholder preserved: $summary", summary.contains("<p>"))
+        assertTrue("Direction preserved: $summary", summary.contains("a=sendonly"))
+        assertTrue("H264 rtpmap preserved: $summary", summary.contains("rtpmap:96 H264/90000"))
+        assertTrue(
+            "H264 fmtp preserved: $summary",
+            summary.contains("fmtp:96") && summary.contains("profile-level-id=42e01f"),
+        )
+        assertTrue(
+            "Candidate counts preserved: $summary",
+            summary.contains("cands(host=1,srflx=1,prflx=1,relay=1)"),
+        )
     }
 
     @Test

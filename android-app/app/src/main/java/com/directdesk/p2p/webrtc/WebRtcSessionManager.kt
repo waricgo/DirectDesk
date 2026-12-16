@@ -20,6 +20,7 @@ import com.directdesk.p2p.crypto.Bip340Schnorr
 import com.directdesk.p2p.crypto.ConfigStore
 import com.directdesk.p2p.crypto.E2eeCrypto
 import com.directdesk.p2p.crypto.TrustedPeer
+import com.directdesk.p2p.diag.DiagLog
 import com.directdesk.p2p.i18n.I18n
 import com.directdesk.p2p.service.RemoteAssistService
 import com.directdesk.p2p.signaling.NostrSignalingClient
@@ -27,8 +28,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
-import org.webrtc.DefaultVideoDecoderFactory
-import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
@@ -48,8 +47,9 @@ import org.webrtc.VideoCapturer
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
+import org.webrtc.createUniversalVideoDecoderFactory
 import org.webrtc.createUniversalVideoEncoderFactory
-import java.io.File
+import org.webrtc.describeAvailableVideoCodecs
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 import java.util.UUID
@@ -107,6 +107,7 @@ class SharedScreenCapture(
     fun release() {
         if (released) return
         released = true
+        DiagLog.log("HOST", "SharedScreenCapture release")
         try {
             capturer.stopCapture()
         } catch (_: Exception) {
@@ -182,6 +183,9 @@ class WebRtcSessionManager(
     private var lastStatsTimeMs = 0L
     private var lastStatsBytes = 0L
     private var lastStatsFrames = 0L
+    private var statsTickCount = 0
+    private var loggedFirstVideoStats = false
+    private var lastLoggedRelaysOpen = -1
 
     // Auth state
     private var hostChallengeNonceB64: String? = null
@@ -259,8 +263,10 @@ class WebRtcSessionManager(
             return false
         }
 
-        fun preferH264InSdp(sdp: String, maxBitrateKbps: Int): String {
+        fun rewriteVideoDirectionInSdp(sdp: String, direction: String): String {
             if (sdp.isEmpty()) return sdp
+            val normalized = direction.trim().removePrefix("a=")
+            if (normalized.isEmpty()) return sdp
             val lineSep = if (sdp.contains("\r\n")) "\r\n" else "\n"
             val lines = sdp.split(lineSep).toMutableList()
 
@@ -272,6 +278,64 @@ class WebRtcSessionManager(
                 videoSectionBounds.add(secStart to secEnd)
             }
             if (videoSectionBounds.isEmpty()) return sdp
+
+            val targetAttr = "a=$normalized"
+            var modifiedAny = false
+            for ((secStart, initialEnd) in videoSectionBounds.asReversed()) {
+                val mParts = lines[secStart].split(" ")
+                val port = mParts.getOrNull(1)?.toIntOrNull()
+                if (port == 0) continue
+
+                var foundDir = false
+                for (i in (secStart + 1) until initialEnd) {
+                    val trimmed = lines[i].trim()
+                    if (
+                        trimmed == "a=sendrecv" ||
+                        trimmed == "a=recvonly" ||
+                        trimmed == "a=inactive" ||
+                        trimmed == "a=sendonly"
+                    ) {
+                        foundDir = true
+                        if (trimmed != targetAttr) {
+                            lines[i] = targetAttr
+                            modifiedAny = true
+                        }
+                    }
+                }
+                if (!foundDir) {
+                    var insertPos = initialEnd
+                    while (insertPos > secStart + 1 && lines[insertPos - 1].isEmpty()) {
+                        insertPos--
+                    }
+                    lines.add(insertPos, targetAttr)
+                    modifiedAny = true
+                }
+            }
+            return if (modifiedAny) lines.joinToString(lineSep) else sdp
+        }
+
+        fun preferH264InSdp(
+            sdp: String,
+            maxBitrateKbps: Int,
+            forceVideoDirection: String? = null,
+        ): String {
+            if (sdp.isEmpty()) return sdp
+            val baseSdp = if (forceVideoDirection != null) {
+                rewriteVideoDirectionInSdp(sdp, forceVideoDirection)
+            } else {
+                sdp
+            }
+            val lineSep = if (baseSdp.contains("\r\n")) "\r\n" else "\n"
+            val lines = baseSdp.split(lineSep).toMutableList()
+
+            val mIndices = lines.indices.filter { lines[it].startsWith("m=") }
+            val videoSectionBounds = mutableListOf<Pair<Int, Int>>()
+            for ((idxPos, secStart) in mIndices.withIndex()) {
+                if (!lines[secStart].startsWith("m=video ")) continue
+                val secEnd = if (idxPos + 1 < mIndices.size) mIndices[idxPos + 1] else lines.size
+                videoSectionBounds.add(secStart to secEnd)
+            }
+            if (videoSectionBounds.isEmpty()) return baseSdp
 
             val ptRegex = Regex("^a=rtpmap:(\\d+) H264/", RegexOption.IGNORE_CASE)
             val startKbps = maxBitrateKbps.coerceAtMost(8000)
@@ -332,7 +396,7 @@ class WebRtcSessionManager(
                 lines.add(insertAt, "b=AS:$maxBitrateKbps")
             }
 
-            return if (modifiedAny) lines.joinToString(lineSep) else sdp
+            return if (modifiedAny) lines.joinToString(lineSep) else baseSdp
         }
 
         fun ensureFactoryInit(context: Context) {
@@ -356,7 +420,7 @@ class WebRtcSessionManager(
                 .setUseHardwareNoiseSuppressor(true)
                 .createAudioDeviceModule()
             val encoderFactory = createUniversalVideoEncoderFactory(eglBase.eglBaseContext)
-            val decoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
+            val decoderFactory = createUniversalVideoDecoderFactory(eglBase.eglBaseContext)
             return PeerConnectionFactory.builder()
                 .setAudioDeviceModule(audioModule)
                 .setVideoEncoderFactory(encoderFactory)
@@ -400,8 +464,14 @@ class WebRtcSessionManager(
             val autoW = (((w * autoScale).toInt() / 16) * 16).coerceAtLeast(320)
             val autoH = (((h * autoScale).toInt() / 16) * 16).coerceAtLeast(320)
 
+            DiagLog.init(context.applicationContext)
+            DiagLog.log(
+                "HOST",
+                "SharedScreenCapture start native=${w}x${h} cap=${capW}x${capH} auto=${autoW}x${autoH} tv=$isTv",
+            )
             val capturer = ScreenCapturerAndroid(mediaProjectionIntent, object : MediaProjection.Callback() {
                 override fun onStop() {
+                    DiagLog.log("HOST", "SharedScreenCapture onStop")
                     onProjectionStopped()
                 }
             })
@@ -427,6 +497,8 @@ class WebRtcSessionManager(
             )
         }
     }
+
+    private fun roleTag(): String = role.uppercase()
 
     private fun isAndroidTv(): Boolean {
         val uiMode = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
@@ -458,6 +530,7 @@ class WebRtcSessionManager(
     }
 
     private fun resetStaleUnauthenticatedHostPc() {
+        DiagLog.log(roleTag(), "reset_stale_unauth_pc")
         try {
             controlChannel?.close()
         } catch (_: Exception) {
@@ -493,18 +566,29 @@ class WebRtcSessionManager(
     }
 
     fun startHost() {
+        DiagLog.init(context.applicationContext)
+        DiagLog.startSession(context, roleTag())
+        DiagLog.log(
+            roleTag(),
+            "start_host sharedCapture=${sharedCapture != null} codecs=${describeAvailableVideoCodecs()}",
+        )
         listener.onStateChanged("Ожидание подключения (Nostr P2P)...")
         signaling = NostrSignalingClient(
             role = "host",
             targetRoomDeviceId = configStore.deviceId,
             relays = configStore.getRelays(),
             onRelayStatus = { open, total ->
+                if (open != lastLoggedRelaysOpen) {
+                    lastLoggedRelaysOpen = open
+                    DiagLog.log(roleTag(), "relays open=$open/$total")
+                }
                 if (remotePeerSessionId == null && !closed) {
                     listener.onStateChanged("Готов к приёму (релеи: $open/$total)")
                 }
             },
             onPeerReady = { peerId ->
                 runOnExecutor {
+                    DiagLog.log(roleTag(), "peer_ready peer=${peerId.take(6)} auth=$hostAuthenticated")
                     if (!prepareHostPeer(peerId)) return@runOnExecutor
                     listener.onStateChanged("Входящий P2P-запрос...")
                     ensurePeerConnection()
@@ -520,16 +604,28 @@ class WebRtcSessionManager(
     fun startClient(targetDeviceId: String, password: String) {
         clientPassword = password
         clientAuthMode = if (password.trim().isNotEmpty()) "password" else "prompt"
+        DiagLog.init(context.applicationContext)
+        DiagLog.startSession(context, roleTag())
+        DiagLog.log(
+            roleTag(),
+            "start_client authMode=$clientAuthMode codecs=${describeAvailableVideoCodecs()}",
+        )
         listener.onStateChanged("Поиск устройства по коду...")
         signaling = NostrSignalingClient(
             role = "client",
             targetRoomDeviceId = targetDeviceId,
             relays = configStore.getRelays(),
-            onRelayStatus = { _, _ -> },
+            onRelayStatus = { open, total ->
+                if (open != lastLoggedRelaysOpen) {
+                    lastLoggedRelaysOpen = open
+                    DiagLog.log(roleTag(), "relays open=$open/$total")
+                }
+            },
             onPeerReady = { peerId ->
                 runOnExecutor {
                     if (remotePeerSessionId != null && remotePeerSessionId != peerId) return@runOnExecutor
                     remotePeerSessionId = peerId
+                    DiagLog.log(roleTag(), "peer_ready peer=${peerId.take(6)}")
                     listener.onStateChanged("Устройство найдено, настройка P2P...")
                     ensurePeerConnection()
                     setupClientChannelsAndOffer()
@@ -564,14 +660,13 @@ class WebRtcSessionManager(
             }
 
             override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
+                DiagLog.log(roleTag(), "pc_state=$newState")
                 if (closed) return
                 when (newState) {
                     PeerConnection.PeerConnectionState.CONNECTED -> {
                         listener.onStateChanged("Прямое P2P-соединение активно")
                         signaling?.close()
-                        if (role == "client") {
-                            mainHandler.post { startStatsPolling() }
-                        }
+                        mainHandler.post { startStatsPolling() }
                     }
                     PeerConnection.PeerConnectionState.FAILED -> {
                         close("Соединение потеряно")
@@ -593,11 +688,16 @@ class WebRtcSessionManager(
             }
 
             override fun onDataChannel(dc: DataChannel) {
+                DiagLog.log(roleTag(), "dc_rx label=${dc.label()} state=${dc.state()}")
                 attachDataChannel(dc)
             }
 
             override fun onTrack(transceiver: RtpTransceiver) {
                 val track = transceiver.receiver.track()
+                DiagLog.log(
+                    roleTag(),
+                    "onTrack mid=${transceiver.mid} kind=${track?.kind()} id=${track?.id()} dir=${transceiver.direction}",
+                )
                 if (track is VideoTrack) {
                     listener.onRemoteVideoTrack(track)
                 } else if (track is AudioTrack) {
@@ -607,10 +707,19 @@ class WebRtcSessionManager(
                 }
             }
 
-            override fun onSignalingChange(s: PeerConnection.SignalingState) {}
-            override fun onIceConnectionChange(s: PeerConnection.IceConnectionState) {}
+            override fun onSignalingChange(s: PeerConnection.SignalingState) {
+                DiagLog.log(roleTag(), "sig_state=$s")
+            }
+
+            override fun onIceConnectionChange(s: PeerConnection.IceConnectionState) {
+                DiagLog.log(roleTag(), "ice_state=$s")
+            }
+
             override fun onIceConnectionReceivingChange(b: Boolean) {}
-            override fun onIceGatheringChange(s: PeerConnection.IceGatheringState) {}
+
+            override fun onIceGatheringChange(s: PeerConnection.IceGatheringState) {
+                DiagLog.log(roleTag(), "ice_gathering=$s")
+            }
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) {}
             override fun onAddStream(stream: MediaStream) {}
             override fun onRemoveStream(stream: MediaStream) {}
@@ -637,12 +746,18 @@ class WebRtcSessionManager(
         pc: PeerConnection,
         primary: SessionDescription,
         fallback: SessionDescription,
+        label: String = "sdp",
+        errorPrefix: String = "SDP local error",
         onSuccess: (SessionDescription) -> Unit,
     ) {
         pc.setLocalDescription(object : SimpleSdpObserver() {
             override fun onSetSuccess() {
                 runOnExecutor {
                     if (peerConnection !== pc) return@runOnExecutor
+                    DiagLog.log(
+                        roleTag(),
+                        "set_local_ok($label) ${DiagLog.summarizeSdp(primary.description)}",
+                    )
                     onSuccess(primary)
                 }
             }
@@ -651,20 +766,27 @@ class WebRtcSessionManager(
                 runOnExecutor {
                     if (peerConnection !== pc) return@runOnExecutor
                     if (primary.description == fallback.description) {
-                        listener.onStateChanged("SDP local error: $error")
+                        DiagLog.log(roleTag(), "set_local_err($label) $error")
+                        listener.onStateChanged("$errorPrefix: $error")
                         return@runOnExecutor
                     }
+                    DiagLog.log(roleTag(), "set_local_err($label) primary=$error -> fallback")
                     pc.setLocalDescription(object : SimpleSdpObserver() {
                         override fun onSetSuccess() {
                             runOnExecutor {
                                 if (peerConnection !== pc) return@runOnExecutor
+                                DiagLog.log(
+                                    roleTag(),
+                                    "set_local_ok($label/fallback) ${DiagLog.summarizeSdp(fallback.description)}",
+                                )
                                 onSuccess(fallback)
                             }
                         }
 
                         override fun onSetFailure(fallbackError: String) {
                             runOnExecutor {
-                                listener.onStateChanged("SDP local error: $fallbackError")
+                                DiagLog.log(roleTag(), "set_local_err($label/fallback) $fallbackError")
+                                listener.onStateChanged("$errorPrefix: $fallbackError")
                             }
                         }
                     }, fallback)
@@ -704,8 +826,9 @@ class WebRtcSessionManager(
                 runOnExecutor {
                     if (peerConnection !== pc) return@runOnExecutor
                     val tuned = SessionDescription(sdp.type, preferH264InSdp(sdp.description, 8000))
-                    setLocalDescriptionWithFallback(pc, tuned, sdp) { applied ->
+                    setLocalDescriptionWithFallback(pc, tuned, sdp, label = "offer") { applied ->
                         val peerId = remotePeerSessionId ?: return@setLocalDescriptionWithFallback
+                        DiagLog.log(roleTag(), "offer_tx ${DiagLog.summarizeSdp(applied.description)}")
                         signaling?.sendEncrypted(
                             peerId,
                             JSONObject().apply {
@@ -721,6 +844,7 @@ class WebRtcSessionManager(
 
             override fun onCreateFailure(error: String) {
                 runOnExecutor {
+                    DiagLog.log(roleTag(), "create_offer_err=$error")
                     listener.onStateChanged("SDP offer error: $error")
                 }
             }
@@ -733,9 +857,15 @@ class WebRtcSessionManager(
             dc.registerObserver(object : DataChannel.Observer {
                 override fun onBufferedAmountChange(prev: Long) {}
                 override fun onStateChange() {
-                    if (dc.state() == DataChannel.State.OPEN && role == "client") {
-                        sendAuthHello()
-                        scheduleAuthHelloRetry(1)
+                    val state = dc.state()
+                    if (state == DataChannel.State.OPEN) {
+                        DiagLog.log(roleTag(), "control_dc_open")
+                        if (role == "client") {
+                            sendAuthHello()
+                            scheduleAuthHelloRetry(1)
+                        }
+                    } else if (state == DataChannel.State.CLOSED) {
+                        DiagLog.log(roleTag(), "control_dc_closed")
                     }
                 }
 
@@ -796,7 +926,9 @@ class WebRtcSessionManager(
     private fun handleSignalingPayload(peerId: String, payload: JSONObject) {
         if (closed) return
         if (payload.optString("type") == "bye") {
-            if (!shouldIgnoreSignalingBye(role == "host", remotePeerSessionId, peerId)) {
+            val ignored = shouldIgnoreSignalingBye(role == "host", remotePeerSessionId, peerId)
+            DiagLog.log(roleTag(), "signaling_bye peer=${peerId.take(6)} ignored=$ignored")
+            if (!ignored) {
                 close(optStringOrNull(payload, "reason") ?: "Сеанс завершён")
             }
             return
@@ -811,11 +943,13 @@ class WebRtcSessionManager(
         when (payload.optString("type")) {
             "offer" -> if (role == "host") {
                 val sdpStr = optStringOrNull(payload, "sdp") ?: return
+                DiagLog.log(roleTag(), "offer_rx ${DiagLog.summarizeSdp(sdpStr)}")
                 val sdp = SessionDescription(SessionDescription.Type.OFFER, sdpStr)
                 pc.setRemoteDescription(object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
                         runOnExecutor {
                             if (peerConnection !== pc) return@runOnExecutor
+                            DiagLog.log(roleTag(), "set_remote_ok(offer)")
                             drainPendingIce(pc)
                             pc.createAnswer(object : SimpleSdpObserver() {
                                 override fun onCreateSuccess(ans: SessionDescription) {
@@ -825,7 +959,11 @@ class WebRtcSessionManager(
                                             ans.type,
                                             preferH264InSdp(ans.description, 10_000),
                                         )
-                                        setLocalDescriptionWithFallback(pc, tuned, ans) { applied ->
+                                        setLocalDescriptionWithFallback(pc, tuned, ans, label = "answer") { applied ->
+                                            DiagLog.log(
+                                                roleTag(),
+                                                "answer_tx ${DiagLog.summarizeSdp(applied.description)}",
+                                            )
                                             signaling?.sendEncrypted(
                                                 peerId,
                                                 JSONObject().apply {
@@ -841,6 +979,7 @@ class WebRtcSessionManager(
 
                                 override fun onCreateFailure(error: String) {
                                     runOnExecutor {
+                                        DiagLog.log(roleTag(), "create_answer_err=$error")
                                         listener.onStateChanged("SDP answer error: $error")
                                     }
                                 }
@@ -850,6 +989,7 @@ class WebRtcSessionManager(
 
                     override fun onSetFailure(error: String) {
                         runOnExecutor {
+                            DiagLog.log(roleTag(), "set_remote_err(offer) $error")
                             listener.onStateChanged("Remote offer error: $error")
                         }
                     }
@@ -857,17 +997,20 @@ class WebRtcSessionManager(
             }
             "answer" -> if (role == "client") {
                 val sdpStr = optStringOrNull(payload, "sdp") ?: return
+                DiagLog.log(roleTag(), "answer_rx ${DiagLog.summarizeSdp(sdpStr)}")
                 val sdp = SessionDescription(SessionDescription.Type.ANSWER, sdpStr)
                 pc.setRemoteDescription(object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
                         runOnExecutor {
                             if (peerConnection !== pc) return@runOnExecutor
+                            DiagLog.log(roleTag(), "set_remote_ok(answer)")
                             drainPendingIce(pc)
                         }
                     }
 
                     override fun onSetFailure(error: String) {
                         runOnExecutor {
+                            DiagLog.log(roleTag(), "set_remote_err(answer) $error")
                             listener.onStateChanged("Remote answer error: $error")
                         }
                     }
@@ -897,6 +1040,7 @@ class WebRtcSessionManager(
     }
 
     private fun sendAuthHello() {
+        DiagLog.log(roleTag(), "auth_hello tx mode=$clientAuthMode")
         sendControl(
             JSONObject().apply {
                 put("type", "auth_hello")
@@ -1108,6 +1252,10 @@ class WebRtcSessionManager(
         when (pkt.optString("type")) {
             "auth_challenge" -> {
                 gotAuthChallenge = true
+                DiagLog.log(
+                    roleTag(),
+                    "auth_challenge rx requirePassword=${pkt.optBoolean("requirePassword", false)}",
+                )
                 val nonceB64 = pkt.getString("nonceB64")
                 val nonceBytes = E2eeCrypto.b64Decode(nonceB64)
                 val sigB64 = E2eeCrypto.signWithIdentity(identity.privKeyPkcs8B64, nonceBytes)
@@ -1133,13 +1281,19 @@ class WebRtcSessionManager(
                 if (pkt.optBoolean("ok")) {
                     clientAuthenticated = true
                     val screens = parseAuthResultScreens(pkt.optJSONArray("screens"))
+                    val platform = optStringOrNull(pkt, "platform") ?: "windows"
+                    DiagLog.log(
+                        roleTag(),
+                        "auth_result rx ok=true platform=$platform screens=${screens.size}",
+                    )
                     listener.onAuthenticated(
-                        optStringOrNull(pkt, "platform") ?: "windows",
+                        platform,
                         optStringOrNull(pkt, "deviceName") ?: "Удалённое устройство",
                         screens,
                     )
                 } else {
                     val reason = optStringOrNull(pkt, "reason") ?: "Доступ отклонён"
+                    DiagLog.log(roleTag(), "auth_result rx ok=false reason=$reason")
                     listener.onAuthFailed(reason)
                     close(reason)
                 }
@@ -1147,39 +1301,53 @@ class WebRtcSessionManager(
             "renegotiate_offer" -> {
                 val pc = peerConnection ?: return
                 val sdpStr = optStringOrNull(pkt, "sdp") ?: return
+                DiagLog.log(
+                    roleTag(),
+                    "reneg_offer_rx sigState=${pc.signalingState()} ${DiagLog.summarizeSdp(sdpStr)}",
+                )
                 val sdp = SessionDescription(SessionDescription.Type.OFFER, sdpStr)
                 pc.setRemoteDescription(object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
                         runOnExecutor {
                             if (peerConnection !== pc) return@runOnExecutor
+                            DiagLog.log(roleTag(), "set_remote_ok(reneg_offer)")
+                            for (tr in pc.transceivers) {
+                                if (!tr.isStopped && tr.direction == RtpTransceiver.RtpTransceiverDirection.SEND_RECV) {
+                                    tr.setDirection(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
+                                }
+                            }
                             pc.createAnswer(object : SimpleSdpObserver() {
                                 override fun onCreateSuccess(ans: SessionDescription) {
                                     runOnExecutor {
                                         if (peerConnection !== pc) return@runOnExecutor
-                                        pc.setLocalDescription(object : SimpleSdpObserver() {
-                                            override fun onSetSuccess() {
-                                                runOnExecutor {
-                                                    if (peerConnection !== pc) return@runOnExecutor
-                                                    sendControl(
-                                                        JSONObject().apply {
-                                                            put("type", "renegotiate_answer")
-                                                            put("sdp", ans.description)
-                                                        },
-                                                    )
-                                                }
-                                            }
-
-                                            override fun onSetFailure(error: String) {
-                                                runOnExecutor {
-                                                    listener.onStateChanged("Renegotiate local answer error: $error")
-                                                }
-                                            }
-                                        }, ans)
+                                        val tuned = SessionDescription(
+                                            ans.type,
+                                            preferH264InSdp(ans.description, 10_000),
+                                        )
+                                        setLocalDescriptionWithFallback(
+                                            pc,
+                                            tuned,
+                                            ans,
+                                            label = "reneg_answer",
+                                            errorPrefix = "Renegotiate local answer error",
+                                        ) { applied ->
+                                            DiagLog.log(
+                                                roleTag(),
+                                                "reneg_answer_tx ${DiagLog.summarizeSdp(applied.description)}",
+                                            )
+                                            sendControl(
+                                                JSONObject().apply {
+                                                    put("type", "renegotiate_answer")
+                                                    put("sdp", applied.description)
+                                                },
+                                            )
+                                        }
                                     }
                                 }
 
                                 override fun onCreateFailure(error: String) {
                                     runOnExecutor {
+                                        DiagLog.log(roleTag(), "reneg_create_answer_err=$error")
                                         listener.onStateChanged("Renegotiate answer error: $error")
                                     }
                                 }
@@ -1189,6 +1357,7 @@ class WebRtcSessionManager(
 
                     override fun onSetFailure(error: String) {
                         runOnExecutor {
+                            DiagLog.log(roleTag(), "set_remote_err(reneg_offer) $error")
                             listener.onStateChanged("Renegotiate remote offer error: $error")
                         }
                     }
@@ -1209,6 +1378,7 @@ class WebRtcSessionManager(
 
     private fun sendAuthChallenge(nonceB64: String) {
         val pw = configStore.getPasswordRecord()
+        DiagLog.log(roleTag(), "auth_challenge tx requirePassword=${pw != null}")
         sendControl(
             JSONObject().apply {
                 put("type", "auth_challenge")
@@ -1233,6 +1403,10 @@ class WebRtcSessionManager(
                     existingPubKey = hostPeerHello?.let { optStringOrNull(it, "pubKeySpkiB64") },
                     incomingPubKey = pubKey,
                 )
+                DiagLog.log(
+                    roleTag(),
+                    "auth_hello rx action=$action mode=${optStringOrNull(pkt, "authMode") ?: "prompt"}",
+                )
                 when (action) {
                     AuthHelloAction.IGNORE -> return
                     AuthHelloAction.RESEND_SAME_CHALLENGE -> {
@@ -1243,6 +1417,7 @@ class WebRtcSessionManager(
                 }
                 val (blocked, remSec) = rateLimiter.isBlocked(pubKey)
                 if (blocked) {
+                    DiagLog.log(roleTag(), "auth_result tx ok=false rate_limited remSec=$remSec")
                     sendControl(
                         JSONObject().apply {
                             put("type", "auth_result")
@@ -1270,6 +1445,7 @@ class WebRtcSessionManager(
                     pkt.getString("signatureB64"),
                 )
                 if (!sigOk) {
+                    DiagLog.log(roleTag(), "auth_result tx ok=false invalid_signature")
                     sendControl(
                         JSONObject().apply {
                             put("type", "auth_result")
@@ -1289,11 +1465,14 @@ class WebRtcSessionManager(
                 val authMode = optStringOrNull(hello, "authMode") ?: "prompt"
 
                 if (isTrusted && (pwRecord == null || passwordOk || authMode == "prompt")) {
+                    DiagLog.log(roleTag(), "auth_approved via=trusted")
                     completeHostAuth(hello)
                 } else if (pwRecord != null && passwordOk) {
+                    DiagLog.log(roleTag(), "auth_approved via=password")
                     completeHostAuth(hello)
                 } else if (pwRecord != null && authMode == "password") {
                     val (blocked, left) = rateLimiter.recordFailure(pubKey)
+                    DiagLog.log(roleTag(), "auth_result tx ok=false bad_password blocked=$blocked left=$left")
                     sendControl(
                         JSONObject().apply {
                             put("type", "auth_result")
@@ -1310,6 +1489,7 @@ class WebRtcSessionManager(
                     val fp = E2eeCrypto.computeKeyFingerprint(pubKey)
                     val pairing = E2eeCrypto.computePairingCode(identity.pubKeySpkiB64, pubKey)
                     hostPromptOpen = true
+                    DiagLog.log(roleTag(), "auth_prompt shown")
                     listener.onAuthPrompt(
                         IncomingAuthPrompt(
                             deviceId = hello.optString("deviceId"),
@@ -1320,7 +1500,9 @@ class WebRtcSessionManager(
                             onDecision = { decision ->
                                 runOnExecutor {
                                     hostPromptOpen = false
+                                    DiagLog.log(roleTag(), "auth_prompt decision=$decision")
                                     if (decision == "deny") {
+                                        DiagLog.log(roleTag(), "auth_result tx ok=false user_denied")
                                         sendControl(
                                             JSONObject().apply {
                                                 put("type", "auth_result")
@@ -1353,10 +1535,19 @@ class WebRtcSessionManager(
             "renegotiate_answer" -> {
                 val pc = peerConnection ?: return
                 val sdpStr = optStringOrNull(pkt, "sdp") ?: return
+                DiagLog.log(roleTag(), "reneg_answer_rx ${DiagLog.summarizeSdp(sdpStr)}")
                 val sdp = SessionDescription(SessionDescription.Type.ANSWER, sdpStr)
                 pc.setRemoteDescription(object : SimpleSdpObserver() {
+                    override fun onSetSuccess() {
+                        runOnExecutor {
+                            if (peerConnection !== pc) return@runOnExecutor
+                            DiagLog.log(roleTag(), "set_remote_ok(reneg_answer)")
+                        }
+                    }
+
                     override fun onSetFailure(error: String) {
                         runOnExecutor {
+                            DiagLog.log(roleTag(), "set_remote_err(reneg_answer) $error")
                             listener.onStateChanged("Renegotiate remote answer error: $error")
                         }
                     }
@@ -1425,6 +1616,7 @@ class WebRtcSessionManager(
     private fun completeHostAuth(hello: JSONObject) {
         rateLimiter.recordSuccess(hello.getString("pubKeySpkiB64"))
         hostAuthenticated = true
+        DiagLog.log(roleTag(), "auth_result tx ok=true platform=${platformName()}")
         startScreenCaptureAndRenegotiate()
 
         sendControl(
@@ -1515,14 +1707,11 @@ class WebRtcSessionManager(
         vs.adaptOutputFormat(landW, landH, portW, portH, maxFps)
     }
 
-    private fun applyStreamConfig(preset: String, maxFps: Int) {
+    private fun applySenderBitrate(sender: RtpSender?, bitrateBps: Int, maxFps: Int) {
+        sender ?: return
         try {
-            val (capW, capH, bitrateBps) = computeCaptureConfig(preset)
-            // NEVER call changeCaptureFormat on SharedScreenCapture (triggers MediaProjection.onStop on Android 14 / Xiaomi TV).
-            // 5-arg adaptOutputFormat adapts resolution, fps, and orientation cleanly in VideoSource.
-            applyOutputFormat5Arg(sharedCapture?.videoSource ?: videoSource, capW, capH, maxFps)
-            val sender = localVideoSender ?: return
             val params = sender.parameters
+            if (params.encodings.isEmpty()) return
             params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
             val minBitrate = (bitrateBps / 3).coerceAtLeast(2_000_000)
             for (enc in params.encodings) {
@@ -1531,6 +1720,21 @@ class WebRtcSessionManager(
                 enc.maxFramerate = maxFps
             }
             sender.parameters = params
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun applyStreamConfig(preset: String, maxFps: Int) {
+        try {
+            val (capW, capH, bitrateBps) = computeCaptureConfig(preset)
+            DiagLog.log(
+                roleTag(),
+                "stream_config preset=$preset target=${capW}x${capH} fps=$maxFps bps=$bitrateBps",
+            )
+            // NEVER call changeCaptureFormat on SharedScreenCapture (triggers MediaProjection.onStop on Android 14 / Xiaomi TV).
+            // 5-arg adaptOutputFormat adapts resolution, fps, and orientation cleanly in VideoSource.
+            applyOutputFormat5Arg(sharedCapture?.videoSource ?: videoSource, capW, capH, maxFps)
+            applySenderBitrate(localVideoSender, bitrateBps, maxFps)
         } catch (_: Exception) {
         }
     }
@@ -1549,6 +1753,10 @@ class WebRtcSessionManager(
             nativeScreenH = sc.nativeScreenH
             val (capW, capH, bps) = computeCaptureConfig("auto")
             bitrateBps = bps
+            DiagLog.log(
+                roleTag(),
+                "SharedScreenCapture reuse native=${nativeScreenW}x${nativeScreenH} target=${capW}x${capH} bps=$bitrateBps",
+            )
             try {
                 applyOutputFormat5Arg(sc.videoSource, capW, capH, 60)
             } catch (_: Exception) {
@@ -1565,9 +1773,14 @@ class WebRtcSessionManager(
             val (capW, capH, bps) = computeCaptureConfig("auto")
             bitrateBps = bps
             val (maxCapW, maxCapH, _) = computeCaptureConfig("1080p")
+            DiagLog.log(
+                roleTag(),
+                "local_capture start native=${nativeScreenW}x${nativeScreenH} cap=${maxCapW}x${maxCapH} target=${capW}x${capH} bps=$bitrateBps",
+            )
 
             val capturer = ScreenCapturerAndroid(intent, object : MediaProjection.Callback() {
                 override fun onStop() {
+                    DiagLog.log(roleTag(), "local_capture onStop")
                     val lang = I18n.resolveLanguage(configStore.language)
                     val reason = I18n.t(lang, "captureStopped").takeIf { it != "captureStopped" }
                         ?: "Screen capture stopped"
@@ -1587,28 +1800,64 @@ class WebRtcSessionManager(
 
         vt.setEnabled(true)
         localVideoTrack = vt
-        val sender = pc.addTrack(vt, listOf("DD_STREAM"))
-        localVideoSender = sender
-        try {
-            val params = sender.parameters
-            params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
-            val minBitrate = (bitrateBps / 3).coerceAtLeast(2_000_000)
-            for (enc in params.encodings) {
-                enc.minBitrateBps = minBitrate
-                enc.maxBitrateBps = bitrateBps
-                enc.maxFramerate = 60
-            }
-            sender.parameters = params
-        } catch (_: Exception) {
+
+        val videoTransceiver = pc.transceivers.firstOrNull {
+            !it.isStopped && it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
         }
+        val sender: RtpSender = if (videoTransceiver != null) {
+            val trackSet = videoTransceiver.sender.setTrack(vt, false)
+            try {
+                videoTransceiver.sender.setStreams(listOf("DD_STREAM"))
+            } catch (_: Exception) {
+            }
+            val dirOk = videoTransceiver.setDirection(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY)
+            DiagLog.log(
+                roleTag(),
+                "video_transceiver reuse mid=${videoTransceiver.mid} setTrack=$trackSet dirSendOnly=$dirOk",
+            )
+            videoTransceiver.sender
+        } else {
+            val tr = pc.addTransceiver(
+                vt,
+                RtpTransceiver.RtpTransceiverInit(
+                    RtpTransceiver.RtpTransceiverDirection.SEND_ONLY,
+                    listOf("DD_STREAM"),
+                ),
+            )
+            DiagLog.log(roleTag(), "video_transceiver add mid=${tr.mid} dir=SEND_ONLY")
+            tr.sender
+        }
+        if (role == "host") {
+            for (tr in pc.transceivers) {
+                if (!tr.isStopped && tr.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO) {
+                    val dirOk = tr.setDirection(RtpTransceiver.RtpTransceiverDirection.INACTIVE)
+                    DiagLog.log(roleTag(), "audio_transceiver mid=${tr.mid} dirInactive=$dirOk")
+                }
+            }
+        }
+
+        localVideoSender = sender
+        applySenderBitrate(sender, bitrateBps, 60)
 
         val maxKbps = (bitrateBps / 1000).coerceAtLeast(2000)
         pc.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(sdp: SessionDescription) {
                 runOnExecutor {
                     if (peerConnection !== pc) return@runOnExecutor
-                    val tuned = SessionDescription(sdp.type, preferH264InSdp(sdp.description, maxKbps))
-                    setLocalDescriptionWithFallback(pc, tuned, sdp) { applied ->
+                    val tuned = SessionDescription(
+                        sdp.type,
+                        preferH264InSdp(sdp.description, maxKbps, forceVideoDirection = "sendonly"),
+                    )
+                    val fallback = SessionDescription(
+                        sdp.type,
+                        rewriteVideoDirectionInSdp(sdp.description, "sendonly"),
+                    )
+                    setLocalDescriptionWithFallback(pc, tuned, fallback, label = "reneg_offer") { applied ->
+                        applySenderBitrate(localVideoSender, bitrateBps, 60)
+                        DiagLog.log(
+                            roleTag(),
+                            "reneg_offer_tx ${DiagLog.summarizeSdp(applied.description)}",
+                        )
                         sendControl(
                             JSONObject().apply {
                                 put("type", "renegotiate_offer")
@@ -1621,6 +1870,7 @@ class WebRtcSessionManager(
 
             override fun onCreateFailure(error: String) {
                 runOnExecutor {
+                    DiagLog.log(roleTag(), "reneg_create_offer_err=$error")
                     listener.onStateChanged("Renegotiate offer error: $error")
                 }
             }
@@ -1632,28 +1882,46 @@ class WebRtcSessionManager(
         lastStatsTimeMs = System.currentTimeMillis()
         lastStatsBytes = 0L
         lastStatsFrames = 0L
+        statsTickCount = 0
+        loggedFirstVideoStats = false
         val r = object : Runnable {
             override fun run() {
                 if (closed) return
                 val pc = peerConnection ?: return
                 pc.getStats { report ->
                     if (closed) return@getStats
+                    val isClient = role == "client"
+                    if (!isClient && !hostAuthenticated) return@getStats
+                    val targetType = if (isClient) "inbound-rtp" else "outbound-rtp"
                     var videoBytes = 0L
                     var videoFrames = 0L
                     var reportedFps: Double? = null
+                    var codecImpl: String? = null
+                    var qualityLim: String? = null
                     for (stats in report.statsMap.values) {
-                        if (stats.type == "inbound-rtp") {
+                        if (stats.type == targetType) {
                             val kind = stats.members["kind"]?.toString()
                                 ?: stats.members["mediaType"]?.toString()
                             if (kind == "video") {
-                                (stats.members["bytesReceived"] as? Number)?.toLong()?.let {
+                                val bytesKey = if (isClient) "bytesReceived" else "bytesSent"
+                                val framesKey = if (isClient) "framesDecoded" else "framesEncoded"
+                                (stats.members[bytesKey] as? Number)?.toLong()?.let {
                                     videoBytes += it
                                 }
-                                (stats.members["framesDecoded"] as? Number)?.toLong()?.let {
+                                (stats.members[framesKey] as? Number)?.toLong()?.let {
                                     videoFrames += it
                                 }
                                 (stats.members["framesPerSecond"] as? Number)?.toDouble()?.let {
                                     reportedFps = it
+                                }
+                                val implKey = if (isClient) "decoderImplementation" else "encoderImplementation"
+                                stats.members[implKey]?.toString()?.takeIf { it.isNotBlank() }?.let {
+                                    codecImpl = it
+                                }
+                                if (!isClient) {
+                                    stats.members["qualityLimitationReason"]?.toString()?.takeIf { it.isNotBlank() }?.let {
+                                        qualityLim = it
+                                    }
                                 }
                             }
                         }
@@ -1674,8 +1942,24 @@ class WebRtcSessionManager(
                     lastStatsTimeMs = now
                     lastStatsBytes = videoBytes
                     lastStatsFrames = videoFrames
-                    if (videoBytes > 0L || videoFrames > 0L) {
+                    if (isClient && (videoBytes > 0L || videoFrames > 0L)) {
                         listener.onStats(fps, bitrateKbps)
+                    }
+                    statsTickCount++
+                    val hasTraffic = videoBytes > 0L || videoFrames > 0L
+                    if ((!loggedFirstVideoStats && hasTraffic) || statsTickCount % 5 == 0) {
+                        if (hasTraffic) loggedFirstVideoStats = true
+                        if (isClient) {
+                            DiagLog.log(
+                                "CLIENT",
+                                "video_stats rx fps=$fps kbps=$bitrateKbps frames=$videoFrames bytes=$videoBytes dec=${codecImpl ?: "?"}",
+                            )
+                        } else {
+                            DiagLog.log(
+                                "HOST",
+                                "video_stats tx fps=$fps kbps=$bitrateKbps frames=$videoFrames bytes=$videoBytes enc=${codecImpl ?: "?"} qlim=${qualityLim ?: "none"}",
+                            )
+                        }
                     }
                 }
                 if (!closed) {
@@ -1714,6 +1998,7 @@ class WebRtcSessionManager(
             return
         }
         closed = true
+        DiagLog.log(roleTag(), "close reason=${reason ?: "none"}")
         mainHandler.post { stopStatsPolling() }
         remoteAudioTrack = null
         outgoingFiles.clear()
@@ -1747,6 +2032,10 @@ class WebRtcSessionManager(
                         screenCapturer?.dispose()
                     } catch (_: Exception) {
                     }
+                }
+                try {
+                    localVideoSender?.setTrack(null, false)
+                } catch (_: Exception) {
                 }
                 localVideoSender = null
                 try {
