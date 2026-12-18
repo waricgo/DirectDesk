@@ -23,7 +23,7 @@ import java.util.Locale
 object DiagLog {
     private const val LOG_FILE_NAME = "session.log"
     private const val MAX_LOG_BYTES = 256 * 1024
-    private const val MAX_LINE_CHARS = 900
+    private const val MAX_LINE_CHARS = 1400
 
     private val lock = Any()
 
@@ -189,8 +189,30 @@ object DiagLog {
             }
         }
 
-        parts.add("cands(host=$hostCands,srflx=$srflxCands,prflx=$prflxCands,relay=$relayCands)")
+        parts.add(0, "cands(host=$hostCands,srflx=$srflxCands,prflx=$prflxCands,relay=$relayCands)")
         return redactSensitive(parts.joinToString(" | "))
+    }
+
+    /**
+     * Classifies an ICE candidate SDP string strictly by type without ever returning IPs or ports.
+     */
+    fun classifyCandidate(candidateSdp: String): String {
+        var prevTyp = false
+        for (tok in candidateSdp.split(WHITESPACE_REGEX)) {
+            if (prevTyp) {
+                return when (tok.lowercase(Locale.US)) {
+                    "host" -> "host"
+                    "srflx" -> "srflx"
+                    "prflx" -> "prflx"
+                    "relay" -> "relay"
+                    else -> "other"
+                }
+            }
+            if (tok.equals("typ", ignoreCase = true)) {
+                prevTyp = true
+            }
+        }
+        return "other"
     }
 
     /**

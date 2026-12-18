@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -15,7 +15,10 @@ use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::data_channel::RTCDataChannel;
+use webrtc::ice::url::{ProtoType as IceProtoType, SchemeType as IceSchemeType, Url as IceUrl};
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::ice_transport::ice_credential_type::RTCIceCredentialType;
+use webrtc::ice_transport::ice_gatherer_state::RTCIceGathererState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::nack::{
     generator::Generator as NackGenerator, responder::Responder as NackResponder,
@@ -62,7 +65,7 @@ use crate::platform::{
 use crate::nostr::{NostrSignalingClient, SignalingEvent, SignalingRole};
 use crate::protocol::{
     ControlPacket, PlatformKind, ScreenInfo, SignalingPayload, StreamResolutionPreset,
-    DEFAULT_STUN_SERVERS,
+    DEFAULT_STUN_SERVERS, DEFAULT_TURN_CREDENTIALS_URL,
 };
 use crate::rtp_h264::{H264RtpReassembler, RtpVideoPacket};
 
@@ -235,16 +238,24 @@ fn build_webrtc_api() -> Result<webrtc::api::API, String> {
 
     let mut setting = SettingEngine::default();
     setting.set_ice_timeouts(
-        Some(Duration::from_secs(10)),
-        Some(Duration::from_secs(30)),
+        Some(Duration::from_secs(8)),
+        Some(Duration::from_secs(16)),
         Some(Duration::from_secs(2)),
     );
     setting.set_ip_filter(Box::new(|ip: IpAddr| match ip {
-        IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_unspecified() && !v4.is_multicast(),
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_fake_ip_tun = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+            !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !is_fake_ip_tun
+        }
         IpAddr::V6(v6) => {
             let seg0 = v6.segments()[0];
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            !is_link_local && !v6.is_unspecified() && !v6.is_multicast()
+            !v6.is_loopback() && !is_link_local && !v6.is_unspecified() && !v6.is_multicast()
         }
     }));
 
@@ -264,7 +275,7 @@ async fn gather_and_get_local_sdp(
     pc.set_local_description(desc)
         .await
         .map_err(|e| format!("set_local_description failed: {e}"))?;
-    let _ = tokio::time::timeout(Duration::from_millis(1500), gather_done.recv()).await;
+    let _ = tokio::time::timeout(Duration::from_millis(2500), gather_done.recv()).await;
     Ok(pc
         .local_description()
         .await
@@ -272,26 +283,355 @@ async fn gather_and_get_local_sdp(
         .unwrap_or(fallback_sdp))
 }
 
-fn build_rtc_config(turn: &Option<TurnConfig>) -> RTCConfiguration {
+const DEFAULT_TURN_CACHE_TTL: Duration = Duration::from_secs(90 * 60);
+static DEFAULT_TURN_CACHE: OnceLock<StdMutex<Option<(Instant, Vec<RTCIceServer>)>>> =
+    OnceLock::new();
+
+fn turn_cache() -> &'static StdMutex<Option<(Instant, Vec<RTCIceServer>)>> {
+    DEFAULT_TURN_CACHE.get_or_init(|| StdMutex::new(None))
+}
+
+/// Normalizes and validates a STUN/TURN URL for `webrtc-ice 0.11.0`.
+/// Note: `webrtc-ice 0.11.0` rejects `//` after scheme, rejects `?query` on `stun:`,
+/// and only implements UDP relay allocation (`turn:...` with UDP transport).
+fn normalize_ice_url_for_rust(raw: &str, has_credentials: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mut normalized = if let Some(rest) = lower.strip_prefix("turns://") {
+        format!("turns:{rest}")
+    } else if let Some(rest) = lower.strip_prefix("turn://") {
+        format!("turn:{rest}")
+    } else if let Some(rest) = lower.strip_prefix("stuns://") {
+        format!("stuns:{rest}")
+    } else if let Some(rest) = lower.strip_prefix("stun://") {
+        format!("stun:{rest}")
+    } else if lower.starts_with("turns:")
+        || lower.starts_with("turn:")
+        || lower.starts_with("stuns:")
+        || lower.starts_with("stun:")
+    {
+        let colon = trimmed.find(':')?;
+        format!("{}:{}", lower[..colon].trim(), trimmed[colon + 1..].trim())
+    } else {
+        return None;
+    };
+
+    if normalized.starts_with("stun:") || normalized.starts_with("stuns:") {
+        if let Some(q) = normalized.find('?') {
+            normalized.truncate(q);
+        }
+    }
+
+    let parsed = IceUrl::parse_url(&normalized).ok()?;
+    match parsed.scheme {
+        IceSchemeType::Stun => Some(normalized),
+        IceSchemeType::Turn => {
+            if has_credentials && parsed.proto == IceProtoType::Udp {
+                Some(normalized)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_ice_servers_json(json_str: &str) -> Vec<RTCIceServer> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        return Vec::new();
+    };
+    let entries: Vec<&serde_json::Value> = match val.get("iceServers") {
+        Some(serde_json::Value::Array(arr)) => arr.iter().collect(),
+        Some(obj @ serde_json::Value::Object(_)) => vec![obj],
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in entries {
+        let username = item
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let credential = item
+            .get("credential")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let has_creds = !username.is_empty() && !credential.is_empty();
+        let raw_urls: Vec<&str> = match item.get("urls") {
+            Some(serde_json::Value::String(s)) => vec![s.as_str()],
+            Some(serde_json::Value::Array(arr)) => {
+                arr.iter().filter_map(|v| v.as_str()).collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut urls = Vec::new();
+        for raw in raw_urls {
+            if let Some(clean) = normalize_ice_url_for_rust(raw, has_creds) {
+                if !urls.contains(&clean) {
+                    urls.push(clean);
+                }
+            }
+        }
+        if !urls.is_empty() {
+            out.push(RTCIceServer {
+                urls,
+                username,
+                credential,
+                credential_type: RTCIceCredentialType::Password,
+            });
+        }
+    }
+    out
+}
+
+fn fetch_default_turn_servers_blocking() -> Vec<RTCIceServer> {
+    if let Ok(guard) = turn_cache().lock() {
+        if let Some((fetched_at, cached)) = guard.as_ref() {
+            if fetched_at.elapsed() < DEFAULT_TURN_CACHE_TTL && !cached.is_empty() {
+                return cached.clone();
+            }
+        }
+    }
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(2500))
+        .timeout_read(Duration::from_millis(2500))
+        .build();
+    let resp = agent
+        .get(DEFAULT_TURN_CREDENTIALS_URL)
+        .set("User-Agent", &format!("DirectDesk/{}", env!("CARGO_PKG_VERSION")))
+        .set("Accept", "application/json")
+        .call();
+
+    match resp {
+        Ok(r) => match r.into_string() {
+            Ok(body) => {
+                let parsed = parse_ice_servers_json(&body);
+                if !parsed.is_empty() {
+                    if let Ok(mut guard) = turn_cache().lock() {
+                        *guard = Some((Instant::now(), parsed.clone()));
+                    }
+                }
+                parsed
+            }
+            Err(_) => {
+                crate::diag_log::log_line("ICE", "turn_fetch_read_err");
+                Vec::new()
+            }
+        },
+        Err(ureq::Error::Status(code, _)) => {
+            crate::diag_log::log_line("ICE", &format!("turn_fetch_http_status={code}"));
+            Vec::new()
+        }
+        Err(_) => {
+            crate::diag_log::log_line("ICE", "turn_fetch_transport_err");
+            Vec::new()
+        }
+    }
+}
+
+fn prefetch_default_turn_servers() {
+    std::thread::spawn(|| {
+        let _ = fetch_default_turn_servers_blocking();
+    });
+}
+
+fn build_rtc_config_with_servers(
+    turn: &Option<TurnConfig>,
+    fallback_servers: Vec<RTCIceServer>,
+) -> (RTCConfiguration, usize, usize, bool) {
     let mut ice_servers = vec![RTCIceServer {
         urls: DEFAULT_STUN_SERVERS.iter().map(|s| (*s).to_string()).collect(),
         ..Default::default()
     }];
+    let mut turn_server_count = 0usize;
+    let mut turn_url_count = 0usize;
+    let mut has_custom_turn = false;
+
     if let Some(t) = turn {
-        let u = t.urls.trim();
-        if !u.is_empty() {
+        let username = t.username.trim().to_string();
+        let credential = t.credential.trim().to_string();
+        let has_creds = !username.is_empty() && !credential.is_empty();
+        let mut custom_urls = Vec::new();
+        for tok in t
+            .urls
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        {
+            if let Some(clean) = normalize_ice_url_for_rust(tok, has_creds) {
+                if !custom_urls.contains(&clean) {
+                    custom_urls.push(clean);
+                }
+            }
+        }
+        if !custom_urls.is_empty() {
+            let turn_only_cnt = custom_urls
+                .iter()
+                .filter(|u| u.starts_with("turn:"))
+                .count();
+            turn_url_count += turn_only_cnt;
+            if turn_only_cnt > 0 {
+                turn_server_count += 1;
+                has_custom_turn = true;
+            }
             ice_servers.push(RTCIceServer {
-                urls: vec![u.to_string()],
-                username: t.username.trim().to_string(),
-                credential: t.credential.trim().to_string(),
-                ..Default::default()
+                urls: custom_urls,
+                username,
+                credential,
+                credential_type: RTCIceCredentialType::Password,
             });
         }
     }
-    RTCConfiguration {
-        ice_servers,
-        ..Default::default()
+
+    if !has_custom_turn {
+        for srv in fallback_servers {
+            let turn_urls: Vec<String> = srv
+                .urls
+                .into_iter()
+                .filter(|u| u.starts_with("turn:"))
+                .collect();
+            if !turn_urls.is_empty() && !srv.username.is_empty() && !srv.credential.is_empty() {
+                turn_server_count += 1;
+                turn_url_count += turn_urls.len();
+                ice_servers.push(RTCIceServer {
+                    urls: turn_urls,
+                    username: srv.username,
+                    credential: srv.credential,
+                    credential_type: RTCIceCredentialType::Password,
+                });
+            }
+        }
     }
+
+    (
+        RTCConfiguration {
+            ice_servers,
+            ..Default::default()
+        },
+        turn_server_count,
+        turn_url_count,
+        has_custom_turn,
+    )
+}
+
+async fn resolve_rtc_config(turn: &Option<TurnConfig>) -> (RTCConfiguration, usize, usize, bool) {
+    let has_custom_input = turn
+        .as_ref()
+        .is_some_and(|t| !t.urls.trim().is_empty());
+    let fallback = if has_custom_input {
+        Vec::new()
+    } else {
+        tokio::task::spawn_blocking(fetch_default_turn_servers_blocking)
+            .await
+            .unwrap_or_default()
+    };
+    build_rtc_config_with_servers(turn, fallback)
+}
+
+#[derive(Default)]
+struct IceCandidateCounters {
+    tx_host: AtomicU32,
+    tx_srflx: AtomicU32,
+    tx_prflx: AtomicU32,
+    tx_relay: AtomicU32,
+    rx_host: AtomicU32,
+    rx_srflx: AtomicU32,
+    rx_prflx: AtomicU32,
+    rx_relay: AtomicU32,
+}
+
+impl IceCandidateCounters {
+    fn record_tx(&self, cand_sdp: &str) {
+        match crate::diag_log::classify_ice_candidate(cand_sdp) {
+            "host" => {
+                self.tx_host.fetch_add(1, Ordering::Relaxed);
+            }
+            "srflx" => {
+                self.tx_srflx.fetch_add(1, Ordering::Relaxed);
+            }
+            "prflx" => {
+                self.tx_prflx.fetch_add(1, Ordering::Relaxed);
+            }
+            "relay" => {
+                self.tx_relay.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    fn record_rx(&self, cand_sdp: &str) {
+        match crate::diag_log::classify_ice_candidate(cand_sdp) {
+            "host" => {
+                self.rx_host.fetch_add(1, Ordering::Relaxed);
+            }
+            "srflx" => {
+                self.rx_srflx.fetch_add(1, Ordering::Relaxed);
+            }
+            "prflx" => {
+                self.rx_prflx.fetch_add(1, Ordering::Relaxed);
+            }
+            "relay" => {
+                self.rx_relay.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "ice_trickle tx(h={},s={},p={},r={}) rx(h={},s={},p={},r={})",
+            self.tx_host.load(Ordering::Relaxed),
+            self.tx_srflx.load(Ordering::Relaxed),
+            self.tx_prflx.load(Ordering::Relaxed),
+            self.tx_relay.load(Ordering::Relaxed),
+            self.rx_host.load(Ordering::Relaxed),
+            self.rx_srflx.load(Ordering::Relaxed),
+            self.rx_prflx.load(Ordering::Relaxed),
+            self.rx_relay.load(Ordering::Relaxed),
+        )
+    }
+}
+
+fn attach_ice_diagnostics(
+    role: &'static str,
+    pc: &Arc<RTCPeerConnection>,
+    counters: Arc<IceCandidateCounters>,
+) {
+    pc.on_ice_connection_state_change(Box::new(move |st| {
+        Box::pin(async move {
+            crate::diag_log::log_line(role, &format!("ice_state={st:?}"));
+        })
+    }));
+
+    let cnt_g = counters.clone();
+    pc.on_ice_gathering_state_change(Box::new(move |st| {
+        let cnt_c = cnt_g.clone();
+        Box::pin(async move {
+            if st == RTCIceGathererState::Complete {
+                crate::diag_log::log_line(
+                    role,
+                    &format!("ice_gather={st:?} {}", cnt_c.summary()),
+                );
+            } else {
+                crate::diag_log::log_line(role, &format!("ice_gather={st:?}"));
+            }
+        })
+    }));
+
+    pc.sctp()
+        .transport()
+        .ice_transport()
+        .on_selected_candidate_pair_change(Box::new(move |pair| {
+            Box::pin(async move {
+                let safe = crate::diag_log::summarize_candidate_pair_display(&pair.to_string());
+                crate::diag_log::log_line(role, &format!("ice_selected_pair {safe}"));
+            })
+        }));
 }
 
 struct HostCaptureControl {
@@ -346,6 +686,7 @@ pub struct PeerSessionHandle {
     file_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
     pc: Arc<Mutex<Option<Arc<RTCPeerConnection>>>>,
     signaling: Arc<Mutex<Option<NostrSignalingClient>>>,
+    remote_peer_id: Arc<Mutex<Option<String>>>,
     capture_ctrl: Arc<HostCaptureControl>,
     muted_audio: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
@@ -408,6 +749,7 @@ impl PeerSessionHandle {
             file_dc: Arc::new(Mutex::new(None)),
             pc: Arc::new(Mutex::new(None)),
             signaling: Arc::new(Mutex::new(Some(sig))),
+            remote_peer_id: Arc::new(Mutex::new(None)),
             capture_ctrl: Arc::new(HostCaptureControl::new()),
             muted_audio: Arc::new(AtomicBool::new(muted_audio)),
             closed,
@@ -468,12 +810,17 @@ impl PeerSessionHandle {
         }
         let this = self.clone();
         self.rt.spawn(async move {
+            let mut sent_dc_bye = false;
             if let Some(dc) = this.control_dc.lock().await.take() {
-                if let Ok(txt) = serde_json::to_string(&ControlPacket::SessionBye {
-                    reason: reason.clone(),
-                }) {
-                    let _ = dc.send_text(txt).await;
-                    tokio::time::sleep(Duration::from_millis(80)).await;
+                if dc.ready_state() == RTCDataChannelState::Open {
+                    if let Ok(txt) = serde_json::to_string(&ControlPacket::SessionBye {
+                        reason: reason.clone(),
+                    }) {
+                        if dc.send_text(txt).await.is_ok() {
+                            sent_dc_bye = true;
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
+                    }
                 }
                 let _ = dc.close().await;
             }
@@ -484,6 +831,18 @@ impl PeerSessionHandle {
                 let _ = pc.close().await;
             }
             if let Some(sig) = this.signaling.lock().await.take() {
+                if !sent_dc_bye {
+                    if let Some(pid) = this.remote_peer_id.lock().await.clone() {
+                        sig.send_encrypted(
+                            &pid,
+                            &SignalingPayload::Bye {
+                                reason: reason.clone(),
+                            },
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                    }
+                }
                 sig.close().await;
             }
             match this.role {
@@ -519,6 +878,9 @@ pub fn start_host_session(
     let _ = ui_tx.send(UiEvent::HostState(tr(&cfg.lang, "stateWaitingHost")));
     egui_ctx.request_repaint();
     crate::diag_log::init_session("HOST");
+    if cfg.turn_config.as_ref().is_none_or(|t| t.urls.trim().is_empty()) {
+        prefetch_default_turn_servers();
+    }
 
     let h = handle.clone();
     rt.spawn(async move {
@@ -526,11 +888,14 @@ pub fn start_host_session(
         let host_state = Arc::new(Mutex::new(HostAuthState::default()));
         let active_transfers: Arc<Mutex<HashMap<String, FileReassembler>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let remote_peer_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let remote_peer_id = h.remote_peer_id.clone();
         let pc_peer_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let pending_ice: Arc<Mutex<Vec<RTCIceCandidateInit>>> = Arc::new(Mutex::new(Vec::new()));
         let trusted_set = Arc::new(Mutex::new(cfg.trusted_pub_keys.clone()));
         let ice_buf = Arc::new(Mutex::new(IceCandidateBuffer::default()));
+        let last_relay_status = Arc::new(Mutex::new((0usize, cfg.relays.len())));
+        let ice_counters: Arc<Mutex<Arc<IceCandidateCounters>>> =
+            Arc::new(Mutex::new(Arc::new(IceCandidateCounters::default())));
 
         while let Some(ev) = sig_rx.recv().await {
             if h.closed.load(Ordering::SeqCst) {
@@ -538,6 +903,7 @@ pub fn start_host_session(
             }
             match ev {
                 SignalingEvent::RelayStatus { open, total } => {
+                    *last_relay_status.lock().await = (open, total);
                     if remote_peer_id.lock().await.is_none() {
                         let _ = ui_tx.send(UiEvent::HostState(tr_vars(
                             &cfg.lang,
@@ -560,6 +926,8 @@ pub fn start_host_session(
                         &pc_peer_id,
                         &pending_ice,
                         &ice_buf,
+                        &ice_counters,
+                        &last_relay_status,
                         &rate_limiter,
                         &host_state,
                         &trusted_set,
@@ -582,8 +950,26 @@ pub fn start_host_session(
                         let cur_pc_peer = pc_peer_id.lock().await.clone();
                         if cur_pc_peer.is_none() || cur_pc_peer.as_deref() == Some(&peer_session_id)
                         {
-                            h.close(reason);
-                            break;
+                            let is_authed = host_state.lock().await.authenticated;
+                            if is_authed {
+                                h.close(reason);
+                                break;
+                            }
+                            crate::diag_log::log_line("HOST", "unauth_bye_reset");
+                            reset_unauthenticated_host_pc(
+                                &h,
+                                &cfg.lang,
+                                &remote_peer_id,
+                                &pc_peer_id,
+                                &pending_ice,
+                                &ice_buf,
+                                &host_state,
+                                &last_relay_status,
+                                &ui_tx,
+                                &egui_ctx,
+                                None,
+                            )
+                            .await;
                         }
                         continue;
                     }
@@ -596,6 +982,8 @@ pub fn start_host_session(
                         &pc_peer_id,
                         &pending_ice,
                         &ice_buf,
+                        &ice_counters,
+                        &last_relay_status,
                         &rate_limiter,
                         &host_state,
                         &trusted_set,
@@ -696,6 +1084,7 @@ pub fn start_host_session(
                             if candidate.trim().is_empty() {
                                 continue;
                             }
+                            ice_counters.lock().await.record_rx(&candidate);
                             let cand = RTCIceCandidateInit {
                                 candidate,
                                 sdp_mid,
@@ -808,6 +1197,60 @@ fn should_reset_stale_host_pc(
     Ok(true)
 }
 
+async fn restore_host_ready_state(
+    lang: &str,
+    last_relay_status: &Arc<Mutex<(usize, usize)>>,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+    egui_ctx: &eframe::egui::Context,
+) {
+    let (open, total) = *last_relay_status.lock().await;
+    if open > 0 {
+        let _ = ui_tx.send(UiEvent::HostState(tr_vars(
+            lang,
+            "stateReadyRelays",
+            &[("open", open.to_string()), ("total", total.to_string())],
+        )));
+    } else {
+        let _ = ui_tx.send(UiEvent::HostState(tr(lang, "stateWaitingHost")));
+    }
+    egui_ctx.request_repaint();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reset_unauthenticated_host_pc(
+    h: &PeerSessionHandle,
+    lang: &str,
+    remote_peer_id: &Arc<Mutex<Option<String>>>,
+    pc_peer_id: &Arc<Mutex<Option<String>>>,
+    pending_ice: &Arc<Mutex<Vec<RTCIceCandidateInit>>>,
+    ice_buf: &Arc<Mutex<IceCandidateBuffer>>,
+    host_state: &Arc<Mutex<HostAuthState>>,
+    last_relay_status: &Arc<Mutex<(usize, usize)>>,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+    egui_ctx: &eframe::egui::Context,
+    warning: Option<String>,
+) {
+    if let Some(old_pc) = h.pc.lock().await.take() {
+        let _ = old_pc.close().await;
+    }
+    if let Some(old_dc) = h.control_dc.lock().await.take() {
+        let _ = old_dc.close().await;
+    }
+    if let Some(old_fdc) = h.file_dc.lock().await.take() {
+        let _ = old_fdc.close().await;
+    }
+    *host_state.lock().await = HostAuthState::default();
+    pending_ice.lock().await.clear();
+    ice_buf.lock().await.reset();
+    *pc_peer_id.lock().await = None;
+    *remote_peer_id.lock().await = None;
+    restore_host_ready_state(lang, last_relay_status, ui_tx, egui_ctx).await;
+    if let Some(msg) = warning {
+        let _ = ui_tx.send(UiEvent::HostWarning(msg));
+        egui_ctx.request_repaint();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ensure_host_pc(
     h: &PeerSessionHandle,
@@ -818,6 +1261,8 @@ async fn ensure_host_pc(
     pc_peer_id: &Arc<Mutex<Option<String>>>,
     pending_ice: &Arc<Mutex<Vec<RTCIceCandidateInit>>>,
     ice_buf: &Arc<Mutex<IceCandidateBuffer>>,
+    ice_counters: &Arc<Mutex<Arc<IceCandidateCounters>>>,
+    last_relay_status: &Arc<Mutex<(usize, usize)>>,
     rate_limiter: &Arc<Mutex<AuthRateLimiter>>,
     host_state: &Arc<Mutex<HostAuthState>>,
     trusted_set: &Arc<Mutex<HashSet<String>>>,
@@ -862,26 +1307,44 @@ async fn ensure_host_pc(
     ice_buf.lock().await.reset();
 
     let api = build_webrtc_api()?;
+    let (rtc_cfg, turn_srvs, turn_urls, custom_turn) = resolve_rtc_config(&cfg.turn_config).await;
+    crate::diag_log::log_line(
+        "HOST",
+        &format!(
+            "ice_cfg stun_urls={} turn_servers={} turn_urls={} custom_turn={}",
+            DEFAULT_STUN_SERVERS.len(),
+            turn_srvs,
+            turn_urls,
+            custom_turn
+        ),
+    );
     let pc = Arc::new(
-        api.new_peer_connection(build_rtc_config(&cfg.turn_config))
+        api.new_peer_connection(rtc_cfg)
             .await
             .map_err(|e| format!("new_peer_connection failed: {e}"))?,
     );
     *h.pc.lock().await = Some(pc.clone());
 
+    let pc_counters = Arc::new(IceCandidateCounters::default());
+    *ice_counters.lock().await = pc_counters.clone();
+    attach_ice_diagnostics("HOST", &pc, pc_counters.clone());
+
     let sig_ice = sig.clone();
     let peer_ice = remote_peer_id.clone();
     let ice_buf_c = ice_buf.clone();
+    let ice_cnt_tx = pc_counters.clone();
     pc.on_ice_candidate(Box::new(move |cand| {
         let sig_c = sig_ice.clone();
         let peer_c = peer_ice.clone();
         let buf_c = ice_buf_c.clone();
+        let cnt_c = ice_cnt_tx.clone();
         Box::pin(async move {
             if let Some(c) = cand {
                 if let Ok(init) = c.to_json() {
                     if init.candidate.trim().is_empty() {
                         return;
                     }
+                    cnt_c.record_tx(&init.candidate);
                     let payload = SignalingPayload::Ice {
                         candidate: init.candidate,
                         sdp_mid: init.sdp_mid,
@@ -897,17 +1360,88 @@ async fn ensure_host_pc(
         })
     }));
 
+    // Unauthenticated incoming handshake watchdog: never leave Host stuck on "Incoming P2P..."
+    {
+        let h_wd = h.clone();
+        let pc_wd = Arc::downgrade(&pc);
+        let lang_wd = cfg.lang.clone();
+        let remote_wd = remote_peer_id.clone();
+        let pc_pid_wd = pc_peer_id.clone();
+        let pend_wd = pending_ice.clone();
+        let buf_wd = ice_buf.clone();
+        let hs_wd = host_state.clone();
+        let relays_wd = last_relay_status.clone();
+        let ui_wd = ui_tx.clone();
+        let ctx_wd = egui_ctx.clone();
+        let cnt_wd = pc_counters.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            if h_wd.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(pc_ref) = pc_wd.upgrade() {
+                let is_cur = h_wd
+                    .pc
+                    .lock()
+                    .await
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &pc_ref));
+                if !is_cur {
+                    return;
+                }
+                let still_waiting = {
+                    let hs = hs_wd.lock().await;
+                    !hs.authenticated && !hs.prompt_open
+                };
+                if still_waiting && pc_ref.connection_state() != RTCPeerConnectionState::Connected {
+                    crate::diag_log::log_line(
+                        "HOST",
+                        &format!("unauth_handshake_timeout {}", cnt_wd.summary()),
+                    );
+                    reset_unauthenticated_host_pc(
+                        &h_wd,
+                        &lang_wd,
+                        &remote_wd,
+                        &pc_pid_wd,
+                        &pend_wd,
+                        &buf_wd,
+                        &hs_wd,
+                        &relays_wd,
+                        &ui_wd,
+                        &ctx_wd,
+                        Some(tr(&lang_wd, "stateConnectionLost")),
+                    )
+                    .await;
+                }
+            }
+        });
+    }
+
     let h_state = h.clone();
     let pc_state = Arc::downgrade(&pc);
     let lang_state = cfg.lang.clone();
     let ui_state = ui_tx.clone();
     let ctx_state = egui_ctx.clone();
+    let hs_state = host_state.clone();
+    let remote_state = remote_peer_id.clone();
+    let pc_pid_state = pc_peer_id.clone();
+    let pend_state = pending_ice.clone();
+    let buf_state = ice_buf.clone();
+    let relays_state = last_relay_status.clone();
+    let cnt_state = pc_counters.clone();
     pc.on_peer_connection_state_change(Box::new(move |st| {
         let h_c = h_state.clone();
         let pc_w = pc_state.clone();
         let lang_c = lang_state.clone();
         let ui_c = ui_state.clone();
         let ctx_c = ctx_state.clone();
+        let hs_c = hs_state.clone();
+        let remote_c = remote_state.clone();
+        let pc_pid_c = pc_pid_state.clone();
+        let pend_c = pend_state.clone();
+        let buf_c = buf_state.clone();
+        let relays_c = relays_state.clone();
+        let cnt_c = cnt_state.clone();
         Box::pin(async move {
             crate::diag_log::log_line("HOST", &format!("pc_state={st:?}"));
             match st {
@@ -923,6 +1457,7 @@ async fn ensure_host_pc(
                             return;
                         }
                     }
+                    crate::diag_log::log_line("HOST", &cnt_c.summary());
                     let _ = ui_c.send(UiEvent::HostState(tr(&lang_c, "stateConnected")));
                     ctx_c.request_repaint();
                 }
@@ -938,8 +1473,28 @@ async fn ensure_host_pc(
                             return;
                         }
                     }
-                    h_c.close(Some(tr(&lang_c, "stateConnectionLost")));
-                    ctx_c.request_repaint();
+                    crate::diag_log::log_line("HOST", &cnt_c.summary());
+                    let is_authed = hs_c.lock().await.authenticated;
+                    if is_authed {
+                        h_c.close(Some(tr(&lang_c, "stateConnectionLost")));
+                        ctx_c.request_repaint();
+                    } else {
+                        crate::diag_log::log_line("HOST", "unauth_pc_failed_reset");
+                        reset_unauthenticated_host_pc(
+                            &h_c,
+                            &lang_c,
+                            &remote_c,
+                            &pc_pid_c,
+                            &pend_c,
+                            &buf_c,
+                            &hs_c,
+                            &relays_c,
+                            &ui_c,
+                            &ctx_c,
+                            Some(tr(&lang_c, "stateConnectionLost")),
+                        )
+                        .await;
+                    }
                 }
                 RTCPeerConnectionState::Disconnected => {
                     // Allow brief transient ICE glitches (8s) to recover before dropping session
@@ -962,8 +1517,26 @@ async fn ensure_host_pc(
                             if cur == RTCPeerConnectionState::Disconnected
                                 || cur == RTCPeerConnectionState::Failed
                             {
-                                h_c.close(Some(tr(&lang_c, "stateConnectionLost")));
-                                ctx_c.request_repaint();
+                                let is_authed = hs_c.lock().await.authenticated;
+                                if is_authed {
+                                    h_c.close(Some(tr(&lang_c, "stateConnectionLost")));
+                                    ctx_c.request_repaint();
+                                } else {
+                                    reset_unauthenticated_host_pc(
+                                        &h_c,
+                                        &lang_c,
+                                        &remote_c,
+                                        &pc_pid_c,
+                                        &pend_c,
+                                        &buf_c,
+                                        &hs_c,
+                                        &relays_c,
+                                        &ui_c,
+                                        &ctx_c,
+                                        Some(tr(&lang_c, "stateConnectionLost")),
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     });
@@ -1955,6 +2528,33 @@ fn run_host_capture_encode_loop(
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ClientPeerReadyAction {
+    CreateNew,
+    IgnoreDuplicateSamePeer,
+    ResetStaleAndRecreate,
+    IgnoreAlreadyAuthenticated,
+}
+
+fn plan_client_peer_ready(
+    has_pc: bool,
+    current_pc_peer_id: Option<&str>,
+    incoming_peer_id: &str,
+    authenticated: bool,
+) -> ClientPeerReadyAction {
+    if authenticated {
+        return ClientPeerReadyAction::IgnoreAlreadyAuthenticated;
+    }
+    if !has_pc {
+        return ClientPeerReadyAction::CreateNew;
+    }
+    if current_pc_peer_id == Some(incoming_peer_id) {
+        ClientPeerReadyAction::IgnoreDuplicateSamePeer
+    } else {
+        ClientPeerReadyAction::ResetStaleAndRecreate
+    }
+}
+
 pub fn start_client_session(
     cfg: SessionConfig,
     target_device_id: String,
@@ -1984,13 +2584,17 @@ pub fn start_client_session(
 
     let h = handle.clone();
     rt.spawn(async move {
-        let remote_peer_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let remote_peer_id = h.remote_peer_id.clone();
+        let pc_peer_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let client_authenticated = Arc::new(AtomicBool::new(false));
         let pending_ice: Arc<Mutex<Vec<RTCIceCandidateInit>>> = Arc::new(Mutex::new(Vec::new()));
         let active_transfers: Arc<Mutex<HashMap<String, FileReassembler>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let rx_frames_counter = Arc::new(AtomicU32::new(0));
         let rx_bytes_counter = Arc::new(AtomicU64::new(0));
         let ice_buf = Arc::new(Mutex::new(IceCandidateBuffer::default()));
+        let ice_counters: Arc<Mutex<Arc<IceCandidateCounters>>> =
+            Arc::new(Mutex::new(Arc::new(IceCandidateCounters::default())));
 
         // Live stats ticker (FPS + bitrate)
         {
@@ -2025,8 +2629,47 @@ pub fn start_client_session(
             match ev {
                 SignalingEvent::RelayStatus { .. } => {}
                 SignalingEvent::PeerReady { peer_session_id } => {
+                    let has_pc = h.pc.lock().await.is_some();
+                    let cur_pid = pc_peer_id.lock().await.clone();
+                    let is_authed = client_authenticated.load(Ordering::SeqCst);
+                    match plan_client_peer_ready(
+                        has_pc,
+                        cur_pid.as_deref(),
+                        &peer_session_id,
+                        is_authed,
+                    ) {
+                        ClientPeerReadyAction::IgnoreAlreadyAuthenticated => {
+                            continue;
+                        }
+                        ClientPeerReadyAction::IgnoreDuplicateSamePeer => {
+                            crate::diag_log::log_line("CLIENT", "peer_ready_dup_ignored");
+                            continue;
+                        }
+                        ClientPeerReadyAction::ResetStaleAndRecreate => {
+                            crate::diag_log::log_line(
+                                "CLIENT",
+                                "resetting stale unauthenticated PeerConnection for new peer",
+                            );
+                            if let Some(old_pc) = h.pc.lock().await.take() {
+                                let _ = old_pc.close().await;
+                            }
+                            if let Some(old_dc) = h.control_dc.lock().await.take() {
+                                let _ = old_dc.close().await;
+                            }
+                            if let Some(old_fdc) = h.file_dc.lock().await.take() {
+                                let _ = old_fdc.close().await;
+                            }
+                            pending_ice.lock().await.clear();
+                            ice_buf.lock().await.reset();
+                            *pc_peer_id.lock().await = None;
+                        }
+                        ClientPeerReadyAction::CreateNew => {}
+                    }
+
                     crate::diag_log::log_line("CLIENT", "peer_ready");
                     *remote_peer_id.lock().await = Some(peer_session_id.clone());
+                    *pc_peer_id.lock().await = Some(peer_session_id.clone());
+                    ice_buf.lock().await.reset();
                     let _ = ui_tx.send(UiEvent::ClientState(tr(&cfg.lang, "statePeerFound")));
                     egui_ctx.request_repaint();
 
@@ -2036,6 +2679,8 @@ pub fn start_client_session(
                         &sig,
                         &remote_peer_id,
                         &ice_buf,
+                        &ice_counters,
+                        &client_authenticated,
                         &password,
                         initial_preset,
                         &latest_frame,
@@ -2082,7 +2727,14 @@ pub fn start_client_session(
                         }
                     }
                 }
-                SignalingEvent::Payload { payload, .. } => {
+                SignalingEvent::Payload {
+                    peer_session_id,
+                    payload,
+                } => {
+                    let expected_peer = remote_peer_id.lock().await.clone();
+                    if expected_peer.as_deref() != Some(peer_session_id.as_str()) {
+                        continue;
+                    }
                     let Some(pc) = h.pc.lock().await.clone() else {
                         continue;
                     };
@@ -2117,6 +2769,7 @@ pub fn start_client_session(
                             if candidate.trim().is_empty() {
                                 continue;
                             }
+                            ice_counters.lock().await.record_rx(&candidate);
                             let cand = RTCIceCandidateInit {
                                 candidate,
                                 sdp_mid,
@@ -2150,6 +2803,8 @@ async fn setup_client_pc(
     sig: &NostrSignalingClient,
     remote_peer_id: &Arc<Mutex<Option<String>>>,
     ice_buf: &Arc<Mutex<IceCandidateBuffer>>,
+    ice_counters: &Arc<Mutex<Arc<IceCandidateCounters>>>,
+    client_authenticated: &Arc<AtomicBool>,
     password: &str,
     initial_preset: StreamResolutionPreset,
     latest_frame: &SharedLatestFrame,
@@ -2163,12 +2818,27 @@ async fn setup_client_pc(
         return Ok(pc);
     }
     let api = build_webrtc_api()?;
+    let (rtc_cfg, turn_srvs, turn_urls, custom_turn) = resolve_rtc_config(&cfg.turn_config).await;
+    crate::diag_log::log_line(
+        "CLIENT",
+        &format!(
+            "ice_cfg stun_urls={} turn_servers={} turn_urls={} custom_turn={}",
+            DEFAULT_STUN_SERVERS.len(),
+            turn_srvs,
+            turn_urls,
+            custom_turn
+        ),
+    );
     let pc = Arc::new(
-        api.new_peer_connection(build_rtc_config(&cfg.turn_config))
+        api.new_peer_connection(rtc_cfg)
             .await
             .map_err(|e| format!("client new_peer_connection failed: {e}"))?,
     );
     *h.pc.lock().await = Some(pc.clone());
+
+    let pc_counters = Arc::new(IceCandidateCounters::default());
+    *ice_counters.lock().await = pc_counters.clone();
+    attach_ice_diagnostics("CLIENT", &pc, pc_counters.clone());
 
     let _ = pc
         .add_transceiver_from_kind(
@@ -2192,16 +2862,19 @@ async fn setup_client_pc(
     let sig_ice = sig.clone();
     let peer_ice = remote_peer_id.clone();
     let ice_buf_c = ice_buf.clone();
+    let ice_cnt_tx = pc_counters.clone();
     pc.on_ice_candidate(Box::new(move |cand| {
         let sig_c = sig_ice.clone();
         let peer_c = peer_ice.clone();
         let buf_c = ice_buf_c.clone();
+        let cnt_c = ice_cnt_tx.clone();
         Box::pin(async move {
             if let Some(c) = cand {
                 if let Ok(init) = c.to_json() {
                     if init.candidate.trim().is_empty() {
                         return;
                     }
+                    cnt_c.record_tx(&init.candidate);
                     let payload = SignalingPayload::Ice {
                         candidate: init.candidate,
                         sdp_mid: init.sdp_mid,
@@ -2222,12 +2895,14 @@ async fn setup_client_pc(
     let lang_st = cfg.lang.clone();
     let ui_st = ui_tx.clone();
     let ctx_st = egui_ctx.clone();
+    let cnt_st = pc_counters.clone();
     pc.on_peer_connection_state_change(Box::new(move |st| {
         let h_c = h_st.clone();
         let pc_w = pc_st.clone();
         let lang_c = lang_st.clone();
         let ui_c = ui_st.clone();
         let ctx_c = ctx_st.clone();
+        let cnt_c = cnt_st.clone();
         Box::pin(async move {
             crate::diag_log::log_line("CLIENT", &format!("pc_state={st:?}"));
             match st {
@@ -2243,6 +2918,7 @@ async fn setup_client_pc(
                             return;
                         }
                     }
+                    crate::diag_log::log_line("CLIENT", &cnt_c.summary());
                     let _ = ui_c.send(UiEvent::ClientState(tr(&lang_c, "stateConnected")));
                     ctx_c.request_repaint();
                 }
@@ -2258,6 +2934,7 @@ async fn setup_client_pc(
                             return;
                         }
                     }
+                    crate::diag_log::log_line("CLIENT", &cnt_c.summary());
                     h_c.close(Some(tr(&lang_c, "stateConnectionLost")));
                     ctx_c.request_repaint();
                 }
@@ -2683,6 +3360,7 @@ async fn setup_client_pc(
         let ui_msg = ui_tx.clone();
         let ctx_msg = egui_ctx.clone();
         let got_chal_msg = got_auth_challenge.clone();
+        let authed_msg = client_authenticated.clone();
         ctrl_dc.on_message(Box::new(move |msg: DataChannelMessage| {
             let h_c = h_msg.clone();
             let pc_c = pc_msg.clone();
@@ -2692,6 +3370,7 @@ async fn setup_client_pc(
             let ui_c = ui_msg.clone();
             let ctx_c = ctx_msg.clone();
             let got_chal = got_chal_msg.clone();
+            let authed_c = authed_msg.clone();
             Box::pin(async move {
                 if !msg.is_string {
                     return;
@@ -2760,6 +3439,7 @@ async fn setup_client_pc(
                             ),
                         );
                         if ok {
+                            authed_c.store(true, Ordering::SeqCst);
                             if initial_preset != StreamResolutionPreset::Auto {
                                 h_c.send_stream_config(initial_preset, 60);
                             }
@@ -3531,5 +4211,140 @@ mod tests {
         assert!(is_fatal_capture_error("Wayland screen-share session closed"));
         assert!(is_fatal_capture_error("select_sources resp: Denied"));
         assert!(is_fatal_capture_error("open_pipe_wire_remote: permission denied"));
+    }
+
+    #[test]
+    fn test_normalize_ice_url_and_parse_ice_servers_json() {
+        assert_eq!(
+            normalize_ice_url_for_rust("stun://stun.cloudflare.com:3478?transport=udp", false),
+            Some("stun:stun.cloudflare.com:3478".to_string())
+        );
+        assert_eq!(
+            normalize_ice_url_for_rust("turn://turn.cloudflare.com:3478?transport=udp", true),
+            Some("turn:turn.cloudflare.com:3478?transport=udp".to_string())
+        );
+        assert_eq!(
+            normalize_ice_url_for_rust("turn:turn.cloudflare.com:443?transport=udp", true),
+            Some("turn:turn.cloudflare.com:443?transport=udp".to_string())
+        );
+        // webrtc-ice 0.11.0 only supports UDP turn:
+        assert_eq!(
+            normalize_ice_url_for_rust("turn:turn.cloudflare.com:80?transport=tcp", true),
+            None
+        );
+        assert_eq!(
+            normalize_ice_url_for_rust("turns:turn.cloudflare.com:443?transport=tcp", true),
+            None
+        );
+        assert_eq!(
+            normalize_ice_url_for_rust("turn:turn.cloudflare.com:3478", false),
+            None
+        );
+
+        let arr_json = r#"{
+            "iceServers": [
+                {"urls": ["stun:stun.cloudflare.com:3478", "stun:stun.cloudflare.com:443"]},
+                {
+                    "urls": [
+                        "turn:turn.cloudflare.com:3478?transport=udp",
+                        "turn:turn.cloudflare.com:3478?transport=tcp",
+                        "turn:turn.cloudflare.com:443?transport=udp",
+                        "turns:turn.cloudflare.com:443?transport=tcp"
+                    ],
+                    "username": "u1",
+                    "credential": "c1"
+                }
+            ]
+        }"#;
+        let parsed_arr = parse_ice_servers_json(arr_json);
+        assert_eq!(parsed_arr.len(), 2);
+        assert_eq!(
+            parsed_arr[1].urls,
+            vec![
+                "turn:turn.cloudflare.com:3478?transport=udp",
+                "turn:turn.cloudflare.com:443?transport=udp"
+            ]
+        );
+
+        // Single-object shape returned by Cloudflare v1 endpoint
+        let obj_json = r#"{
+            "iceServers": {
+                "urls": "turn:turn.cloudflare.com:3478",
+                "username": "u2",
+                "credential": "c2"
+            }
+        }"#;
+        let parsed_obj = parse_ice_servers_json(obj_json);
+        assert_eq!(parsed_obj.len(), 1);
+        assert_eq!(parsed_obj[0].urls, vec!["turn:turn.cloudflare.com:3478"]);
+
+        // Multi-URL custom TurnConfig overrides fallback cleanly
+        let custom = Some(TurnConfig {
+            urls: "turn://example.com:3478?transport=udp, turn:example.com:443?transport=udp".to_string(),
+            username: "u".to_string(),
+            credential: "p".to_string(),
+        });
+        let (cfg_custom, turn_srvs, turn_urls, has_custom) =
+            build_rtc_config_with_servers(&custom, parsed_arr.clone());
+        assert!(has_custom);
+        assert_eq!(turn_srvs, 1);
+        assert_eq!(turn_urls, 2);
+        assert_eq!(cfg_custom.ice_servers.len(), 2);
+
+        // No custom TURN -> uses fallback TURN server (skipping duplicate STUN-only entries)
+        let (cfg_fb, fb_srvs, fb_urls, has_custom_fb) =
+            build_rtc_config_with_servers(&None, parsed_arr);
+        assert!(!has_custom_fb);
+        assert_eq!(fb_srvs, 1);
+        assert_eq!(fb_urls, 2);
+        assert_eq!(cfg_fb.ice_servers.len(), 2);
+    }
+
+    #[test]
+    fn test_plan_client_peer_ready_prevents_stale_pc_reuse() {
+        assert_eq!(
+            plan_client_peer_ready(false, None, "peer-1", false),
+            ClientPeerReadyAction::CreateNew
+        );
+        assert_eq!(
+            plan_client_peer_ready(true, Some("peer-1"), "peer-1", false),
+            ClientPeerReadyAction::IgnoreDuplicateSamePeer
+        );
+        assert_eq!(
+            plan_client_peer_ready(true, Some("peer-1"), "peer-2", false),
+            ClientPeerReadyAction::ResetStaleAndRecreate
+        );
+        assert_eq!(
+            plan_client_peer_ready(true, Some("peer-1"), "peer-2", true),
+            ClientPeerReadyAction::IgnoreAlreadyAuthenticated
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "live network check against Cloudflare Realtime TURN"]
+    async fn test_live_cloudflare_turn_relay_gathering() {
+        let (rtc_cfg, turn_srvs, turn_urls, has_custom) = resolve_rtc_config(&None).await;
+        assert!(!has_custom);
+        assert!(turn_srvs >= 1, "expected >=1 Cloudflare TURN server");
+        assert!(turn_urls >= 1, "expected >=1 UDP TURN URL");
+
+        let api = build_webrtc_api().expect("build_webrtc_api");
+        let pc = Arc::new(
+            api.new_peer_connection(rtc_cfg)
+                .await
+                .expect("new_peer_connection with Cloudflare TURN"),
+        );
+        let _dc = pc.create_data_channel("control", None).await.expect("create dc");
+        let offer = pc.create_offer(None).await.expect("create_offer");
+        let sdp = gather_and_get_local_sdp(&pc, offer)
+            .await
+            .expect("gather_and_get_local_sdp");
+        let summary = crate::diag_log::summarize_sdp(&sdp);
+        println!("LIVE_GATHER_SUMMARY: {summary}");
+        let _ = pc.close().await;
+        assert!(
+            summary.contains("relay=1") || summary.contains("relay=2") || !summary.contains("relay=0"),
+            "expected >=1 relay candidate gathered via webrtc-0.11.0, got: {summary}"
+        );
     }
 }

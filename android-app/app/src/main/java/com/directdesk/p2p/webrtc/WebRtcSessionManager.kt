@@ -341,6 +341,19 @@ class WebRtcSessionManager(
     private var statsTickCount = 0
     private var loggedFirstVideoStats = false
     private var lastLoggedRelaysOpen = -1
+    private var lastRelaysOpen = 0
+    private var lastRelaysTotal = 0
+    private var unauthWatchdogRunnable: Runnable? = null
+
+    // Privacy-safe ICE trickle counters (type counts only; zero IPs/ports)
+    private var txHostCands = 0
+    private var txSrflxCands = 0
+    private var txPrflxCands = 0
+    private var txRelayCands = 0
+    private var rxHostCands = 0
+    private var rxSrflxCands = 0
+    private var rxPrflxCands = 0
+    private var rxRelayCands = 0
 
     // Auth state
     private var hostChallengeNonceB64: String? = null
@@ -671,24 +684,108 @@ class WebRtcSessionManager(
         return createSharedFactory(context, eglBase)
     }
 
+    private fun resetIceCounters() {
+        txHostCands = 0
+        txSrflxCands = 0
+        txPrflxCands = 0
+        txRelayCands = 0
+        rxHostCands = 0
+        rxSrflxCands = 0
+        rxPrflxCands = 0
+        rxRelayCands = 0
+    }
+
+    private fun recordIceCandidate(isTx: Boolean, candidateSdp: String) {
+        when (DiagLog.classifyCandidate(candidateSdp)) {
+            "host" -> if (isTx) txHostCands++ else rxHostCands++
+            "srflx" -> if (isTx) txSrflxCands++ else rxSrflxCands++
+            "prflx" -> if (isTx) txPrflxCands++ else rxPrflxCands++
+            "relay" -> if (isTx) txRelayCands++ else rxRelayCands++
+        }
+    }
+
+    private fun iceTrickleSummary(): String =
+        "ice_trickle tx(h=$txHostCands,s=$txSrflxCands,p=$txPrflxCands,r=$txRelayCands) " +
+            "rx(h=$rxHostCands,s=$rxSrflxCands,p=$rxPrflxCands,r=$rxRelayCands)"
+
+    private fun logSelectedCandidatePair(pc: PeerConnection) {
+        try {
+            pc.getStats { report ->
+                if (closed) return@getStats
+                var localId: String? = null
+                var remoteId: String? = null
+                for (stats in report.statsMap.values) {
+                    if (stats.type == "candidate-pair") {
+                        val state = stats.members["state"]?.toString()
+                        val nominated = stats.members["nominated"] as? Boolean ?: false
+                        if (state == "succeeded" && nominated) {
+                            localId = stats.members["localCandidateId"]?.toString()
+                            remoteId = stats.members["remoteCandidateId"]?.toString()
+                            break
+                        }
+                    }
+                }
+                if (localId != null && remoteId != null) {
+                    val lStat = report.statsMap[localId]
+                    val rStat = report.statsMap[remoteId]
+                    val lTyp = lStat?.members?.get("candidateType")?.toString() ?: "?"
+                    val lProto = lStat?.members?.get("protocol")?.toString() ?: "?"
+                    val rTyp = rStat?.members?.get("candidateType")?.toString() ?: "?"
+                    val rProto = rStat?.members?.get("protocol")?.toString() ?: "?"
+                    DiagLog.log(roleTag(), "ice_selected_pair local=$lTyp/$lProto remote=$rTyp/$rProto")
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun cancelUnauthWatchdog() {
+        unauthWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        unauthWatchdogRunnable = null
+    }
+
+    private fun restoreHostReadyState() {
+        if (closed) return
+        if (lastRelaysOpen > 0) {
+            listener.onStateChanged("Готов к приёму (релеи: $lastRelaysOpen/$lastRelaysTotal)")
+        } else {
+            listener.onStateChanged("Ожидание подключения (Nostr P2P)...")
+        }
+    }
+
     private fun buildIceServers(): List<PeerConnection.IceServer> {
         val list = mutableListOf(
             PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
             PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
             PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
+            PeerConnection.IceServer.builder("stun:stun.cloudflare.com:443").createIceServer(),
         )
-        configStore.getTurnConfig()?.let { (url, user, pass) ->
-            list.add(
-                PeerConnection.IceServer.builder(url)
-                    .setUsername(user)
-                    .setPassword(pass)
-                    .createIceServer(),
-            )
+        var turnCount = 0
+        var hasCustomTurn = false
+        configStore.getTurnConfig()?.let { (rawUrl, user, pass) ->
+            val urls = TurnCredentialsFetcher.parseCustomTurnUrls(rawUrl)
+            if (urls.isNotEmpty()) {
+                val builder = PeerConnection.IceServer.builder(urls)
+                if (user.isNotBlank()) builder.setUsername(user.trim())
+                if (pass.isNotBlank()) builder.setPassword(pass.trim())
+                list.add(builder.createIceServer())
+                if (urls.any { it.startsWith("turn:") || it.startsWith("turns:") }) {
+                    turnCount++
+                    hasCustomTurn = true
+                }
+            }
         }
+        if (!hasCustomTurn) {
+            val fallback = TurnCredentialsFetcher.getTurnIceServers()
+            turnCount += fallback.size
+            list.addAll(fallback)
+        }
+        DiagLog.log(roleTag(), "ice_cfg servers=${list.size} turn=$turnCount custom=$hasCustomTurn")
         return list
     }
 
     private fun resetStaleUnauthenticatedHostPc() {
+        cancelUnauthWatchdog()
         DiagLog.log(roleTag(), "reset_stale_unauth_pc")
         try {
             controlChannel?.close()
@@ -711,6 +808,7 @@ class WebRtcSessionManager(
         hostChallengeNonceB64 = null
         hostPeerHello = null
         hostPromptOpen = false
+        resetIceCounters()
     }
 
     private fun prepareHostPeer(peerId: String): Boolean {
@@ -731,12 +829,17 @@ class WebRtcSessionManager(
             roleTag(),
             "start_host sharedCapture=${sharedCapture != null} codecs=${describeAvailableVideoCodecs()}",
         )
+        if (configStore.getTurnConfig() == null) {
+            TurnCredentialsFetcher.prefetchAsync()
+        }
         listener.onStateChanged("Ожидание подключения (Nostr P2P)...")
         signaling = NostrSignalingClient(
             role = "host",
             targetRoomDeviceId = configStore.deviceId,
             relays = configStore.getRelays(),
             onRelayStatus = { open, total ->
+                lastRelaysOpen = open
+                lastRelaysTotal = total
                 if (open != lastLoggedRelaysOpen) {
                     lastLoggedRelaysOpen = open
                     DiagLog.log(roleTag(), "relays open=$open/$total")
@@ -799,6 +902,7 @@ class WebRtcSessionManager(
 
     private fun ensurePeerConnection(): PeerConnection {
         peerConnection?.let { return it }
+        resetIceCounters()
         val f = factory ?: buildFactory().also { factory = it }
         val rtcConfig = PeerConnection.RTCConfiguration(buildIceServers()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
@@ -809,6 +913,9 @@ class WebRtcSessionManager(
             override fun onIceCandidate(candidate: IceCandidate) {
                 runOnExecutor {
                     if (peerConnection == null) return@runOnExecutor
+                    if (candidate.sdp.isNotBlank()) {
+                        recordIceCandidate(isTx = true, candidate.sdp)
+                    }
                     if (!initialSdpSent) {
                         pendingOutgoingIce.add(candidate)
                         return@runOnExecutor
@@ -823,12 +930,28 @@ class WebRtcSessionManager(
                 if (closed) return
                 when (newState) {
                     PeerConnection.PeerConnectionState.CONNECTED -> {
+                        cancelUnauthWatchdog()
+                        runOnExecutor {
+                            val activePc = peerConnection ?: return@runOnExecutor
+                            DiagLog.log(roleTag(), iceTrickleSummary())
+                            logSelectedCandidatePair(activePc)
+                        }
                         listener.onStateChanged("Прямое P2P-соединение активно")
                         signaling?.close()
                         mainHandler.post { startStatsPolling() }
                     }
                     PeerConnection.PeerConnectionState.FAILED -> {
-                        close("Соединение потеряно")
+                        runOnExecutor {
+                            DiagLog.log(roleTag(), iceTrickleSummary())
+                            if (role == "host" && !hostAuthenticated) {
+                                DiagLog.log(roleTag(), "unauth_pc_failed_reset")
+                                resetStaleUnauthenticatedHostPc()
+                                remotePeerSessionId = null
+                                restoreHostReadyState()
+                            } else {
+                                close("Соединение потеряно")
+                            }
+                        }
                     }
                     PeerConnection.PeerConnectionState.DISCONNECTED -> {
                         mainHandler.postDelayed({
@@ -837,7 +960,13 @@ class WebRtcSessionManager(
                                 if (cur == PeerConnection.PeerConnectionState.DISCONNECTED ||
                                     cur == PeerConnection.PeerConnectionState.FAILED
                                 ) {
-                                    close("Соединение потеряно")
+                                    if (role == "host" && !hostAuthenticated) {
+                                        resetStaleUnauthenticatedHostPc()
+                                        remotePeerSessionId = null
+                                        restoreHostReadyState()
+                                    } else {
+                                        close("Соединение потеряно")
+                                    }
                                 }
                             }
                         }, 8000L)
@@ -898,6 +1027,25 @@ class WebRtcSessionManager(
         }
 
         peerConnection = pc
+        if (role == "host" && !hostAuthenticated) {
+            cancelUnauthWatchdog()
+            val expectedPc = pc
+            val wd = Runnable {
+                runOnExecutor {
+                    if (closed || peerConnection !== expectedPc) return@runOnExecutor
+                    if (!hostAuthenticated && !hostPromptOpen &&
+                        expectedPc.connectionState() != PeerConnection.PeerConnectionState.CONNECTED
+                    ) {
+                        DiagLog.log(roleTag(), "unauth_handshake_timeout ${iceTrickleSummary()}")
+                        resetStaleUnauthenticatedHostPc()
+                        remotePeerSessionId = null
+                        restoreHostReadyState()
+                    }
+                }
+            }
+            unauthWatchdogRunnable = wd
+            mainHandler.postDelayed(wd, 25_000L)
+        }
         return pc
     }
 
@@ -1088,7 +1236,14 @@ class WebRtcSessionManager(
             val ignored = shouldIgnoreSignalingBye(role == "host", remotePeerSessionId, peerId)
             DiagLog.log(roleTag(), "signaling_bye peer=${peerId.take(6)} ignored=$ignored")
             if (!ignored) {
-                close(optStringOrNull(payload, "reason") ?: "Сеанс завершён")
+                if (role == "host" && !hostAuthenticated) {
+                    DiagLog.log(roleTag(), "unauth_bye_reset")
+                    resetStaleUnauthenticatedHostPc()
+                    remotePeerSessionId = null
+                    restoreHostReadyState()
+                } else {
+                    close(optStringOrNull(payload, "reason") ?: "Сеанс завершён")
+                }
             }
             return
         }
@@ -1177,6 +1332,7 @@ class WebRtcSessionManager(
             }
             "ice" -> {
                 val candidateStr = optStringOrNull(payload, "candidate") ?: return
+                recordIceCandidate(isTx = false, candidateStr)
                 val sdpMid = optStringOrNull(payload, "sdpMid") ?: ""
                 val sdpMLineIndex = if (payload.has("sdpMLineIndex") && !payload.isNull("sdpMLineIndex")) {
                     payload.optInt("sdpMLineIndex", 0)
@@ -2185,6 +2341,7 @@ class WebRtcSessionManager(
             localKeepaliveObserver?.setStreamingActive(false)
         }
         DiagLog.log(roleTag(), "close reason=${reason ?: "none"}")
+        cancelUnauthWatchdog()
         mainHandler.post { stopStatsPolling() }
         remoteAudioTrack = null
         outgoingFiles.clear()
@@ -2197,6 +2354,7 @@ class WebRtcSessionManager(
         }
         try {
             executor.execute {
+                var sentDcBye = false
                 try {
                     if (reason != null && controlChannel?.state() == DataChannel.State.OPEN) {
                         sendControl(
@@ -2205,12 +2363,33 @@ class WebRtcSessionManager(
                                 put("reason", reason)
                             },
                         )
+                        sentDcBye = true
                         try {
                             Thread.sleep(80L)
                         } catch (_: InterruptedException) {
                         }
                     }
                 } catch (_: Exception) {
+                }
+                if (!sentDcBye) {
+                    try {
+                        val peerId = remotePeerSessionId
+                        val sig = signaling
+                        if (peerId != null && sig != null) {
+                            sig.sendEncrypted(
+                                peerId,
+                                JSONObject().apply {
+                                    put("type", "bye")
+                                    put("reason", reason ?: "closed")
+                                },
+                            )
+                            try {
+                                Thread.sleep(50L)
+                            } catch (_: InterruptedException) {
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
                 }
                 if (sharedCapture == null) {
                     try {

@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 const MAX_LOG_BYTES: u64 = 256 * 1024;
-const MAX_LINE_CHARS: usize = 900;
+const MAX_LINE_CHARS: usize = 1400;
 
 static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static START_TIME: OnceLock<Instant> = OnceLock::new();
@@ -174,10 +174,68 @@ pub fn summarize_sdp(sdp: &str) -> String {
         }
     }
 
-    parts.push(format!(
-        "cands(host={host_cands},srflx={srflx_cands},prflx={prflx_cands},relay={relay_cands})"
-    ));
+    parts.insert(
+        0,
+        format!(
+            "cands(host={host_cands},srflx={srflx_cands},prflx={prflx_cands},relay={relay_cands})"
+        ),
+    );
     parts.join(" | ")
+}
+
+/// Classifies an ICE candidate SDP string strictly by type without ever returning IPs or ports.
+pub fn classify_ice_candidate(candidate_sdp: &str) -> &'static str {
+    let mut prev_typ = false;
+    for tok in candidate_sdp.split_whitespace() {
+        if prev_typ {
+            return match tok.to_ascii_lowercase().as_str() {
+                "host" => "host",
+                "srflx" => "srflx",
+                "prflx" => "prflx",
+                "relay" => "relay",
+                _ => "other",
+            };
+        }
+        if tok.eq_ignore_ascii_case("typ") {
+            prev_typ = true;
+        }
+    }
+    "other"
+}
+
+/// Redacts an `RTCIceCandidatePair::to_string()` display string to strictly candidate type + protocol.
+/// Input format from webrtc-rs: `(local) udp relay 1.2.3.4:5678... <-> (remote) udp srflx 5.6.7.8:9012...`
+pub fn summarize_candidate_pair_display(pair_display: &str) -> String {
+    fn parse_side(side: &str) -> (&str, &str) {
+        let trimmed = side
+            .trim()
+            .trim_start_matches("(local)")
+            .trim_start_matches("(remote)")
+            .trim();
+        let mut toks = trimmed.split_whitespace();
+        let proto = toks.next().unwrap_or("?");
+        let typ = toks.next().unwrap_or("?");
+        let safe_proto = match proto.to_ascii_lowercase().as_str() {
+            "udp" => "udp",
+            "tcp" => "tcp",
+            _ => "other",
+        };
+        let safe_typ = match typ.to_ascii_lowercase().as_str() {
+            "host" => "host",
+            "srflx" => "srflx",
+            "prflx" => "prflx",
+            "relay" => "relay",
+            _ => "other",
+        };
+        (safe_typ, safe_proto)
+    }
+
+    let (local_raw, remote_raw) = pair_display
+        .split_once("<->")
+        .unwrap_or((pair_display, ""));
+    let (l_typ, l_proto) = parse_side(local_raw);
+    let (r_typ, r_proto) = parse_side(remote_raw);
+    format!("local={l_typ}/{l_proto} remote={r_typ}/{r_proto}")
 }
 
 fn nal_name(nal_type: u8) -> &'static str {
@@ -248,10 +306,34 @@ a=candidate:2 1 udp 1694498815 203.0.113.99 54321 typ srflx raddr 192.168.1.42 r
         assert!(!out.contains("secretUfrag123"));
         assert!(!out.contains("secretPassword456"));
         assert!(!out.contains("AA:BB:CC:DD"));
+        assert!(out.starts_with("cands(host=1,srflx=1,prflx=0,relay=0)"));
         assert!(out.contains("m=video <p> UDP/TLS/RTP/SAVPF [96,97]"));
         assert!(out.contains("a=sendonly"));
         assert!(out.contains("rtpmap:96 H264/90000"));
         assert!(out.contains("cands(host=1,srflx=1,prflx=0,relay=0)"));
+    }
+
+    #[test]
+    fn classify_candidate_and_pair_summary_strip_ips_and_ports() {
+        assert_eq!(
+            classify_ice_candidate("candidate:1 1 udp 2130706431 192.168.1.42 54321 typ host"),
+            "host"
+        );
+        assert_eq!(
+            classify_ice_candidate("candidate:2 1 udp 1694498815 203.0.113.99 54321 typ srflx raddr 192.168.1.42 rport 54321"),
+            "srflx"
+        );
+        assert_eq!(
+            classify_ice_candidate("candidate:4 1 udp 41885439 198.51.100.7 3478 typ relay raddr 203.0.113.99 rport 54321"),
+            "relay"
+        );
+        assert_eq!(classify_ice_candidate(""), "other");
+
+        let pair = "(local) udp relay 198.51.100.7:50001203.0.113.99 <-> (remote) udp srflx 198.51.100.9:6000210.0.0.5";
+        let sum = summarize_candidate_pair_display(pair);
+        assert_eq!(sum, "local=relay/udp remote=srflx/udp");
+        assert!(!sum.contains("198.51.100"));
+        assert!(!sum.contains("50001"));
     }
 
     #[test]

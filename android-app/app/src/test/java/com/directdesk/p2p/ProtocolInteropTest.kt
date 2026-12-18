@@ -6,6 +6,7 @@ import com.directdesk.p2p.diag.DiagLog
 import com.directdesk.p2p.service.AccessibilityTextEditor
 import com.directdesk.p2p.webrtc.FileFrameCodec
 import com.directdesk.p2p.webrtc.IncomingFileTransfer
+import com.directdesk.p2p.webrtc.TurnCredentialsFetcher
 import com.directdesk.p2p.webrtc.WebRtcSessionManager
 import org.json.JSONArray
 import org.json.JSONObject
@@ -330,9 +331,13 @@ class ProtocolInteropTest {
             summary.contains("fmtp:96") && summary.contains("profile-level-id=42e01f"),
         )
         assertTrue(
-            "Candidate counts preserved: $summary",
-            summary.contains("cands(host=1,srflx=1,prflx=1,relay=1)"),
+            "Candidate counts preserved at start of summary: $summary",
+            summary.startsWith("cands(host=1,srflx=1,prflx=1,relay=1)"),
         )
+        assertEquals("host", DiagLog.classifyCandidate("candidate:1 1 udp 1 10.0.0.1 5000 typ host"))
+        assertEquals("srflx", DiagLog.classifyCandidate("candidate:2 1 udp 1 203.0.113.9 5000 typ srflx"))
+        assertEquals("relay", DiagLog.classifyCandidate("candidate:4 1 udp 1 198.51.100.7 3478 typ relay"))
+        assertEquals("other", DiagLog.classifyCandidate(""))
     }
 
     @Test
@@ -570,5 +575,65 @@ class ProtocolInteropTest {
         val textWithEmoji = "a\uD83D\uDE00b" // indices: 0='a', 1..2=emoji, 3='b', len=4
         assertEquals(1, AccessibilityTextEditor.computeCursorMove(textWithEmoji, false, 3, 3, false, moveLeft = true))
         assertEquals(3, AccessibilityTextEditor.computeCursorMove(textWithEmoji, false, 1, 1, false, moveLeft = false))
+    }
+
+    @Test
+    fun turnCredentialsFetcherParsesObjectArrayAndMultiUrlCustomConfigs() {
+        assertEquals(
+            "stun:stun.cloudflare.com:3478",
+            TurnCredentialsFetcher.normalizeIceUrl("stun://stun.cloudflare.com:3478?transport=udp"),
+        )
+        assertEquals(
+            "turn:turn.cloudflare.com:3478?transport=udp",
+            TurnCredentialsFetcher.normalizeIceUrl("turn://turn.cloudflare.com:3478?transport=udp"),
+        )
+        assertEquals(
+            "turns:turn.cloudflare.com:443?transport=tcp",
+            TurnCredentialsFetcher.normalizeIceUrl("turns://turn.cloudflare.com:443?transport=tcp"),
+        )
+        assertEquals(
+            listOf(
+                "turn:turn.example.com:3478?transport=udp",
+                "turns:turn.example.com:443?transport=tcp",
+            ),
+            TurnCredentialsFetcher.parseCustomTurnUrls(
+                "turn://turn.example.com:3478?transport=udp, turns:turn.example.com:443?transport=tcp",
+            ),
+        )
+
+        val arrJson = """
+            {
+              "iceServers": [
+                {"urls": ["stun:stun.cloudflare.com:3478", "stun:stun.cloudflare.com:443"]},
+                {
+                  "urls": [
+                    "turn:turn.cloudflare.com:3478?transport=udp",
+                    "turn:turn.cloudflare.com:443?transport=udp",
+                    "turns:turn.cloudflare.com:443?transport=tcp"
+                  ],
+                  "username": "u1",
+                  "credential": "c1"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedArr = TurnCredentialsFetcher.parseIceServersJson(arrJson)
+        assertEquals(2, parsedArr.size)
+        assertEquals(3, parsedArr[1].urls.size)
+        assertEquals("u1", parsedArr[1].username)
+        assertEquals("c1", parsedArr[1].credential)
+
+        val objJson = """
+            {
+              "iceServers": {
+                "urls": "turn:turn.cloudflare.com:3478?transport=udp",
+                "username": "u2",
+                "credential": "c2"
+              }
+            }
+        """.trimIndent()
+        val parsedObj = TurnCredentialsFetcher.parseIceServersJson(objJson)
+        assertEquals(1, parsedObj.size)
+        assertEquals(listOf("turn:turn.cloudflare.com:3478?transport=udp"), parsedObj[0].urls)
     }
 }

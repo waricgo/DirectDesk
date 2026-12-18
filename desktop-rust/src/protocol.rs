@@ -14,7 +14,11 @@ pub const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun:stun1.l.google.com:19302",
     "stun:stun2.l.google.com:19302",
     "stun:stun.cloudflare.com:3478",
+    "stun:stun.cloudflare.com:443",
 ];
+
+pub const DEFAULT_TURN_CREDENTIALS_URL: &str =
+    "https://directdesk-turn.uzumakiwar.workers.dev/turn-credentials";
 
 pub const NOSTR_EPHEMERAL_KIND: u16 = 25950;
 pub const PBKDF2_ITERATIONS: u32 = 600_000;
