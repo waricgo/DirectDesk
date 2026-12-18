@@ -17,9 +17,6 @@ pub const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun:stun.cloudflare.com:443",
 ];
 
-pub const DEFAULT_TURN_CREDENTIALS_URL: &str =
-    "https://directdesk-turn.uzumakiwar.workers.dev/turn-credentials";
-
 pub const NOSTR_EPHEMERAL_KIND: u16 = 25950;
 pub const PBKDF2_ITERATIONS: u32 = 600_000;
 pub const FILE_CHUNK_SIZE: usize = 48 * 1024;

@@ -763,22 +763,26 @@ class WebRtcSessionManager(
         var turnCount = 0
         var hasCustomTurn = false
         configStore.getTurnConfig()?.let { (rawUrl, user, pass) ->
-            val urls = TurnCredentialsFetcher.parseCustomTurnUrls(rawUrl)
-            if (urls.isNotEmpty()) {
-                val builder = PeerConnection.IceServer.builder(urls)
-                if (user.isNotBlank()) builder.setUsername(user.trim())
-                if (pass.isNotBlank()) builder.setPassword(pass.trim())
-                list.add(builder.createIceServer())
-                if (urls.any { it.startsWith("turn:") || it.startsWith("turns:") }) {
-                    turnCount++
+            if (TurnCredentialsFetcher.isHttpsEndpoint(rawUrl)) {
+                val dynamicServers = TurnCredentialsFetcher.getTurnIceServersFromEndpoint(rawUrl, pass)
+                if (dynamicServers.isNotEmpty()) {
+                    turnCount += dynamicServers.size
                     hasCustomTurn = true
+                    list.addAll(dynamicServers)
+                }
+            } else {
+                val urls = TurnCredentialsFetcher.parseCustomTurnUrls(rawUrl)
+                if (urls.isNotEmpty()) {
+                    val builder = PeerConnection.IceServer.builder(urls)
+                    if (user.isNotBlank()) builder.setUsername(user.trim())
+                    if (pass.isNotBlank()) builder.setPassword(pass.trim())
+                    list.add(builder.createIceServer())
+                    if (urls.any { it.startsWith("turn:") || it.startsWith("turns:") }) {
+                        turnCount++
+                        hasCustomTurn = true
+                    }
                 }
             }
-        }
-        if (!hasCustomTurn) {
-            val fallback = TurnCredentialsFetcher.getTurnIceServers()
-            turnCount += fallback.size
-            list.addAll(fallback)
         }
         DiagLog.log(roleTag(), "ice_cfg servers=${list.size} turn=$turnCount custom=$hasCustomTurn")
         return list
@@ -829,8 +833,10 @@ class WebRtcSessionManager(
             roleTag(),
             "start_host sharedCapture=${sharedCapture != null} codecs=${describeAvailableVideoCodecs()}",
         )
-        if (configStore.getTurnConfig() == null) {
-            TurnCredentialsFetcher.prefetchAsync()
+        configStore.getTurnConfig()?.let { (rawUrl, _, pass) ->
+            if (TurnCredentialsFetcher.isHttpsEndpoint(rawUrl)) {
+                TurnCredentialsFetcher.prefetchEndpointAsync(rawUrl, pass)
+            }
         }
         listener.onStateChanged("Ожидание подключения (Nostr P2P)...")
         signaling = NostrSignalingClient(

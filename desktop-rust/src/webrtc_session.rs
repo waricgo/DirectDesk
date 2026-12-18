@@ -65,7 +65,7 @@ use crate::platform::{
 use crate::nostr::{NostrSignalingClient, SignalingEvent, SignalingRole};
 use crate::protocol::{
     ControlPacket, PlatformKind, ScreenInfo, SignalingPayload, StreamResolutionPreset,
-    DEFAULT_STUN_SERVERS, DEFAULT_TURN_CREDENTIALS_URL,
+    DEFAULT_STUN_SERVERS,
 };
 use crate::rtp_h264::{H264RtpReassembler, RtpVideoPacket};
 
@@ -283,12 +283,12 @@ async fn gather_and_get_local_sdp(
         .unwrap_or(fallback_sdp))
 }
 
-const DEFAULT_TURN_CACHE_TTL: Duration = Duration::from_secs(90 * 60);
-static DEFAULT_TURN_CACHE: OnceLock<StdMutex<Option<(Instant, Vec<RTCIceServer>)>>> =
+const TURN_FETCH_CACHE_TTL: Duration = Duration::from_secs(90 * 60);
+static CUSTOM_TURN_CACHE: OnceLock<StdMutex<Option<(String, Instant, Vec<RTCIceServer>)>>> =
     OnceLock::new();
 
-fn turn_cache() -> &'static StdMutex<Option<(Instant, Vec<RTCIceServer>)>> {
-    DEFAULT_TURN_CACHE.get_or_init(|| StdMutex::new(None))
+fn turn_cache() -> &'static StdMutex<Option<(String, Instant, Vec<RTCIceServer>)>> {
+    CUSTOM_TURN_CACHE.get_or_init(|| StdMutex::new(None))
 }
 
 /// Normalizes and validates a STUN/TURN URL for `webrtc-ice 0.11.0`.
@@ -390,10 +390,12 @@ fn parse_ice_servers_json(json_str: &str) -> Vec<RTCIceServer> {
     out
 }
 
-fn fetch_default_turn_servers_blocking() -> Vec<RTCIceServer> {
+fn fetch_turn_endpoint_blocking(endpoint_url: &str, bearer_token: &str) -> Vec<RTCIceServer> {
+    let cache_key = format!("{endpoint_url}|{bearer_token}");
     if let Ok(guard) = turn_cache().lock() {
-        if let Some((fetched_at, cached)) = guard.as_ref() {
-            if fetched_at.elapsed() < DEFAULT_TURN_CACHE_TTL && !cached.is_empty() {
+        if let Some((key, fetched_at, cached)) = guard.as_ref() {
+            if key == &cache_key && fetched_at.elapsed() < TURN_FETCH_CACHE_TTL && !cached.is_empty()
+            {
                 return cached.clone();
             }
         }
@@ -403,19 +405,21 @@ fn fetch_default_turn_servers_blocking() -> Vec<RTCIceServer> {
         .timeout_connect(Duration::from_millis(2500))
         .timeout_read(Duration::from_millis(2500))
         .build();
-    let resp = agent
-        .get(DEFAULT_TURN_CREDENTIALS_URL)
+    let mut req = agent
+        .get(endpoint_url)
         .set("User-Agent", &format!("DirectDesk/{}", env!("CARGO_PKG_VERSION")))
-        .set("Accept", "application/json")
-        .call();
+        .set("Accept", "application/json");
+    if !bearer_token.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {bearer_token}"));
+    }
 
-    match resp {
+    match req.call() {
         Ok(r) => match r.into_string() {
             Ok(body) => {
                 let parsed = parse_ice_servers_json(&body);
                 if !parsed.is_empty() {
                     if let Ok(mut guard) = turn_cache().lock() {
-                        *guard = Some((Instant::now(), parsed.clone()));
+                        *guard = Some((cache_key, Instant::now(), parsed.clone()));
                     }
                 }
                 parsed
@@ -436,10 +440,22 @@ fn fetch_default_turn_servers_blocking() -> Vec<RTCIceServer> {
     }
 }
 
-fn prefetch_default_turn_servers() {
-    std::thread::spawn(|| {
-        let _ = fetch_default_turn_servers_blocking();
-    });
+fn custom_turn_https_endpoint(turn: &Option<TurnConfig>) -> Option<(String, String)> {
+    let t = turn.as_ref()?;
+    let trimmed = t.urls.trim();
+    if trimmed.to_ascii_lowercase().starts_with("https://") {
+        Some((trimmed.to_string(), t.credential.trim().to_string()))
+    } else {
+        None
+    }
+}
+
+fn prefetch_custom_turn_if_https(turn: &Option<TurnConfig>) {
+    if let Some((endpoint, token)) = custom_turn_https_endpoint(turn) {
+        std::thread::spawn(move || {
+            let _ = fetch_turn_endpoint_blocking(&endpoint, &token);
+        });
+    }
 }
 
 fn build_rtc_config_with_servers(
@@ -520,17 +536,14 @@ fn build_rtc_config_with_servers(
 }
 
 async fn resolve_rtc_config(turn: &Option<TurnConfig>) -> (RTCConfiguration, usize, usize, bool) {
-    let has_custom_input = turn
-        .as_ref()
-        .is_some_and(|t| !t.urls.trim().is_empty());
-    let fallback = if has_custom_input {
-        Vec::new()
-    } else {
-        tokio::task::spawn_blocking(fetch_default_turn_servers_blocking)
+    let fetched = if let Some((endpoint, token)) = custom_turn_https_endpoint(turn) {
+        tokio::task::spawn_blocking(move || fetch_turn_endpoint_blocking(&endpoint, &token))
             .await
             .unwrap_or_default()
+    } else {
+        Vec::new()
     };
-    build_rtc_config_with_servers(turn, fallback)
+    build_rtc_config_with_servers(turn, fetched)
 }
 
 #[derive(Default)]
@@ -878,9 +891,7 @@ pub fn start_host_session(
     let _ = ui_tx.send(UiEvent::HostState(tr(&cfg.lang, "stateWaitingHost")));
     egui_ctx.request_repaint();
     crate::diag_log::init_session("HOST");
-    if cfg.turn_config.as_ref().is_none_or(|t| t.urls.trim().is_empty()) {
-        prefetch_default_turn_servers();
-    }
+    prefetch_custom_turn_if_https(&cfg.turn_config);
 
     let h = handle.clone();
     rt.spawn(async move {
@@ -4317,34 +4328,6 @@ mod tests {
         assert_eq!(
             plan_client_peer_ready(true, Some("peer-1"), "peer-2", true),
             ClientPeerReadyAction::IgnoreAlreadyAuthenticated
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "live network check against Cloudflare Realtime TURN"]
-    async fn test_live_cloudflare_turn_relay_gathering() {
-        let (rtc_cfg, turn_srvs, turn_urls, has_custom) = resolve_rtc_config(&None).await;
-        assert!(!has_custom);
-        assert!(turn_srvs >= 1, "expected >=1 Cloudflare TURN server");
-        assert!(turn_urls >= 1, "expected >=1 UDP TURN URL");
-
-        let api = build_webrtc_api().expect("build_webrtc_api");
-        let pc = Arc::new(
-            api.new_peer_connection(rtc_cfg)
-                .await
-                .expect("new_peer_connection with Cloudflare TURN"),
-        );
-        let _dc = pc.create_data_channel("control", None).await.expect("create dc");
-        let offer = pc.create_offer(None).await.expect("create_offer");
-        let sdp = gather_and_get_local_sdp(&pc, offer)
-            .await
-            .expect("gather_and_get_local_sdp");
-        let summary = crate::diag_log::summarize_sdp(&sdp);
-        println!("LIVE_GATHER_SUMMARY: {summary}");
-        let _ = pc.close().await;
-        assert!(
-            summary.contains("relay=1") || summary.contains("relay=2") || !summary.contains("relay=0"),
-            "expected >=1 relay candidate gathered via webrtc-0.11.0, got: {summary}"
         );
     }
 }

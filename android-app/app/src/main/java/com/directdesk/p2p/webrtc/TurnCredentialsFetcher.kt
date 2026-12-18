@@ -17,14 +17,14 @@ data class ParsedIceServer(
 )
 
 object TurnCredentialsFetcher {
-    const val DEFAULT_TURN_CREDENTIALS_URL =
-        "https://directdesk-turn.uzumakiwar.workers.dev/turn-credentials"
-
     private const val CACHE_TTL_MS = 90L * 60L * 1000L
     private const val TIMEOUT_MS = 2500
 
     private val lock = Any()
     private val prefetchExecutor = Executors.newSingleThreadExecutor()
+
+    @Volatile
+    private var cachedKey: String? = null
 
     @Volatile
     private var cachedAtMs: Long = 0L
@@ -65,6 +65,9 @@ object TurnCredentialsFetcher {
             normalized
         }
     }
+
+    fun isHttpsEndpoint(raw: String): Boolean =
+        raw.trim().lowercase(Locale.US).startsWith("https://")
 
     fun parseCustomTurnUrls(raw: String): List<String> {
         val out = LinkedHashSet<String>()
@@ -121,17 +124,24 @@ object TurnCredentialsFetcher {
         return out
     }
 
-    fun prefetchAsync() {
+    fun prefetchEndpointAsync(endpointUrl: String, bearerToken: String = "") {
+        val cleanUrl = endpointUrl.trim()
+        if (!isHttpsEndpoint(cleanUrl)) return
         try {
             prefetchExecutor.execute {
-                fetchTurnServersBlocking()
+                fetchTurnServersBlocking(cleanUrl, bearerToken.trim())
             }
         } catch (_: Exception) {
         }
     }
 
-    fun getTurnIceServers(): List<PeerConnection.IceServer> {
-        val parsed = fetchTurnServersBlocking()
+    fun getTurnIceServersFromEndpoint(
+        endpointUrl: String,
+        bearerToken: String = "",
+    ): List<PeerConnection.IceServer> {
+        val cleanUrl = endpointUrl.trim()
+        if (!isHttpsEndpoint(cleanUrl)) return emptyList()
+        val parsed = fetchTurnServersBlocking(cleanUrl, bearerToken.trim())
         val result = mutableListOf<PeerConnection.IceServer>()
         for (srv in parsed) {
             val turnOnly = srv.urls.filter { it.startsWith("turn:") || it.startsWith("turns:") }
@@ -147,22 +157,29 @@ object TurnCredentialsFetcher {
         return result
     }
 
-    private fun fetchTurnServersBlocking(): List<ParsedIceServer> {
+    private fun fetchTurnServersBlocking(
+        endpointUrl: String,
+        bearerToken: String,
+    ): List<ParsedIceServer> {
+        val key = "$endpointUrl|$bearerToken"
         val now = System.currentTimeMillis()
         synchronized(lock) {
-            if (cachedTurnServers.isNotEmpty() && (now - cachedAtMs) < CACHE_TTL_MS) {
+            if (cachedKey == key && cachedTurnServers.isNotEmpty() && (now - cachedAtMs) < CACHE_TTL_MS) {
                 return cachedTurnServers
             }
         }
 
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(DEFAULT_TURN_CREDENTIALS_URL).openConnection() as HttpURLConnection).apply {
+            conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = TIMEOUT_MS
                 readTimeout = TIMEOUT_MS
                 setRequestProperty("User-Agent", "DirectDesk/${BuildConfig.VERSION_NAME}")
                 setRequestProperty("Accept", "application/json")
+                if (bearerToken.isNotEmpty()) {
+                    setRequestProperty("Authorization", "Bearer $bearerToken")
+                }
             }
             val code = conn.responseCode
             if (code !in 200..299) {
@@ -178,6 +195,7 @@ object TurnCredentialsFetcher {
             }
             if (turnOnly.isNotEmpty()) {
                 synchronized(lock) {
+                    cachedKey = key
                     cachedTurnServers = turnOnly
                     cachedAtMs = System.currentTimeMillis()
                 }
